@@ -35,6 +35,7 @@ interface ServerPrivateAccess {
     _internalStartCommunity: (address: string) => Promise<LocalCommunity>;
     _trackedCommunityListeners: WeakMap<LocalCommunity, Map<string, Set<() => void>>>;
     _addressChangeListeners: WeakMap<LocalCommunity, () => void>;
+    _exportCommunityInstances: Map<string, LocalCommunity>;
     _retirePKCIfNeeded: (pkc: PKCType) => Promise<void>;
     _postStoppingOrDeleting: (community: LocalCommunity) => Promise<void>;
 }
@@ -274,6 +275,34 @@ describe("setSettings moves started communities to the new pkc", () => {
             timeoutMs: 90_000,
             message: `the comment subscriber must receive the update that counts the new reply (updatingState: ${subscribed.updatingState})`
         });
+    }, 300_000);
+
+    it("a client that opened a community after it was started can still export it after the swap", async () => {
+        // Its export calls reach the server after the start, so the instance the server keeps for exports is the started
+        // community itself, which the swap stops and replaces
+        const { privateServer, community, rpcUrl, startedCommunity, swapPkcAndRetireOldOne } = await setup({ startedBy: "client" });
+        const lateClient = await mockPKC({ pkcRpcClientsOptions: [rpcUrl], dataPath: undefined });
+        pkcsToDestroy.push(lateClient);
+        // exports are cached per address on first use: drop what the owner's own subscription cached before the start
+        privateServer._exportCommunityInstances.clear();
+        const opened = (await lateClient.createCommunity({ address: community.address })) as RpcLocalCommunity;
+        expect(privateServer._exportCommunityInstances.get(community.address), "the exports instance is the started community").to.equal(
+            startedCommunity()
+        );
+        const exportDone = async (exportId: string) =>
+            pollUntil(() => opened.exports.some((record) => record.exportId === exportId && record.progress === 1), {
+                timeoutMs: 60_000,
+                message: `export ${exportId} must complete: ${JSON.stringify(opened.exports)}`
+            });
+        await exportDone((await opened.export()).exportId); // control
+
+        await swapPkcAndRetireOldOne();
+        expect(privateServer._exportCommunityInstances.get(community.address), "exports must run on the community that runs now").to.equal(
+            startedCommunity()
+        );
+        await exportDone((await opened.export()).exportId);
+        expect(opened.exports.length, "the export made before the swap must still be listed").to.equal(2);
+        expect(startedCommunity().exports.length, "the running community must hold both exports").to.equal(2);
     }, 300_000);
 
     it("a comment subscription the client ends while setSettings is re-binding it stays ended", async () => {

@@ -1411,10 +1411,19 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                         await this._moveStartSubscriptions({ from: community, to: replacement });
                         await replacement.start();
                         this._startedCommunities[filedAddress] = replacement;
+                        // Exports of a started community run on the started instance, which holds the database
+                        // connection, when the server took it for exports after the start. That instance is stopped
+                        // now. The replacement loaded the exports from the database when it started. An instance the
+                        // server created for exports before the community was started is left as it is (#632)
+                        if (this._exportCommunityInstances.get(filedAddress) === community)
+                            this._exportCommunityInstances.set(filedAddress, replacement);
                         this._followAddressChanges(replacement);
                         this._fileStartedCommunityUnderItsAddress(replacement);
                     } catch (error) {
                         delete this._startedCommunities[filedAddress];
+                        // the next export creates an instance of its own, as for any community that is not started
+                        if (this._exportCommunityInstances.get(filedAddress) === community)
+                            this._exportCommunityInstances.delete(filedAddress);
                         this._log.error(`Failed to restart community ${filedAddress} on the new pkc after setSettings`, error);
                         // tells the subscribers that their community is not started any more, and detaches them. It must
                         // not throw: setSettings has installed the new pkc by now and has to finish
@@ -2302,7 +2311,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     async exportsSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
         const parsedArgs = parseRpcCommunityIdentifierParam(params[0]);
         const subscriptionId = generateSubscriptionId();
-        const community = await this._resolveLocalCommunityForExport(parsedArgs);
+        let community = await this._resolveLocalCommunityForExport(parsedArgs);
 
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
@@ -2319,6 +2328,19 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             community.removeListener("exportschange", exportschangeListener);
+            if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
+        };
+
+        // setSettings replaces a started community with a new instance, and its exports then run on that one. Nothing
+        // is awaited between taking the listener off and putting it on, so an unsubscribe cannot land in between
+        this._onSettingsChange[connectionId][subscriptionId] = async () => {
+            const address = this._findCommunityAddress(parsedArgs);
+            const current = address ? this._exportCommunityInstances.get(address) : undefined;
+            if (!current || current === community) return;
+            community.removeListener("exportschange", exportschangeListener);
+            community = current;
+            community.on("exportschange", exportschangeListener);
+            sendEvent("exportschange", { records: community.exports.map((r) => this._toWireExportRecord(r)) });
         };
 
         // Initial notification carries the current exports array. Per spec, tearing down this
