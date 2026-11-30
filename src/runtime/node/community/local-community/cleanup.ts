@@ -465,17 +465,16 @@ async function _runRepoGcIfDue({
     );
 }
 
-export function addAllCidsUnderPurgedCommentToBeRemoved(
+// What a purged comment leaves in kubo, queued to be let go of: the pin on its CommentIpfs, its CommentUpdate file
+// under postUpdates, and the pins on its reply pages. Nothing is removed from the blockstore here, so the blocks stay
+// until the node's next garbage collection. Enough when the content only has to stop being published, as in the v50
+// migration (issue #636). A purge that has to make the content disappear at once goes through
+// addAllCidsUnderPurgedCommentToBeRemoved.
+export function addAllCidsUnderPurgedCommentToBeUnpinned(
     community: LocalCommunity,
     purgedCommentAndCommentUpdate: PurgedCommentTableRows
 ): void {
-    // Every purge flow funnels through here, and the flag makes the next unpinStaleCids pass flush
-    // the grace period for the whole queue even when the purge lands mid-sync (see unpinStaleCids).
-    // The timestamp lets the flush tell whether the cycle it ran in generated its record before or
-    // after this purge landed (issue #336).
-    communitiesWithPendingPurgeFlush.set(community, Date.now());
     community._cidsToUnPin.add(purgedCommentAndCommentUpdate.commentTableRow.cid);
-    community._blocksToRm.push(purgedCommentAndCommentUpdate.commentTableRow.cid);
     if (typeof purgedCommentAndCommentUpdate.commentUpdateTableRow?.postUpdatesBucket === "number") {
         const localCommentUpdatePath = calculateLocalMfsPathForCommentUpdate(
             community,
@@ -484,18 +483,30 @@ export function addAllCidsUnderPurgedCommentToBeRemoved(
         );
         community._mfsPathsToRemove.add(localCommentUpdatePath);
     }
-    if (purgedCommentAndCommentUpdate?.commentUpdateTableRow?.replies) {
-        // replies is DbRepliesFormat — flat per-sort with allPageCids
-        const dbReplies = purgedCommentAndCommentUpdate.commentUpdateTableRow.replies as Record<string, DbRepliesSortEntry>;
-        for (const sortEntry of Object.values(dbReplies)) {
-            if (sortEntry?.allPageCids) {
-                for (const cid of sortEntry.allPageCids) {
-                    community._cidsToUnPin.add(cid);
-                    community._blocksToRm.push(cid);
-                }
-            }
-        }
-    }
+    for (const cid of replyPageCidsOfPurgedComment(purgedCommentAndCommentUpdate)) community._cidsToUnPin.add(cid);
+}
+
+function replyPageCidsOfPurgedComment(purgedCommentAndCommentUpdate: PurgedCommentTableRows): string[] {
+    if (!purgedCommentAndCommentUpdate?.commentUpdateTableRow?.replies) return [];
+    // replies is DbRepliesFormat — flat per-sort with allPageCids
+    const dbReplies = purgedCommentAndCommentUpdate.commentUpdateTableRow.replies as Record<string, DbRepliesSortEntry>;
+    return Object.values(dbReplies).flatMap((sortEntry) => sortEntry?.allPageCids ?? []);
+}
+
+export function addAllCidsUnderPurgedCommentToBeRemoved(
+    community: LocalCommunity,
+    purgedCommentAndCommentUpdate: PurgedCommentTableRows
+): void {
+    // Every purge flow that removes blocks funnels through here, and the flag makes the next unpinStaleCids pass flush
+    // the grace period for the whole queue even when the purge lands mid-sync (see unpinStaleCids).
+    // The timestamp lets the flush tell whether the cycle it ran in generated its record before or
+    // after this purge landed (issue #336).
+    communitiesWithPendingPurgeFlush.set(community, Date.now());
+    addAllCidsUnderPurgedCommentToBeUnpinned(community, purgedCommentAndCommentUpdate);
+    // Removed from the blockstore right away, not at the next garbage collection. Kubo checks each block against
+    // every pin first, about two seconds a block on a node with 65,000 pins, so this is for purges of a few comments
+    community._blocksToRm.push(purgedCommentAndCommentUpdate.commentTableRow.cid);
+    community._blocksToRm.push(...replyPageCidsOfPurgedComment(purgedCommentAndCommentUpdate));
 }
 
 export async function purgeDisapprovedCommentsOlderThan(community: LocalCommunity) {

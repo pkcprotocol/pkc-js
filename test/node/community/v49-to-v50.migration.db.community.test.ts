@@ -26,9 +26,9 @@ const testLog = Logger({ namespace: "pkc-js:test:v49-to-v50" });
 // v49 -> v50 (issue #636). `x.bso` used to be an alias of the ENS name `x.eth`, and a community named `x.bso` kept
 // publishing the comments its authors had signed for `x.eth`. The two are different names now: a comment signed for
 // `x.eth` does not belong to `x.bso`, a client rejects any page that carries it, and nothing can re-sign it. So this
-// one migration deletes them, once: every comment whose signed community name ends in `.eth` and is not the
+// one migration purges them, once: every comment whose signed community name ends in `.eth` and is not the
 // community's own name, with everything under it, and the comment edits and comment moderations signed that way.
-// Deleting the moderations ends the author bans they carried, which no other purge does.
+// Purging the moderations ends the author bans they carried, which no other purge does.
 //
 // The rows are shaped like the ones found in real `.bso` community databases: the old comments carry the legacy
 // `subplebbitAddress` wire field (kept in extraProps so the cid reproduces, see
@@ -75,7 +75,8 @@ const createMigratedDb = async ({
     fill: (store: Store) => Promise<void>;
 }) => {
     const anyComment = <Comment>await generateMockPost({ communityAddress: COMMUNITY_KEY, pkc });
-    const dbHandler = new DbHandler(<LocalCommunity>(<unknown>fakeCommunityFor(address, anyComment)));
+    const community = fakeCommunityFor(address, anyComment);
+    const dbHandler = new DbHandler(<LocalCommunity>(<unknown>community));
     await dbHandler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
     await dbHandler.createOrMigrateTablesIfNeeded();
     const cids: Record<string, string> = {};
@@ -213,6 +214,7 @@ const createMigratedDb = async ({
         (<{ n: number }>priv._db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`).get(...params)).n;
     return {
         dbHandler,
+        community,
         cids,
         migrate,
         exists: (label: string) => dbHandler.queryComment(cids[label]) !== undefined,
@@ -275,7 +277,7 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
                     await comment("bso-keyed-post", { name: "board.bso", key: COMMUNITY_KEY });
                     await comment("bso-reply-under-kept", { name: "board.bso", key: COMMUNITY_KEY }, "bso-keyed-post");
                     await comment("key-only-post", { key: COMMUNITY_KEY });
-                    // Signed for a name the community had before a rename: hidden from pages, never deleted
+                    // Signed for a name the community had before a rename: hidden from pages, never purged
                     await comment("renamed-from-post", { name: "old-board.bso", key: COMMUNITY_KEY });
                     await comment("sol-post", { name: "board.sol", key: COMMUNITY_KEY });
                     // What goes: signed for `.eth`, in every form it can take
@@ -335,21 +337,21 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             expect(db.count("comments")).toBe(KEPT.length);
         });
 
-        it("deletes the edits and votes of a purged comment", () => {
+        it("purges the edits and votes of a purged comment", () => {
             expect(db.editsOf("eth-legacy-post")).toBe(0);
             expect(db.votesOf("eth-legacy-post")).toBe(0);
             expect(db.editsOf("bso-reply-under-eth")).toBe(0);
             expect(db.votesOf("bso-reply-under-eth")).toBe(0);
         });
 
-        it("deletes an edit signed for .eth even when its comment stays, and keeps the comment's other edits and votes", () => {
+        it("purges an edit signed for .eth even when its comment stays, and keeps the comment's other edits and votes", () => {
             expect(db.count("commentEdits", "lower(communityName) LIKE '%.eth'")).toBe(0);
             expect(db.editsOf("bso-keyed-post")).toBe(1);
             expect(db.editsOf("bso-legacy-post")).toBe(1);
             expect(db.votesOf("bso-keyed-post")).toBe(1);
         });
 
-        it("deletes every moderation signed for .eth, a ban included, and keeps the ones signed for the community's name", () => {
+        it("purges every moderation signed for .eth, a ban included, and keeps the ones signed for the community's name", () => {
             expect(db.count("commentModerations", "lower(communityName) LIKE '%.eth'")).toBe(0);
             expect(db.count("commentModerations")).toBe(2);
             expect(db.moderationsOf("bso-keyed-post")).toBe(1);
@@ -366,6 +368,15 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             };
             expect(banOf("key-only-post")).toBeUndefined();
             expect(banOf("bso-legacy-post")).toBeGreaterThan(Math.floor(Date.now() / 1000));
+        });
+
+        // Kubo checks a block against every pin before it removes it: about two seconds a block on a node with 65,000
+        // pins, so force-removing the blocks of 900 purged comments held one board's first publish cycle for 34
+        // minutes. Unpinned, they are reclaimed by the node's next garbage collection at no such cost.
+        it("unpins the purged comments and does not ask kubo to remove their blocks one by one", () => {
+            for (const label of PURGED) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(true);
+            for (const label of KEPT) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(false);
+            expect(db.community._blocksToRm).toEqual([]);
         });
 
         it("leaves the post that stays with only the reply that stays", () => {

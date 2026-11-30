@@ -27,7 +27,7 @@ import type {
 } from "../../../community/types.js";
 import { LocalCommunity } from "./local-community.js";
 import { isDefaultChallengeStructure } from "./local-community/defaults.js";
-import { addAllCidsUnderPurgedCommentToBeRemoved } from "./local-community/cleanup.js";
+import { addAllCidsUnderPurgedCommentToBeRemoved, addAllCidsUnderPurgedCommentToBeUnpinned } from "./local-community/cleanup.js";
 import { updateDbInternalState } from "./local-community/db-state.js";
 import { getPKCAddressFromPublicKey, getPKCAddressFromPublicKeySync } from "../../../signer/util.js";
 import { clone, entries as remedaEntries, firstBy, isPlainObject, keys, mapToObj, mapValues, omit, pick, sumBy, uniqueBy } from "remeda";
@@ -1112,9 +1112,9 @@ export class DbHandler {
     // community named `x.bso` holds comments its authors signed for `x.eth`, most of them from before the community
     // took the `.bso` spelling. The two are different names now, in different registries: such a comment does not
     // belong to this community, a client rejects every page that carries one, and nobody but its author could sign it
-    // again. They are deleted here, once, on the upgrade to v50, together with everything under them (a reply cannot
+    // again. They are purged here, once, on the upgrade to v50, together with everything under them (a reply cannot
     // be reached without its parent) and with the comment edits and comment moderations signed that way. The
-    // moderations go too, unlike in any other purge, which keeps them so that a ban outlives the comment it was issued
+    // moderations are purged too, unlike in any other purge, which keeps them so that a ban outlives the comment it was issued
     // on: an author ban issued through a moderation signed for the `.eth` name ends with this migration. A community
     // that is itself named with `.eth` keeps its own. A comment signed for any other name than the community's (one
     // it had before a rename) is not touched: the community identity rule hides it, and renaming back shows it again.
@@ -1132,21 +1132,24 @@ export class DbHandler {
             if (alreadyPurgedCids.has(cid)) continue; // went with an ancestor
             for (const purged of this.purgeComment(cid)) {
                 alreadyPurgedCids.add(purged.commentTableRow.cid);
-                addAllCidsUnderPurgedCommentToBeRemoved(this._community, purged);
+                // Unpinned and left to the node's garbage collection. Removing the blocks at once, as a moderator's
+                // purge does, costs kubo about two seconds a block, which held a board with 900 of these comments in
+                // its first publish cycle for 34 minutes
+                addAllCidsUnderPurgedCommentToBeUnpinned(this._community, purged);
             }
         }
-        // The comments that stay and lose an edit get a new CommentUpdate
+        // The comments that stay and have an edit purged get a new CommentUpdate
         const cidsOfEditedComments = (
             this._db.prepare(`SELECT DISTINCT commentCid FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).all(ownAddress) as {
                 commentCid: string;
             }[]
         ).map((row) => row.commentCid);
-        const deletedEdits = this._db.prepare(`DELETE FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).run(ownAddress).changes;
+        const purgedEdits = this._db.prepare(`DELETE FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).run(ownAddress).changes;
         // A moderation changes its comment's flags, and a ban is carried by every comment of the banned author
         const moderated = this._db
             .prepare(`SELECT DISTINCT commentCid, targetAuthorSignerAddress FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
             .all(ownAddress) as { commentCid: string; targetAuthorSignerAddress: string | null }[];
-        const deletedModerations = this._db
+        const purgedModerations = this._db
             .prepare(`DELETE FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
             .run(ownAddress).changes;
         const cidsToUpdate = new Set([...cidsOfEditedComments, ...moderated.map((row) => row.commentCid)]);
@@ -1157,9 +1160,9 @@ export class DbHandler {
         for (const author of authorsNoLongerModerated)
             for (const { cid } of cidsOfAuthor.all(author) as { cid: string }[]) cidsToUpdate.add(cid);
         if (cidsToUpdate.size > 0) this.forceUpdateOnAllCommentsWithCid([...cidsToUpdate]);
-        if (alreadyPurgedCids.size > 0 || deletedEdits > 0 || deletedModerations > 0)
+        if (alreadyPurgedCids.size > 0 || purgedEdits > 0 || purgedModerations > 0)
             log(
-                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, ${deletedEdits} comment edits and ${deletedModerations} comment moderations signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
+                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, ${purgedEdits} comment edits and ${purgedModerations} comment moderations signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
             );
     }
 

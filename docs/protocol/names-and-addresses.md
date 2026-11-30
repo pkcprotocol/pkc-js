@@ -317,12 +317,14 @@ rewritten: an owner who listed `mod.eth` for an author who now publishes as `mod
 
 While `.bso` was an alias, a community named `x.bso` accepted and kept publishing comments signed for `x.eth`. Under
 the exact rule such a comment is not a member of `x.bso`, a client rejects every page that carries one, and only its
-author could sign it again. The upgrade to DB version 50 therefore deletes them, once
+author could sign it again. The upgrade to DB version 50 therefore purges them, once
 (`_purgePublicationsSignedForAnEthName` in `db-handler.ts`): every comment whose signed community name ends in
 `.eth` and is not the community's own name, everything under it, and the comment edits and comment moderations signed
-that way. Deleting the moderations is particular to this migration: every other purge keeps them so that a ban
-outlives its comment, so an author ban issued through a moderation signed for the `.eth` name ends here. This is the
-one place pkc-js names a TLD. A comment signed for any other former name is not deleted: the community identity rule
+that way. Purging the moderations is particular to this migration: every other purge keeps them so that a ban
+outlives its comment, so an author ban issued through a moderation signed for the `.eth` name ends here. The purged
+comments are unpinned and their blocks are left to the node's next garbage collection; they are not removed from the
+blockstore one by one, which costs Kubo about two seconds a block on a node with tens of thousands of pins. This is
+the one place pkc-js names a TLD. A comment signed for any other former name is not purged: the community identity rule
 hides it, and renaming back shows it again. A client on this version rejects the pages of a community that has not
 upgraded yet and still publishes such comments, so communities upgrade before their readers do.
 
