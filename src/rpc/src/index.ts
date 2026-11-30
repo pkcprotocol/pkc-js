@@ -217,6 +217,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     private _stopsAndDeletesInProgress = new Set<Promise<RpcSuccessResult>>();
     // The server's own update listener on each started community, which keeps it filed under its current address
     private _addressChangeListeners = new WeakMap<LocalCommunity, () => void>();
+    // The startCommunity subscriptions listening to each started community (subscription id -> connection id), so
+    // setSettings can move them to the instance that replaces it
+    private _startSubscriptions = new WeakMap<LocalCommunity, Map<number, string>>();
     private _autoStartOnBoot: boolean = false;
     private _autoStartConcurrency: number;
     private _rpcStateDb: BetterSqlite3Database | undefined;
@@ -830,6 +833,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({ method: "startCommunity", subscription: subscriptionId, event, result, connectionId });
 
+        let startSubscriptions = this._startSubscriptions.get(community);
+        if (!startSubscriptions) {
+            startSubscriptions = new Map();
+            this._startSubscriptions.set(community, startSubscriptions);
+        }
+        startSubscriptions.set(subscriptionId, connectionId);
+
         const getUpdateJson = () =>
             typeof community.updatedAt === "number"
                 ? community.toJSONInternalRpcAfterFirstUpdate()
@@ -900,8 +910,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             this._untrackCommunityListener(community, "challengeverification", challengeVerificationListener);
             community.removeListener("error", errorListener);
             this._untrackCommunityListener(community, "error", errorListener);
+            this._startSubscriptions.get(community)?.delete(subscriptionId);
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
         };
+    }
+
+    // Moves every startCommunity subscription of a community to the instance that replaces it. The listeners read the
+    // instance they were set up for, so each is set up again rather than re-attached
+    private async _moveStartSubscriptions({ from, to }: { from: LocalCommunity; to: LocalCommunity }) {
+        for (const [subscriptionId, connectionId] of [...(this._startSubscriptions.get(from) ?? [])]) {
+            const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+            if (detachFromReplacedCommunity) await detachFromReplacedCommunity();
+            // the connection may have closed in the meantime, which removed its subscriptions
+            if (!this.subscriptionCleanups[connectionId]) continue;
+            this._setupStartedEvents(to, connectionId, subscriptionId);
+        }
     }
 
     async startCommunity(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
@@ -979,7 +1002,10 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_STOP_COMMUNITY_THAT_IS_NOT_RUNNING", { communityAddress: address });
         return this._runStopOrDelete({
             run: async () => {
-                const startedCommunity = await this.getStartedCommunity(address);
+                // The start this call waited for may have failed, which leaves the community not running
+                const startedCommunity = await this._waitForStartedCommunity({ address });
+                if (!startedCommunity)
+                    throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_STOP_COMMUNITY_THAT_IS_NOT_RUNNING", { communityAddress: address });
                 await startedCommunity.stop();
                 // emit last updates so subscribed instances can set their state to stopped
                 await this._postStoppingOrDeleting(startedCommunity);
@@ -1314,16 +1340,29 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                     // address
                     const filedAddress = keys(this._startedCommunities).find((address) => this._startedCommunities[address] === community);
                     if (filedAddress === undefined) return;
-                    // mark as pending so other consumers wait while we restart with the new pkc instance
+                    // mark as pending so other consumers wait while the community is replaced on the new pkc
                     this._startedCommunities[filedAddress] = "pending";
+                    // A new instance, created on the new pkc the way a boot auto-start creates one. Swapping _pkc on the
+                    // running instance left its clients manager, page clients and name-resolution cache on the old pkc:
+                    // once that pkc was destroyed the community still published its record, but every pubsub publish
+                    // failed on the closed storage, so it answered no publication (#537)
+                    let replacement: LocalCommunity | undefined;
                     try {
                         await community.stop();
-                        community._pkc = newPKC;
-                        await community.start();
-                        this._startedCommunities[filedAddress] = community;
+                        replacement = <LocalCommunity>await newPKC.createCommunity({ address: filedAddress });
+                        await this._moveStartSubscriptions({ from: community, to: replacement });
+                        await replacement.start();
+                        this._startedCommunities[filedAddress] = replacement;
+                        this._followAddressChanges(replacement);
+                        this._fileStartedCommunityUnderItsAddress(replacement);
                     } catch (error) {
                         delete this._startedCommunities[filedAddress];
                         this._log.error(`Failed to restart community ${filedAddress} on the new pkc after setSettings`, error);
+                        // tells the subscribers that their community is not started any more, and detaches them
+                        await this._postStoppingOrDeleting(replacement ?? community);
+                    } finally {
+                        const addressChangeListener = this._addressChangeListeners.get(community);
+                        if (addressChangeListener) community.removeListener("update", addressChangeListener);
                     }
                 })
             )

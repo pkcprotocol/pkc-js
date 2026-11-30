@@ -181,7 +181,8 @@ describe("PKCWsServer bookkeeping of started communities", () => {
             const stopError = await stopCall;
             expect(stopError, "stopCommunity must reject").to.be.instanceOf(Error);
             expect(stopError).to.not.be.instanceOf(TypeError);
-            expect(stopError!.message).to.include("failed");
+            // a community whose start failed is not running, and stopCommunity already has an error for that
+            expect((stopError as PKCError).code).to.equal("ERR_RPC_CLIENT_TRYING_TO_STOP_COMMUNITY_THAT_IS_NOT_RUNNING");
         });
 
         it("editCommunity edits the stored community, as it does for one that is not started", async () => {
@@ -323,10 +324,12 @@ describe("PKCWsServer bookkeeping of started communities", () => {
             expect(newPKC).to.not.equal(oldPKC);
             await retirePKC(oldPKC);
 
-            expect(running.has(community), "the community must still run after the old pkc is destroyed").to.be.true;
-            expect(community._pkc).to.equal(newPKC);
-            expect(findStartedCommunity(newPKC, { publicKey: community.publicKey })).to.equal(community);
-            expect(startedEntry(address)).to.equal(community);
+            // setSettings replaces the instance with one created on the new pkc
+            const moved = startedEntry(address) as LocalCommunity;
+            expect(running.has(moved), "the community must still run after the old pkc is destroyed").to.be.true;
+            expect(moved._pkc).to.equal(newPKC);
+            expect(findStartedCommunity(newPKC, { publicKey: community.publicKey })).to.equal(moved);
+            expect(running.has(community), "the instance it replaced must be stopped").to.be.false;
         });
 
         it("moves a community whose starter unsubscribed", async () => {
@@ -341,10 +344,12 @@ describe("PKCWsServer bookkeeping of started communities", () => {
             await setSettingsWithNewPublishInterval();
             await retirePKC(oldPKC);
 
-            expect(running.has(community), "the community must still run after the old pkc is destroyed").to.be.true;
-            expect(community._pkc).to.equal(rpcServer.pkc);
+            const moved = startedEntry(address) as LocalCommunity;
+            expect(running.has(moved), "the community must still run after the old pkc is destroyed").to.be.true;
+            expect(moved._pkc).to.equal(rpcServer.pkc);
+            expect(running.has(community), "the instance it replaced must be stopped").to.be.false;
             expect(await rpcServer.stopCommunity([{ publicKey: address }])).to.deep.equal({ success: true });
-            expect(running.has(community)).to.be.false;
+            expect(running.has(moved)).to.be.false;
         });
 
         it("communitiesSubscribe keeps listing new communities after the old pkc is retired", async () => {
