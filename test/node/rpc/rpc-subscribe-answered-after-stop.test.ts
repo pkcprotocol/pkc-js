@@ -188,6 +188,52 @@ describe("RPC subscriptions answered after the community instance was stopped", 
         expect(community.state).to.equal("stopped");
     });
 
+    // What a stopped instance must look like once the dust settles: no subscription of its own left on the server or in
+    // the client, nothing tracked for it, nothing mirrored
+    const expectNothingLeftBehind = async (community: Awaited<ReturnType<PKCType["createCommunity"]>>) => {
+        const isLive = (subscriptionId: number) =>
+            !server.unsubscribed.includes(subscriptionId) || rpcClient().subscriptionActive(subscriptionId);
+        await pollUntil(() => !server.subscriptionIdsOf("communityUpdateSubscribe").some(isLive), {
+            timeoutMs: 2_000,
+            intervalMs: 10
+        }).catch(() => {});
+        for (const subscriptionId of server.subscriptionIdsOf("communityUpdateSubscribe"))
+            expect(isLive(subscriptionId), `communityUpdate subscription ${subscriptionId} must not stay live`).to.be.false;
+        expect(findUpdatingCommunity(pkc, { publicKey: remoteCommunityPublicKey }), "no updating entry may stay tracked").to.be.undefined;
+        const mirrored = (community as unknown as { _updatingRpcCommunityInstanceWithListeners?: unknown })
+            ._updatingRpcCommunityInstanceWithListeners;
+        expect(mirrored, "the stopped instance must not mirror an updating entry").to.be.undefined;
+        expect(community.state).to.equal("stopped");
+    };
+
+    it('stop() from a statechange listener, as update() announces "updating": nothing is subscribed for the stopped instance', async () => {
+        const community = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
+        let stopped: Promise<void> | undefined;
+        community.once("statechange", (state) => {
+            if (state === "updating") stopped = community.stop();
+        });
+        await community.update();
+        await stopped;
+        await expectNothingLeftBehind(community);
+    });
+
+    it("stop() between installing the mirror and sending the subscribe: nothing is subscribed for the stopped instance", async () => {
+        const community = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
+        // update() installs the mirror of the entry it created and only then subscribes that entry. This stop() lands
+        // in between
+        const internals = community as unknown as { _initMirroringUpdatingCommunity: (updating: unknown) => Promise<void> };
+        const installMirror = internals._initMirroringUpdatingCommunity.bind(community);
+        let stopped: Promise<void> | undefined;
+        internals._initMirroringUpdatingCommunity = async (updating) => {
+            await installMirror(updating);
+            stopped = community.stop();
+        };
+        await community.update();
+        expect(stopped, "the stop() must have been injected").to.exist;
+        await stopped;
+        await expectNothingLeftBehind(community);
+    });
+
     it("getCommunity aborted while its subscribe is in flight: the answered subscription is unsubscribed", async () => {
         server.holdMethods.add("communityUpdateSubscribe");
         const abortController = new AbortController();

@@ -268,11 +268,13 @@ export class RpcRemoteCommunity extends RemoteCommunity {
 
     async _initRpcUpdateSubscription() {
         const log = this._log;
-        this._setState("updating");
         // stop() has no subscription id to unsubscribe until the response arrives, so a stop() in the meantime
-        // only bumps this count, and the response below is the run's to end
+        // only bumps this count, and the response below is the run's to end. Read before the state change: a
+        // statechange listener can call stop() while "updating" is being announced
         const stopCountAtSubscribe = this._stopCount;
         const stoppedWhileSubscribing = () => this._stopCount !== stopCountAtSubscribe;
+        this._setState("updating");
+        if (stoppedWhileSubscribing()) return;
         let subscriptionId: number;
         try {
             // The identity this instance was asked for, not the name its last record claimed: a loader by
@@ -340,9 +342,19 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         trackUpdatingCommunity(this._pkc, updatingSub);
         log("_createNewUpdatingCommunity: Creating a new entry for this._pkc._updatingCommunities", this.address);
 
-        if (updatingSub !== this)
+        if (updatingSub !== this) {
             // in pkc.createCommunity() this function is called with the community instance itself
             await this._initMirroringUpdatingCommunity(updatingSub);
+            // A stop() right after the mirror was installed took it down again, but left the entry alone: stop() only
+            // stops and untracks an entry that is "updating", and this one has not subscribed yet. Subscribing it now
+            // would start a server subscription that nothing ever stops. If another instance began mirroring the entry
+            // in the meantime it still needs the subscription, and its own stop() will end it
+            if (!updatingCommunity && this._stopCount !== stopCountBeforeCreate && updatingSub._numOfListenersForUpdatingInstance === 0) {
+                log("stop() was called after mirroring the new updating entry, not subscribing it", this.address);
+                untrackUpdatingCommunity(this._pkc, updatingSub);
+                return;
+            }
+        }
         await updatingSub._initRpcUpdateSubscription();
     }
 
@@ -356,7 +368,11 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     override async update() {
         if (this.state === "started") throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: this.address });
         if (this.state !== "stopped") return; // No need to do anything if community is already updating
+        // A statechange listener can call stop() while "updating" is being announced. That stop() has nothing to undo
+        // yet, so this run must end here instead of creating, tracking and subscribing an entry for a stopped instance
+        const stopCountBeforeAnnouncing = this._stopCount;
         this._setState("updating");
+        if (this._stopCount !== stopCountBeforeAnnouncing) return;
         try {
             const existingSub = findUpdatingCommunity(this._pkc, this._registryLookup()) as RpcRemoteCommunity | undefined;
             if (existingSub) {
