@@ -21,6 +21,8 @@ import {
     resolveWhenConditionIsTrue
 } from "../../../../dist/node/test/test-util.js";
 import { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
+import { Comment } from "../../../../dist/node/publications/comment/comment.js";
+import { findUpdatingComment } from "../../../../dist/node/pkc/tracked-instance-registry-util.js";
 import { PKCError } from "../../../../dist/node/pkc-error.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
@@ -272,6 +274,61 @@ describe("setSettings moves started communities to the new pkc", () => {
             timeoutMs: 90_000,
             message: `the comment subscriber must receive the update that counts the new reply (updatingState: ${subscribed.updatingState})`
         });
+    }, 300_000);
+
+    it("a comment subscription the client ends while setSettings is re-binding it stays ended", async () => {
+        const { server, client, community, remote, rpcUrl } = await setup({ startedBy: "auto-start" });
+        const post = await publishRandomPost({ communityAddress: community.address, pkc: remote });
+
+        // Holds the stop() of the server's comment, which is what both the re-bind and the unsubscribe wait for. Installed
+        // before the comment exists: a comment binds its methods when it is constructed
+        const oldPKC = server.pkc;
+        const stopComment = Comment.prototype.stop;
+        let holding = false;
+        let heldStops = 0;
+        let releaseStops!: () => void;
+        const stopsReleased = new Promise<void>((resolve) => (releaseStops = resolve));
+        vi.spyOn(Comment.prototype, "stop").mockImplementation(async function (this: Comment) {
+            if (holding && this._pkc === oldPKC && this.cid === post.cid) {
+                heldStops++;
+                await stopsReleased;
+            }
+            return stopComment.call(this);
+        });
+
+        const subscribed = await client.createComment({ cid: post.cid! });
+        await subscribed.update();
+        await resolveWhenConditionIsTrue({ toUpdate: subscribed, predicate: async () => typeof subscribed.updatedAt === "number" });
+        holding = true;
+
+        const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+        const current = rpcClient.settings!.pkcOptions;
+        const settingsCall = rpcClient.setSettings({
+            pkcOptions: {
+                resolveAuthorNames: current.resolveAuthorNames,
+                validatePages: current.validatePages,
+                publishInterval: current.publishInterval,
+                updateInterval: current.updateInterval,
+                noData: current.noData,
+                httpRoutersOptions: current.httpRoutersOptions,
+                userAgent: "unsubscribe-during-rebind"
+            }
+        });
+        await pollUntil(() => heldStops === 1, { timeoutMs: 20_000, message: "setSettings must reach the comment's re-bind" });
+        const clientStop = subscribed.stop(); // the client unsubscribes while the server is in the middle of the re-bind
+        await pollUntil(() => heldStops === 2, { timeoutMs: 20_000, message: "the unsubscribe must reach the server" });
+        releaseStops();
+        await Promise.all([settingsCall, clientStop]);
+
+        expect(server.pkc).to.not.equal(oldPKC);
+        // give a wrongly re-bound comment the time to show up
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(
+            findUpdatingComment(server.pkc, { cid: post.cid! }),
+            "no comment may keep updating on the server for a subscription the client ended"
+        ).to.equal(undefined);
+        const leftoverCleanups = Object.values(server.subscriptionCleanups).flatMap((cleanups) => Object.keys(cleanups));
+        expect(leftoverCleanups.length, `cleanups left: ${leftoverCleanups.join(", ")}`).to.be.lessThanOrEqual(2); // communities + settings
     }, 300_000);
 
     it("a community can still be exported after the swap", async () => {

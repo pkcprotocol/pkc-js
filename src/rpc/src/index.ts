@@ -915,14 +915,29 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         };
     }
 
+    // For a setSettings handler that binds a subscription again: false once an unsubscribe or a disconnection took the
+    // subscription away while the handler waited for `cleanup`. Both remove the entry before they wait for the cleanup
+    // themselves, so binding again here would set up listeners and a cleanup that nothing ever runs
+    private _isStillSubscribed({
+        connectionId,
+        subscriptionId,
+        cleanup
+    }: {
+        connectionId: string;
+        subscriptionId: number;
+        cleanup: () => Promise<void>;
+    }): boolean {
+        return this.subscriptionCleanups[connectionId]?.[subscriptionId] === cleanup;
+    }
+
     // Moves every startCommunity subscription of a community to the instance that replaces it. The listeners read the
     // instance they were set up for, so each is set up again rather than re-attached
     private async _moveStartSubscriptions({ from, to }: { from: LocalCommunity; to: LocalCommunity }) {
         for (const [subscriptionId, connectionId] of [...(this._startSubscriptions.get(from) ?? [])]) {
             const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
-            if (detachFromReplacedCommunity) await detachFromReplacedCommunity();
-            // the connection may have closed in the meantime, which removed its subscriptions
-            if (!this.subscriptionCleanups[connectionId]) continue;
+            if (!detachFromReplacedCommunity) continue; // unsubscribed already
+            await detachFromReplacedCommunity();
+            if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: detachFromReplacedCommunity })) continue;
             this._setupStartedEvents(to, connectionId, subscriptionId);
         }
     }
@@ -1561,9 +1576,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // destroy() stops it a minute later, and left its clients manager on that pkc: the subscription went
             // silent with the comment "stopped"
             const stopAndDetachReplacedComment = this.subscriptionCleanups[connectionId]?.[subscriptionId];
-            if (stopAndDetachReplacedComment) await stopAndDetachReplacedComment();
-            // the connection may have closed in the meantime, which removed its subscriptions
-            if (!this.subscriptionCleanups[connectionId]) return;
+            if (!stopAndDetachReplacedComment) return; // unsubscribed already
+            await stopAndDetachReplacedComment();
+            if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: stopAndDetachReplacedComment })) return;
             await this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId, newPKC);
         };
 
@@ -1719,9 +1734,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // handler, and these listeners are on the instance it stopped. Bind again: to the replacement, or to
                 // an updating instance if the restart failed
                 const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
-                if (detachFromReplacedCommunity) await detachFromReplacedCommunity();
-                // the connection may have closed in the meantime, which removed its subscriptions
-                if (!this.subscriptionCleanups[connectionId]) return;
+                if (!detachFromReplacedCommunity) return; // unsubscribed already
+                await detachFromReplacedCommunity();
+                if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: detachFromReplacedCommunity })) return;
                 await this._bindCommunityUpdateSubscription(parsedArgs, connectionId, subscriptionId, newPKC);
                 return;
             }
@@ -2433,8 +2448,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const connectionCleanups = this.subscriptionCleanups[connectionId];
         if (!connectionCleanups || !connectionCleanups[subscriptionId]) return { success: true };
 
-        await connectionCleanups[subscriptionId](); // commenting this out fixes the timeout with remove.test.js
+        // Removed before the cleanup is awaited: a setSettings handler binding this subscription again in the meantime
+        // has to see that it is gone (_isStillSubscribed)
+        const cleanup = connectionCleanups[subscriptionId];
         delete connectionCleanups[subscriptionId];
+        await cleanup(); // commenting this out fixes the timeout with remove.test.js
         return { success: true };
     }
 
@@ -2448,9 +2466,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             this._log("Disconnected from RPC client (no subscriptions to clean)", connectionId);
             return;
         }
-        for (const subscriptionId in subscriptionCleanups) {
-            await subscriptionCleanups[subscriptionId]();
+        for (const subscriptionId of keys(subscriptionCleanups)) {
+            // removed before the cleanup is awaited, as in unsubscribe()
+            const cleanup = subscriptionCleanups[subscriptionId];
             delete subscriptionCleanups[subscriptionId];
+            if (cleanup) await cleanup();
         }
         delete this.subscriptionCleanups[connectionId];
         delete this.connections[connectionId];
