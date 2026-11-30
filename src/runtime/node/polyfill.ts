@@ -8,9 +8,11 @@ import { setGlobalDispatcher, Agent, Client, WebSocket, type Dispatcher } from "
 import "@enhances/with-resolvers";
 
 // A kubo pubsub subscription (`pubsub/sub`) is a request whose response never ends: it keeps one connection busy for
-// as long as the topic is subscribed. An undici pool finds a free connection by walking its clients in order, so with
-// subscriptions in the same pool as everything else, each request to a kubo node with N subscribed communities stepped
-// over N busy clients first. At 10,000 started communities that walk was 56% of the main thread (issue #607).
+// as long as the topic is subscribed. With subscriptions in the same undici pool as everything else, a kubo node with
+// N subscribed communities has N busy clients in that pool, and undici goes over all of them in two places: when it
+// looks for a client to send a request on, and, costlier, each time a connection of the pool closes, where the agent
+// counts the pool's connected clients to decide whether the pool is still in use. At 10,000 started communities that
+// was 56% of the main thread (issue #607).
 //
 // A subscription needs no pool: it is one request on one connection for the whole life of that connection. So each
 // gets a Client of its own, which is undici's single connection, made for the request and destroyed when its
