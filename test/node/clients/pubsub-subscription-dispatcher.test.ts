@@ -39,7 +39,11 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
     });
 
     // undefined on a build that sends everything through the one global agent
-    const dispatchers = (polyfill as { httpDispatchers?: { ordinary: Agent; openPubsubSubscriptions: () => number } }).httpDispatchers;
+    const dispatchers = (
+        polyfill as {
+            httpDispatchers?: { ordinary: Agent; openPubsubSubscriptions: () => number; pubsubSubscriptionClientsMade: () => number };
+        }
+    ).httpDispatchers;
     // the dispatcher that requests other than a subscription go through
     const dispatcherOfOrdinaryRequests = () => dispatchers?.ordinary ?? (getGlobalDispatcher() as Agent);
 
@@ -76,10 +80,18 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
     });
 
     it("a subscription that fails to connect leaves nothing behind", async () => {
-        const before = dispatchers?.openPubsubSubscriptions();
-        // nothing listens on port 9 of this machine
-        await expect(fetch("http://127.0.0.1:9/api/v0/pubsub/sub?arg=topic", { method: "POST" })).rejects.toThrow();
-        await expect.poll(() => dispatchers?.openPubsubSubscriptions()).to.equal(before);
+        // a port nothing listens on: one that was just given to a server which has closed since
+        const closed = http.createServer();
+        await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+        const closedPort = (closed.address() as AddressInfo).port;
+        await new Promise((resolve) => closed.close(resolve));
+
+        const clientsMade = dispatchers?.pubsubSubscriptionClientsMade();
+        const open = dispatchers?.openPubsubSubscriptions();
+        await expect(fetch(`http://127.0.0.1:${closedPort}/api/v0/pubsub/sub?arg=topic`, { method: "POST" })).rejects.toThrow();
+        // the request did get a client of its own, and that client is gone again
+        expect(dispatchers?.pubsubSubscriptionClientsMade()).to.equal(clientsMade! + 1);
+        await expect.poll(() => dispatchers?.openPubsubSubscriptions()).to.equal(open);
     });
 
     it("the connection of a subscription is closed when the subscription ends", async () => {

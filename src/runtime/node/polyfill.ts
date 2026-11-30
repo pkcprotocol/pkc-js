@@ -28,6 +28,7 @@ const connectionOptions = { bodyTimeout: Number.MAX_SAFE_INTEGER, allowH2: false
 
 const ordinaryRequestsAgent = new Agent(connectionOptions);
 const pubsubSubscriptionClients = new Set<Client>();
+let pubsubSubscriptionClientsMade = 0;
 
 function dispatchPubsubSubscriptionOnItsOwnClient(
     origin: string | URL,
@@ -36,6 +37,7 @@ function dispatchPubsubSubscriptionOnItsOwnClient(
 ): boolean {
     const client = new Client(origin, connectionOptions);
     pubsubSubscriptionClients.add(client);
+    pubsubSubscriptionClientsMade++;
     const release = () => {
         if (!pubsubSubscriptionClients.delete(client)) return;
         // not from inside the client's own callback
@@ -70,7 +72,8 @@ function dispatchPubsubSubscriptionOnItsOwnClient(
 // Exported for the tests, which read what each holds
 export const httpDispatchers = {
     ordinary: ordinaryRequestsAgent,
-    openPubsubSubscriptions: () => pubsubSubscriptionClients.size
+    openPubsubSubscriptions: () => pubsubSubscriptionClients.size,
+    pubsubSubscriptionClientsMade: () => pubsubSubscriptionClientsMade
 };
 
 setGlobalDispatcher(
