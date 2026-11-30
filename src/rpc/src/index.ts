@@ -214,7 +214,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
     private _startedCommunities: { [address: string]: "pending" | LocalCommunity } = {};
     // stopCommunity and deleteCommunity calls still running, which setSettings waits for before it moves communities
-    private _stopsAndDeletesInProgress = new Set<Promise<RpcSuccessResult>>();
+    private _stopsAndDeletesInProgress = new Set<Promise<unknown>>(); // and editCommunity calls, see _runStopOrDelete
     // The server's own update listener on each started community, which keeps it filed under its current address
     private _addressChangeListeners = new WeakMap<LocalCommunity, () => void>();
     // The startCommunity subscriptions listening to each started community (subscription id -> connection id), so
@@ -1071,15 +1071,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         });
     }
 
-    // Keeps a stopCommunity or deleteCommunity in _stopsAndDeletesInProgress until it settles. setSettings waits for
-    // them before it restarts communities on the new pkc, or a restart would start again a community the call stops
-    private async _runStopOrDelete({ run }: { run: () => Promise<RpcSuccessResult> }): Promise<RpcSuccessResult> {
-        const stopOrDelete = run();
-        this._stopsAndDeletesInProgress.add(stopOrDelete);
+    // Keeps a stopCommunity, deleteCommunity or editCommunity in _stopsAndDeletesInProgress until it settles. setSettings
+    // waits for them before it replaces the started communities on the new pkc: a replacement would start again a
+    // community the call stops, and would open the database of a community an edit is renaming, leaving the edit unable
+    // to start the instance it stopped for the rename
+    private async _runStopOrDelete<Result>({ run }: { run: () => Promise<Result> }): Promise<Result> {
+        const call = run();
+        this._stopsAndDeletesInProgress.add(call);
         try {
-            return await stopOrDelete;
+            return await call;
         } finally {
-            this._stopsAndDeletesInProgress.delete(stopOrDelete);
+            this._stopsAndDeletesInProgress.delete(call);
         }
     }
 
@@ -1111,6 +1113,18 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         const address = this._findCommunityAddress({ name, publicKey });
         if (!address) throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_EDIT_REMOTE_COMMUNITY", { communityAddress: name || publicKey });
+        return this._runStopOrDelete({ run: () => this._editLocalCommunity({ address, editCommunityOptions, pkc }) });
+    }
+
+    private async _editLocalCommunity({
+        address,
+        editCommunityOptions,
+        pkc
+    }: {
+        address: string;
+        editCommunityOptions: ReturnType<typeof parseCommunityEditOptionsSchemaWithPKCErrorIfItFails>;
+        pkc: PKC;
+    }): Promise<RpcLocalCommunityUpdateResultType> {
         // A start still pending is awaited, so the edit applies to the started community instead of moving the DB out
         // from under it. If that start fails, the edit goes to the stored community
         const startedCommunity = await this._waitForStartedCommunity({ address });

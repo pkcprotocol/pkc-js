@@ -277,6 +277,87 @@ describe("setSettings moves started communities to the new pkc", () => {
         });
     }, 300_000);
 
+    // "rename-midway" holds the edit after it stopped the community for the rename and before it renamed the database
+    for (const kind of ["title", "rename", "rename-midway"] as const)
+        it(`an editCommunity (${kind}) in progress when setSettings runs is not lost, and the community keeps running`, async () => {
+            const { server, privateServer, client, community, rpcUrl, startedCommunity } = await setup({ startedBy: "client" });
+            const publicKey = community.publicKey!;
+            const running = () => {
+                const entry = Object.values(privateServer._startedCommunities).find(
+                    (candidate) => candidate instanceof LocalCommunity && candidate.publicKey === publicKey
+                );
+                return entry instanceof LocalCommunity ? entry : undefined;
+            };
+
+            // Hold the edit of the started instance once the server has handed it the call
+            const before = startedCommunity();
+            // (on the instance: a community binds its methods when it is constructed)
+            const editCommunity = before.edit.bind(before);
+            let heldEdits = 0;
+            let releaseEdit!: () => void;
+            const editReleased = new Promise<void>((resolve) => (releaseEdit = resolve));
+            if (kind === "rename-midway") {
+                const dbHandler = before._dbHandler;
+                const changeDbFilename = dbHandler.changeDbFilename.bind(dbHandler);
+                dbHandler.changeDbFilename = async (...args: Parameters<typeof changeDbFilename>) => {
+                    heldEdits++;
+                    await editReleased;
+                    return changeDbFilename(...args);
+                };
+            } else
+                before.edit = async (...args: Parameters<LocalCommunity["edit"]>) => {
+                    heldEdits++;
+                    await editReleased;
+                    return editCommunity(...args);
+                };
+
+            const newTitle = `edited during setSettings ${Date.now()}`;
+            const newAddress = `edited-during-setsettings-${Date.now()}.bso`;
+            const clientEdit = (kind === "title" ? community.edit({ title: newTitle }) : community.edit({ address: newAddress })).then(
+                (): undefined => undefined,
+                (error: unknown) => error
+            );
+            await pollUntil(() => heldEdits === 1, { timeoutMs: 20_000, message: "the edit must reach the started community" });
+
+            const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+            const current = rpcClient.settings!.pkcOptions;
+            const oldPKC = server.pkc;
+            const settingsCall = rpcClient.setSettings({
+                pkcOptions: {
+                    resolveAuthorNames: current.resolveAuthorNames,
+                    validatePages: current.validatePages,
+                    publishInterval: current.publishInterval,
+                    updateInterval: current.updateInterval,
+                    noData: current.noData,
+                    httpRoutersOptions: current.httpRoutersOptions,
+                    userAgent: `edit-during-setsettings-${kind}`
+                }
+            });
+            // long enough for setSettings to go ahead with the move if it does not wait for the edit
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            releaseEdit();
+            await settingsCall;
+            const editError = await clientEdit;
+            if (!oldPKC.destroyed) await oldPKC.destroy(); // what the server's 60s timer does
+
+            expect(editError, `the edit must succeed: ${String(editError)}`).to.equal(undefined);
+            const now = running();
+            expect(now, "the community must still be filed as started").to.be.instanceOf(LocalCommunity);
+            expect(now!.started, "and must be running").to.equal(true);
+            expect(now!._pkc, "on the pkc setSettings switched to").to.equal(server.pkc);
+            const duplicates = Object.values(privateServer._startedCommunities).filter(
+                (candidate) => candidate instanceof LocalCommunity && candidate.publicKey === publicKey
+            );
+            expect(duplicates.length, "filed once").to.equal(1);
+            // .state, not .started: `started` says the community runs somewhere, on whichever instance
+            expect(before === now || before.state !== "started", "the instance that was replaced must not be running too").to.equal(true);
+            if (kind === "title") expect(now!.title, "the edit must not be lost").to.equal(newTitle);
+            else {
+                expect(now!.address, "the rename must not be lost").to.equal(newAddress);
+                expect(Object.keys(privateServer._startedCommunities), "filed under its new address").to.include(newAddress);
+            }
+        }, 300_000);
+
     it("a client that opened a community after it was started can still export it after the swap", async () => {
         // Its export calls reach the server after the start, so the instance the server keeps for exports is the started
         // community itself, which the swap stops and replaces
