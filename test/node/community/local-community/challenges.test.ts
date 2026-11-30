@@ -12,7 +12,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "../../../../dist/node/lru-cache.js";
 import {
     buildRuntimeChallengeRequest,
     buildRuntimeChallengeRequestPublication,

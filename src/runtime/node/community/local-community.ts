@@ -14,7 +14,7 @@ import type {
     AnchorPublishPreparation,
     PublishedAnchorRecord
 } from "../../../community/types.js";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "../../../lru-cache.js";
 import { PageGenerator } from "./page-generator.js";
 import { DbHandler } from "./db-handler.js";
 import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";

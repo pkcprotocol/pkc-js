@@ -136,7 +136,7 @@ import type {
     CommunityEditPublicationOptionsToSign,
     CommunityEditPubsubMessagePublication
 } from "../publications/community-edit/types.js";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "../lru-cache.js";
 import { PKCTypedEmitter } from "../clients/pkc-typed-emitter.js";
 import type { PageTypeJson } from "../pages/types.js";
 // helia/libp2p is the single heaviest subgraph to import (issue #120). It is only needed when the

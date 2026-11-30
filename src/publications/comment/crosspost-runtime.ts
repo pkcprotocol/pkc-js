@@ -19,7 +19,7 @@ import { MAX_CROSSPOST_DEPTH } from "./crosspost-depth.js";
 import { sha256 } from "js-sha256";
 import { mergeAuthorProps } from "../../unknown-props.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
-import type { LRUCache } from "lru-cache";
+import type { LRUCache } from "../../lru-cache.js";
 import type { Crosspost } from "./schema.js";
 import type { CrosspostRuntime } from "./types.js";
 

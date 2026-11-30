@@ -15,7 +15,7 @@ import type { DecryptedChallengeRequestPublication } from "./pubsub-messages/typ
 import { ChainTickerSchema, NameResolverSchema, PKCParsedOptionsSchema, PKCUserOptionsSchema } from "./schema.js";
 import PKCRpcClient from "./clients/rpc-client/pkc-rpc-client.js";
 import type { PKCWsServerSettingsSerialized } from "./rpc/src/types.js";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "./lru-cache.js";
 import type { CommunityIpfsType } from "./community/types.js";
 import type { PageIpfs } from "./pages/types.js";
 import type { CommentIpfsType } from "./publications/comment/types.js";
