@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.168](https://github.com/pkcprotocol/pkc-js/compare/v0.0.167...v0.0.168) (2026-11-30)
+
+### Bug Fixes
+
+* **rpc:** keep started communities across setSettings and auto-start, end late subscriptions ([#519](https://github.com/pkcprotocol/pkc-js/issues/519)) ([c408d2e](https://github.com/pkcprotocol/pkc-js/commit/c408d2e1709c1a577950c55c3a4ddc90f2d08d48)), closes [#516](https://github.com/pkcprotocol/pkc-js/issues/516) [#517](https://github.com/pkcprotocol/pkc-js/issues/517) [#537](https://github.com/pkcprotocol/pkc-js/issues/537) [#537](https://github.com/pkcprotocol/pkc-js/issues/537) [#632](https://github.com/pkcprotocol/pkc-js/issues/632)
+
 ## [0.0.167](https://github.com/pkcprotocol/pkc-js/compare/v0.0.166...v0.0.167) (2026-11-28)
 
 ### Bug Fixes
