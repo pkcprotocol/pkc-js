@@ -16,6 +16,8 @@ import {
     mockRpcServerForTests,
     createSubWithNoChallenge,
     publishRandomPost,
+    publishRandomReply,
+    generateMockPost,
     resolveWhenConditionIsTrue
 } from "../../../../dist/node/test/test-util.js";
 import { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -31,6 +33,8 @@ interface ServerPrivateAccess {
     _internalStartCommunity: (address: string) => Promise<LocalCommunity>;
     _trackedCommunityListeners: WeakMap<LocalCommunity, Map<string, Set<() => void>>>;
     _addressChangeListeners: WeakMap<LocalCommunity, () => void>;
+    _retirePKCIfNeeded: (pkc: PKCType) => Promise<void>;
+    _postStoppingOrDeleting: (community: LocalCommunity) => Promise<void>;
 }
 
 const defaultKuboUrl = "http://localhost:15001/api/v0";
@@ -114,7 +118,14 @@ describe("setSettings moves started communities to the new pkc", () => {
 
         let settingsRound = 0;
         // setSettings, then what the server's 60s timer does to the pkc it replaced
-        const swapPkcAndRetireOldOne = async ({ kuboRpcClientsOptions }: { kuboRpcClientsOptions?: string[] } = {}) => {
+        const swapPkcAndRetireOldOne = async ({
+            kuboRpcClientsOptions,
+            retire = "destroy"
+        }: {
+            kuboRpcClientsOptions?: string[];
+            // "as-the-server-does": the server's own check, which keeps a pkc that still has a publication on it
+            retire?: "destroy" | "as-the-server-does";
+        } = {}) => {
             const current = rpcClient.settings!.pkcOptions;
             const oldPKC = server.pkc;
             await rpcClient.setSettings({
@@ -130,8 +141,10 @@ describe("setSettings moves started communities to the new pkc", () => {
                 }
             });
             expect(server.pkc, "setSettings must have swapped the server pkc").to.not.equal(oldPKC);
-            await oldPKC.destroy();
-            expect(oldPKC.destroyed).to.equal(true);
+            if (retire === "destroy") {
+                await oldPKC.destroy();
+                expect(oldPKC.destroyed).to.equal(true);
+            } else await privateServer._retirePKCIfNeeded(oldPKC);
             return { oldPKC, newPKC: server.pkc };
         };
 
@@ -185,6 +198,242 @@ describe("setSettings moves started communities to the new pkc", () => {
         });
         expect(community.started).to.equal(true);
     }, 300_000);
+
+    it("an update subscription to a started community keeps receiving its updates after the swap", async () => {
+        // update(), not start(): the server binds this subscription to the instance it is running
+        const { community, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+        await community.update();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+        await swapPkcAndRetireOldOne();
+
+        let updatesAfterPublish = 0;
+        const post = await publishRandomPost({ communityAddress: community.address, pkc: remote });
+        community.on("update", () => updatesAfterPublish++);
+        // the post reaching the community's pages is an update only the instance that runs now can produce
+        await pollUntil(() => JSON.stringify(community.raw.communityIpfs?.posts ?? "").includes(post.cid!), {
+            timeoutMs: 60_000,
+            message: `the update subscriber must receive the record that lists the new post (updates since the publish: ${updatesAfterPublish})`
+        });
+    }, 300_000);
+
+    // The subscriptions below are not to a community this server runs. setSettings moves them by assigning _pkc on the
+    // instance they already have, which is the pattern that broke started communities (#537)
+    it("an update subscription to a community another node runs keeps receiving its updates after the swap", async () => {
+        const { client, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+        pkcsToDestroy.push(otherNode);
+        const otherCommunity = await createSubWithNoChallenge({}, otherNode);
+        await otherCommunity.start();
+        await resolveWhenConditionIsTrue({ toUpdate: otherCommunity, predicate: async () => typeof otherCommunity.updatedAt === "number" });
+
+        const subscribed = await client.createCommunity({ address: otherCommunity.address });
+        await subscribed.update();
+        await resolveWhenConditionIsTrue({ toUpdate: subscribed, predicate: async () => typeof subscribed.updatedAt === "number" });
+        await swapPkcAndRetireOldOne();
+
+        const post = await publishRandomPost({ communityAddress: otherCommunity.address, pkc: remote });
+        await pollUntil(() => JSON.stringify(subscribed.raw.communityIpfs?.posts ?? "").includes(post.cid!), {
+            timeoutMs: 90_000,
+            message: `the update subscriber must receive the record that lists the new post (updatingState: ${subscribed.updatingState})`
+        });
+    }, 300_000);
+
+    it("a comment update subscription keeps receiving updates after the swap", async () => {
+        const { client, community, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+        const post = await publishRandomPost({ communityAddress: community.address, pkc: remote });
+        const subscribed = await client.createComment({ cid: post.cid! });
+        await subscribed.update();
+        await resolveWhenConditionIsTrue({ toUpdate: subscribed, predicate: async () => typeof subscribed.updatedAt === "number" });
+        await swapPkcAndRetireOldOne();
+
+        await publishRandomReply({ parentComment: post as Parameters<typeof publishRandomReply>[0]["parentComment"], pkc: remote });
+        await pollUntil(() => (subscribed.replyCount ?? 0) >= 1, {
+            timeoutMs: 90_000,
+            message: `the comment subscriber must receive the update that counts the new reply (updatingState: ${subscribed.updatingState})`
+        });
+    }, 300_000);
+
+    it("a comment update subscription under a community another node runs keeps receiving updates after the swap", async () => {
+        const { client, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+        pkcsToDestroy.push(otherNode);
+        const otherCommunity = await createSubWithNoChallenge({}, otherNode);
+        await otherCommunity.start();
+        await resolveWhenConditionIsTrue({ toUpdate: otherCommunity, predicate: async () => typeof otherCommunity.updatedAt === "number" });
+
+        const post = await publishRandomPost({ communityAddress: otherCommunity.address, pkc: remote });
+        const subscribed = await client.createComment({ cid: post.cid! });
+        await subscribed.update();
+        await resolveWhenConditionIsTrue({ toUpdate: subscribed, predicate: async () => typeof subscribed.updatedAt === "number" });
+        await swapPkcAndRetireOldOne();
+
+        await publishRandomReply({ parentComment: post as Parameters<typeof publishRandomReply>[0]["parentComment"], pkc: remote });
+        await pollUntil(() => (subscribed.replyCount ?? 0) >= 1, {
+            timeoutMs: 90_000,
+            message: `the comment subscriber must receive the update that counts the new reply (updatingState: ${subscribed.updatingState})`
+        });
+    }, 300_000);
+
+    it("a community can still be exported after the swap", async () => {
+        const { community, swapPkcAndRetireOldOne } = await setup({ startedBy: "client" });
+        const exportDone = async (exportId: string) =>
+            pollUntil(() => community.exports.some((record) => record.exportId === exportId && record.progress === 1), {
+                timeoutMs: 60_000,
+                message: `export ${exportId} must complete: ${JSON.stringify(community.exports)}`
+            });
+        await exportDone((await community.export()).exportId); // control, and it makes the server cache its instance
+        await swapPkcAndRetireOldOne();
+        await exportDone((await community.export()).exportId);
+        expect(community.exports.length, "the exports made before the swap must still be listed").to.equal(2);
+    }, 300_000);
+
+    it("setSettings keeps the server's own data path, whatever the client sends", async () => {
+        const { server, client, community, remote, rpcUrl, startedCommunity } = await setup({ startedBy: "client" });
+        const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+        const current = rpcClient.settings!.pkcOptions;
+        const serverDataPath = server.pkc.dataPath;
+        expect(serverDataPath).to.be.a("string");
+        const optionsWith = (extra: { dataPath: string; userAgent: string }) => ({
+            pkcOptions: {
+                resolveAuthorNames: current.resolveAuthorNames,
+                validatePages: current.validatePages,
+                publishInterval: current.publishInterval,
+                updateInterval: current.updateInterval,
+                noData: current.noData,
+                httpRoutersOptions: current.httpRoutersOptions,
+                kuboRpcClientsOptions: [defaultKuboUrl],
+                ...extra
+            }
+        });
+
+        // another option changes too, so the settings are applied: the data path is not
+        const oldPKC = server.pkc;
+        await rpcClient.setSettings(optionsWith({ dataPath: temporaryDirectory(), userAgent: "data-path-test" }));
+        expect(server.pkc).to.not.equal(oldPKC);
+        expect(server.pkc.dataPath, "the server must keep its own data path").to.equal(serverDataPath);
+        await pollUntil(() => rpcClient.settings?.pkcOptions.userAgent === "data-path-test", {
+            timeoutMs: 10_000,
+            message: "the settings subscribers must be told"
+        });
+        expect(rpcClient.settings!.pkcOptions.dataPath).to.equal(serverDataPath);
+        await oldPKC.destroy();
+        expect(startedCommunity().started, "the community must still run, under the same data path").to.equal(true);
+        await publishRandomPost({ communityAddress: community.address, pkc: remote });
+
+        // The settings the server reports, sent back with only the data path changed: nothing to apply, so the pkc is
+        // not swapped and nothing restarts
+        const pkcBefore = server.pkc;
+        type SetSettingsParam = Parameters<typeof rpcClient.setSettings>[0];
+        const reportedWithAnotherDataPath = {
+            pkcOptions: { ...rpcClient.settings!.pkcOptions, dataPath: temporaryDirectory() }
+        } as unknown as SetSettingsParam;
+        await rpcClient.setSettings(reportedWithAnotherDataPath);
+        expect(server.pkc, "a call that differs only in dataPath must change nothing").to.equal(pkcBefore);
+    }, 300_000);
+
+    it("setSettings completes when a restart fails and telling the subscribers fails too", async () => {
+        const { server, privateServer, client, community, rpcUrl } = await setup({ startedBy: "client" });
+        const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+        const current = rpcClient.settings!.pkcOptions;
+        const oldPKC = server.pkc;
+
+        vi.spyOn(LocalCommunity.prototype, "start").mockRejectedValueOnce(new Error("restart on the new pkc failed"));
+        vi.spyOn(privateServer, "_postStoppingOrDeleting").mockRejectedValueOnce(new Error("telling the subscribers failed"));
+        await rpcClient.setSettings({
+            pkcOptions: {
+                resolveAuthorNames: current.resolveAuthorNames,
+                validatePages: current.validatePages,
+                publishInterval: current.publishInterval,
+                updateInterval: current.updateInterval,
+                noData: current.noData,
+                httpRoutersOptions: current.httpRoutersOptions,
+                userAgent: "failed-restart-and-failed-notify"
+            }
+        });
+
+        expect(server.pkc, "setSettings must have swapped the server pkc").to.not.equal(oldPKC);
+        expect(community.address in privateServer._startedCommunities).to.equal(false);
+        await pollUntil(() => rpcClient.settings?.pkcOptions.userAgent === "failed-restart-and-failed-notify", {
+            timeoutMs: 10_000,
+            message: "the settings subscribers must still be told"
+        });
+    }, 300_000);
+
+    describe("publications", () => {
+        const questionChallenge = { settings: { challenges: [{ name: "question", options: { question: "1+1=?", answer: "2" } }] } };
+
+        // Publishes over RPC, runs `betweenChallengeAndAnswer` once the challenge arrived, then answers it
+        const publishAnsweringTheChallenge = async ({
+            client,
+            communityAddress,
+            betweenChallengeAndAnswer
+        }: {
+            client: PKCType;
+            communityAddress: string;
+            betweenChallengeAndAnswer: () => Promise<unknown>;
+        }) => {
+            const post = await generateMockPost({ communityAddress, pkc: client });
+            const errors: string[] = [];
+            post.on("error", (error) => errors.push(String((error as Error)?.message || error)));
+            let challengeSuccess: boolean | undefined;
+            let reason: string | undefined;
+            post.on("challengeverification", (verification) => {
+                challengeSuccess = verification.challengeSuccess;
+                reason = verification.reason;
+            });
+            const challengeArrived = new Promise<void>((resolve) => post.once("challenge", () => resolve()));
+            await post.publish();
+            await challengeArrived;
+            await betweenChallengeAndAnswer();
+            await post.publishChallengeAnswers({ challengeAnswers: { "0": "2" } }).catch((e: unknown) => errors.push(String(e)));
+            await pollUntil(() => challengeSuccess !== undefined || post.publishingState === "failed", {
+                timeoutMs: 100_000,
+                message: `the publication must end, one way or the other (publishingState: ${post.publishingState}, errors: ${JSON.stringify(errors)})`
+            }).catch((e: Error) => errors.push(e.message));
+            return { challengeSuccess, reason, publishingState: post.publishingState, errors };
+        };
+
+        it("a publication made over RPC after the swap succeeds", async () => {
+            const { client, community, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+            await swapPkcAndRetireOldOne();
+            await publishRandomPost({ communityAddress: community.address, pkc: client });
+        }, 300_000);
+
+        it("a publication to another node's community that is waiting for its challenge answer survives the swap", async () => {
+            const { client, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+            const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+            pkcsToDestroy.push(otherNode);
+            const otherCommunity = await otherNode.createCommunity({});
+            await otherCommunity.edit(questionChallenge);
+            await otherCommunity.start();
+            await resolveWhenConditionIsTrue({
+                toUpdate: otherCommunity,
+                predicate: async () => typeof otherCommunity.updatedAt === "number"
+            });
+
+            const outcome = await publishAnsweringTheChallenge({
+                client,
+                communityAddress: otherCommunity.address,
+                betweenChallengeAndAnswer: () => swapPkcAndRetireOldOne({ retire: "as-the-server-does" })
+            });
+            expect(outcome, JSON.stringify(outcome)).to.include({ challengeSuccess: true });
+        }, 300_000);
+
+        it("a publication to this server's own community that is waiting for its challenge answer is answered, not left hanging", async () => {
+            const { client, community, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+            await community.edit(questionChallenge);
+
+            const outcome = await publishAnsweringTheChallenge({
+                client,
+                communityAddress: community.address,
+                betweenChallengeAndAnswer: () => swapPkcAndRetireOldOne({ retire: "as-the-server-does" })
+            });
+            // The community instance that issued the challenge was stopped by the swap, so the exchange cannot be
+            // completed. What the publisher must get is an answer, not silence
+            expect(outcome.challengeSuccess, `the publication must be answered: ${JSON.stringify(outcome)}`).to.be.a("boolean");
+            if (outcome.challengeSuccess === false) expect(outcome.reason, JSON.stringify(outcome)).to.be.a("string");
+        }, 300_000);
+    });
 
     it("unsubscribing and stopCommunity after the swap act on the community that is running now", async () => {
         const { privateServer, community, rpcUrl, startedCommunity, swapPkcAndRetireOldOne } = await setup({ startedBy: "client" });

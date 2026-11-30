@@ -1349,7 +1349,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                     let replacement: LocalCommunity | undefined;
                     try {
                         await community.stop();
-                        replacement = <LocalCommunity>await newPKC.createCommunity({ address: filedAddress });
+                        const created = await newPKC.createCommunity({ address: filedAddress });
+                        // new settings with another dataPath: the community is not one of the new pkc's
+                        if (!(created instanceof LocalCommunity))
+                            throw new Error(`Community ${filedAddress} is not a local community of the new pkc`);
+                        replacement = created;
                         await this._moveStartSubscriptions({ from: community, to: replacement });
                         await replacement.start();
                         this._startedCommunities[filedAddress] = replacement;
@@ -1358,8 +1362,16 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                     } catch (error) {
                         delete this._startedCommunities[filedAddress];
                         this._log.error(`Failed to restart community ${filedAddress} on the new pkc after setSettings`, error);
-                        // tells the subscribers that their community is not started any more, and detaches them
-                        await this._postStoppingOrDeleting(replacement ?? community);
+                        // tells the subscribers that their community is not started any more, and detaches them. It must
+                        // not throw: setSettings has installed the new pkc by now and has to finish
+                        try {
+                            await this._postStoppingOrDeleting(replacement ?? community);
+                        } catch (notifyError) {
+                            this._log.error(
+                                `Failed to tell the subscribers of ${filedAddress} that it is not started any more`,
+                                notifyError
+                            );
+                        }
                     } finally {
                         const addressChangeListener = this._addressChangeListeners.get(community);
                         if (addressChangeListener) community.removeListener("update", addressChangeListener);
@@ -1373,6 +1385,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const runSetSettings = async () => {
             const settings = parseSetNewSettingsPKCWsServerSchemaWithPKCErrorIfItFails(params[0]);
             const currentSettings = this._serializeSettingsFromPKC(this.pkc);
+            // The data path stays the server's own, whatever the client sent. The started communities, their keys and
+            // this server's state live under it, so a client moving it would strand all of them, and it would let a
+            // client point the server at any directory. Applied before the comparison, so a call that differs only in
+            // dataPath is the no-op it should be
+            settings.pkcOptions = { ...settings.pkcOptions, dataPath: currentSettings.pkcOptions.dataPath };
             if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentSettings.pkcOptions)) {
                 this._log("setSettings: RPC client called setSettings with the same settings as the current one, aborting");
                 return;
@@ -1435,9 +1452,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     }
 
     async commentUpdateSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
-        const logUpdate = this._log;
         const parsedCommentUpdateArgs = parseRpcCidParam(params[0]);
         const subscriptionId = generateSubscriptionId();
+        await this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId);
+        return { subscriptionId };
+    }
+
+    // pkcOfSettingsChange: only for the settings handler below, which runs inside setSettings and so cannot wait for
+    // it through _getPKCInstance()
+    private async _bindCommentUpdateSubscription(
+        parsedCommentUpdateArgs: ReturnType<typeof parseRpcCidParam>,
+        connectionId: string,
+        subscriptionId: number,
+        pkcOfSettingsChange?: PKC
+    ) {
+        const logUpdate = this._log;
 
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
@@ -1450,7 +1479,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         let sentCommentIpfsUpdateEvent = false;
         let lastSentNameResolved: boolean | undefined = undefined;
-        const pkc = await this._getPKCInstance();
+        const pkc = pkcOfSettingsChange ?? (await this._getPKCInstance());
         const comment = await pkc.createComment(parsedCommentUpdateArgs);
         const sendUpdate = () => {
             if (!sentCommentIpfsUpdateEvent && comment.raw.comment) {
@@ -1528,9 +1557,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         };
 
         this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
-            // TODO need to clean up and remove old comment here, and create a new comment
-            comment._pkc = newPKC;
-            await comment.update();
+            // A new comment on the new pkc. Assigning comment._pkc left the comment tracked by the old pkc, whose
+            // destroy() stops it a minute later, and left its clients manager on that pkc: the subscription went
+            // silent with the comment "stopped"
+            const stopAndDetachReplacedComment = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+            if (stopAndDetachReplacedComment) await stopAndDetachReplacedComment();
+            // the connection may have closed in the meantime, which removed its subscriptions
+            if (!this.subscriptionCleanups[connectionId]) return;
+            await this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId, newPKC);
         };
 
         // if fail, cleanup
@@ -1548,8 +1582,6 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             if (cleanup) await cleanup();
             throw e;
         }
-
-        return { subscriptionId };
     }
 
     async communityUpdateSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
@@ -1561,7 +1593,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         return { subscriptionId };
     }
 
-    private async _bindCommunityUpdateSubscription(parsedArgs: CommunityIdentifierRpcParam, connectionId: string, subscriptionId: number) {
+    // pkcOfSettingsChange: only for the settings handler below, which runs inside setSettings and so cannot wait for
+    // it through _getPKCInstance()
+    private async _bindCommunityUpdateSubscription(
+        parsedArgs: CommunityIdentifierRpcParam,
+        connectionId: string,
+        subscriptionId: number,
+        pkcOfSettingsChange?: PKC
+    ) {
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
                 method: "communityUpdateNotification",
@@ -1571,7 +1610,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 connectionId
             });
 
-        const pkc = await this._getPKCInstance();
+        const pkc = pkcOfSettingsChange ?? (await this._getPKCInstance());
         const startedCommunity = findStartedCommunity(pkc, parsedArgs);
         const isStartedCommunity = Boolean(startedCommunity);
         const community = startedCommunity || <LocalCommunity | RemoteCommunity>await pkc.createCommunity(parsedArgs);
@@ -1675,6 +1714,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         };
 
         this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
+            if (isStartedCommunity) {
+                // setSettings replaced the started community with a new instance on the new pkc before it ran this
+                // handler, and these listeners are on the instance it stopped. Bind again: to the replacement, or to
+                // an updating instance if the restart failed
+                const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+                if (detachFromReplacedCommunity) await detachFromReplacedCommunity();
+                // the connection may have closed in the meantime, which removed its subscriptions
+                if (!this.subscriptionCleanups[connectionId]) return;
+                await this._bindCommunityUpdateSubscription(parsedArgs, connectionId, subscriptionId, newPKC);
+                return;
+            }
             // TODO this may need changing
             if (!isStartedCommunity) {
                 intentionalStopInFlight = true;
