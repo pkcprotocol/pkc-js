@@ -55,7 +55,8 @@ describe.concurrent(`pkc._startedCommunities`, () => {
 
                 expect(findStartedCommunity(isolatedPKC, { publicKey: originalAddress })).to.equal(startedCommunity);
                 expect(findStartedCommunity(isolatedPKC, { name: bsoAddress })).to.equal(startedCommunity);
-                expect(findStartedCommunity(isolatedPKC, { name: ethAddress })).to.equal(startedCommunity);
+                // another name, held in another registry (issue #636)
+                expect(findStartedCommunity(isolatedPKC, { name: ethAddress })).to.be.undefined;
                 expect(findStartedCommunity(isolatedPKC, { name: bsoAddress })).to.equal(startedCommunity);
                 expect(findStartedCommunity(isolatedPKC, { publicKey })).to.equal(startedCommunity);
                 expect(listStartedCommunities(isolatedPKC)).to.deep.equal([startedCommunity]);

@@ -1647,20 +1647,19 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     });
 });
 
-// Issue #424: `.bso` and `.eth` are one ENS name, and ENS is case-insensitive, so a whitelist or blacklist entry
-// must match its owner under any spelling. The address lists go through the same identity matcher as excludes
-// and role keys. For the whitelist the bug locks the owner out; for the blacklist it lets a blacklisted author
-// through by publishing under another spelling of their own name.
-describe("whitelist/blacklist match a listed name across .bso/.eth spellings and letter case (#424)", () => {
+// Issue #636: `x.bso` and `x.eth` are different names in different registries, and a published author name never
+// has an uppercase letter, so a whitelist or blacklist entry is about exactly one name: the string the author
+// published. The address lists go through the same identity matcher as excludes and role keys. Until this was
+// fixed the two TLDs and any letter case were one name (issue #424), and whoever registered `x.bso` passed a
+// whitelist entry for `x.eth`.
+describe("whitelist/blacklist match a listed name only as the exact name the author published (#636)", () => {
     const owner = signers[6];
     const impostor = signers[7];
-    // Answers like the production resolver: one record, reachable through every spelling.
+    // Every spelling used below resolves to the owner, so a non-match is never the resolver's doing
     const community = {
         _log: testLog,
         _clientsManager: {
-            resolveAuthorNameIfNeeded: async ({ authorName }: { authorName: string }) => ({
-                resolvedAuthorName: authorName.toLowerCase().replace(/\.bso$/, ".eth") === "listed-424.eth" ? owner.address : null
-            })
+            resolveAuthorNameIfNeeded: async () => ({ resolvedAuthorName: owner.address })
         },
         _pkc: PKC()
     } as unknown as LocalCommunity;
@@ -1690,39 +1689,43 @@ describe("whitelist/blacklist match a listed name across .bso/.eth spellings and
         } as Parameters<typeof challengeFile.getChallenge>[0]);
     };
 
-    const spellings = [
-        ["listed-424.eth", "listed-424.bso"],
-        ["listed-424.bso", "listed-424.eth"],
-        ["Listed-424.bso", "listed-424.bso"],
-        ["Listed-424.eth", "listed-424.bso"],
-        ["listed-424.BSO", "listed-424.eth"],
-        ["LISTED-424.ETH", "listed-424.bso"]
+    const otherSpellings = [
+        ["listed-636.eth", "listed-636.bso"],
+        ["listed-636.bso", "listed-636.eth"],
+        ["Listed-636.bso", "listed-636.bso"],
+        ["listed-636.BSO", "listed-636.bso"],
+        ["Listed-636.eth", "listed-636.eth"]
     ] as const;
 
-    for (const [listed, authorName] of spellings) {
-        it(`whitelist "${listed}" lets its owner publishing as ${authorName} through`, async () => {
-            expect(await runListChallenge({ name: "whitelist", listed, authorName })).to.deep.equal({ success: true });
+    for (const [listed, authorName] of otherSpellings) {
+        it(`whitelist "${listed}" does not let an author publishing as ${authorName} through`, async () => {
+            expect(await runListChallenge({ name: "whitelist", listed, authorName })).to.deep.equal({
+                success: false,
+                error: "You're not whitelisted."
+            });
         });
 
-        it(`blacklist "${listed}" blocks its owner publishing as ${authorName}`, async () => {
-            expect(await runListChallenge({ name: "blacklist", listed, authorName })).to.deep.equal({
+        it(`blacklist "${listed}" does not block an author publishing as ${authorName}`, async () => {
+            expect(await runListChallenge({ name: "blacklist", listed, authorName })).to.deep.equal({ success: true });
+        });
+    }
+
+    for (const name of ["listed-636.bso", "listed-636.eth"]) {
+        it(`whitelist "${name}" lets its owner publishing as ${name} through`, async () => {
+            expect(await runListChallenge({ name: "whitelist", listed: name, authorName: name })).to.deep.equal({ success: true });
+        });
+
+        it(`blacklist "${name}" blocks its owner publishing as ${name}`, async () => {
+            expect(await runListChallenge({ name: "blacklist", listed: name, authorName: name })).to.deep.equal({
                 success: false,
                 error: "You're blacklisted."
             });
         });
     }
 
-    // Guards for the fix: normalizing the comparison must not loosen the binding to the signer.
-    it("whitelist still rejects an impostor claiming the other spelling of a listed name", async () => {
+    it("whitelist rejects an impostor claiming a listed name", async () => {
         expect(
-            await runListChallenge({ name: "whitelist", listed: "listed-424.eth", authorName: "listed-424.bso", signer: impostor })
+            await runListChallenge({ name: "whitelist", listed: "listed-636.bso", authorName: "listed-636.bso", signer: impostor })
         ).to.deep.equal({ success: false, error: "You're not whitelisted." });
-    });
-
-    it("blacklist does not block an impostor claiming the other spelling of a listed name", async () => {
-        // The listed name is not theirs, so the entry is not about them.
-        expect(
-            await runListChallenge({ name: "blacklist", listed: "listed-424.eth", authorName: "listed-424.bso", signer: impostor })
-        ).to.deep.equal({ success: true });
     });
 });

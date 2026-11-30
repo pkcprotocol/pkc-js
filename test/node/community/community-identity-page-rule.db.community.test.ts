@@ -1,7 +1,8 @@
 // Issue #401: which rows a community's pages, counts and stats include, by the comment's signed community fields and the
 // community's current address. The rule is always on and mirrors client page verification (verifyPageComment), so the
 // server never hides a row a client would accept and never publishes one a client would reject:
-// - a community with a name: a row with a communityName must carry that name or its .eth/.bso alias; rows without a name pass
+// - a community with a name: a row with a communityName must carry exactly that name; rows without a name pass. No
+//   spelling is an alias of another: `board-a.eth` is a different name than `board-a.bso` (issue #636)
 // - a community without a name: a row with a communityPublicKey must carry the community's key; rows without a key pass
 // The rows below are the shapes a community's database can hold: key + name (published under a name), key only (published
 // while the community had no name), and name only (migrated pre-v37 domain rows, whose communityPublicKey is NULL).
@@ -20,7 +21,8 @@ const testLog = Logger({ namespace: "pkc-js:test:community-identity-page-rule" }
 
 const COMMUNITY_KEY = "12D3KooWCommunityIdentityRuleKey";
 const NAME_A = "board-a.bso";
-const NAME_A_ALIAS = "board-a.eth";
+// The same label under .eth: another name, in another registry
+const NAME_A_ETH = "board-a.eth";
 const NAME_B = "board-b.bso";
 
 const now = Math.floor(Date.now() / 1000);
@@ -31,7 +33,8 @@ type RowShape = { communityPublicKey: string | null; communityName: string | nul
 const POSTS: Record<string, RowShape> = {
     QmPostKeyOnly: { communityPublicKey: COMMUNITY_KEY, communityName: null },
     QmPostKeyAndNameA: { communityPublicKey: COMMUNITY_KEY, communityName: NAME_A },
-    QmPostKeyAndNameAAlias: { communityPublicKey: COMMUNITY_KEY, communityName: NAME_A_ALIAS },
+    QmPostKeyAndNameAEth: { communityPublicKey: COMMUNITY_KEY, communityName: NAME_A_ETH },
+    QmPostLegacyNameAEth: { communityPublicKey: null, communityName: NAME_A_ETH },
     QmPostKeyAndNameB: { communityPublicKey: COMMUNITY_KEY, communityName: NAME_B },
     QmPostLegacyNameA: { communityPublicKey: null, communityName: NAME_A },
     QmPostLegacyNameB: { communityPublicKey: null, communityName: NAME_B }
@@ -56,15 +59,15 @@ const CASES: { address: string; description: string; posts: string[]; replies: s
     },
     {
         address: NAME_A,
-        description: `named ${NAME_A}: rows named ${NAME_A} or its alias and rows without a name`,
-        posts: ["QmPostKeyOnly", "QmPostKeyAndNameA", "QmPostKeyAndNameAAlias", "QmPostLegacyNameA"],
+        description: `named ${NAME_A}: rows named ${NAME_A} and rows without a name, and none named ${NAME_A_ETH}`,
+        posts: ["QmPostKeyOnly", "QmPostKeyAndNameA", "QmPostLegacyNameA"],
         replies: ["QmReplyKeyOnly", "QmReplyKeyAndNameA", "QmReplyLegacyNameA"]
     },
     {
-        address: NAME_A_ALIAS,
-        description: `named ${NAME_A_ALIAS}: the alias admits the same rows as ${NAME_A}`,
-        posts: ["QmPostKeyOnly", "QmPostKeyAndNameA", "QmPostKeyAndNameAAlias", "QmPostLegacyNameA"],
-        replies: ["QmReplyKeyOnly", "QmReplyKeyAndNameA", "QmReplyLegacyNameA"]
+        address: NAME_A_ETH,
+        description: `named ${NAME_A_ETH}: rows named ${NAME_A_ETH} and rows without a name, and none named ${NAME_A}`,
+        posts: ["QmPostKeyOnly", "QmPostKeyAndNameAEth", "QmPostLegacyNameAEth"],
+        replies: ["QmReplyKeyOnly"]
     },
     {
         address: NAME_B,

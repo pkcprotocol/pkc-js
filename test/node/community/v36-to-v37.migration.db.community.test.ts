@@ -152,7 +152,9 @@ const V36_CREATE_PSEUDONYMITY_ALIASES = `
 // An IPNS-key-style address (NOT a domain)
 const IPNS_ADDRESS = "12D3KooWANwdyPERMQaCgiMnTT1t3Lr4XLFbK1z4ptFVhW2ozg1z"; // a well-formed key address: schemas refuse anything else
 // A domain-style address
-const DOMAIN_ADDRESS = "my-community.eth";
+// Not a .eth name: the v50 step of the same upgrade purges the rows signed for one (issue #636), which has its own
+// test in v49-to-v50.migration.db.community.test.ts
+const DOMAIN_ADDRESS = "my-community.bso";
 
 const now = Math.floor(Date.now() / 1000);
 
@@ -1037,15 +1039,13 @@ describeSkipIfRpc("v36 → v37 DB migration (subplebbitAddress → communityPubl
             expect(row!.cid).to.equal("QmDomainPost");
         });
 
-        it(".bso equivalent matches .eth migrated rows", () => {
-            // Create a second DbHandler with .bso address pointing at same DB
-            // The .bso address should match the .eth migrated row via getEquivalentCommunityAddresses
-            // DOMAIN_ADDRESS is "my-community.eth", so "my-community.bso" should also match
+        it("the .eth spelling of the name does not match the migrated rows (issue #636)", () => {
+            // DOMAIN_ADDRESS is "my-community.bso". "my-community.eth" is another name, so a community named that
+            // does not own these rows
             const priv = getPrivate(domainDbHandler!);
-            const bsoFakeCommunity = createFakeCommunity("my-community.bso");
-            // Swap the community temporarily to test .bso equivalence
+            const ethFakeCommunity = createFakeCommunity("my-community.eth");
             const originalCommunity = priv._community;
-            priv._community = bsoFakeCommunity;
+            priv._community = ethFakeCommunity;
 
             try {
                 const results = domainDbHandler!.queryPostsWithActiveScore({
@@ -1055,8 +1055,7 @@ describeSkipIfRpc("v36 → v37 DB migration (subplebbitAddress → communityPubl
                     excludeCommentPendingApproval: false,
                     excludeCommentWithApprovedFalse: false
                 });
-                expect(results.length).to.equal(1);
-                expect(results[0].commentUpdate.cid).to.equal("QmDomainPost");
+                expect(results.length).to.equal(0);
             } finally {
                 priv._community = originalCommunity;
             }
