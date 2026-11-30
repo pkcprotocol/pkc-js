@@ -22,8 +22,13 @@ import {
     listenToIncomingRequests,
     providePubsubTopicRoutingCidsIfNeeded
 } from "../../../../dist/node/runtime/node/community/local-community/pubsub.js";
-import { SHARED_KUBO_READ_TIMEOUT_MS } from "../../../../dist/node/clients/shared-pubsub-topic-list.js";
-import { invalidateSharedPubsubTopicList } from "../../../../dist/node/clients/shared-pubsub-topic-list.js";
+import {
+    SHARED_KUBO_READ_TIMEOUT_MS,
+    invalidateSharedPubsubTopicList,
+    listSubscribedPubsubTopicsShared
+} from "../../../../dist/node/clients/shared-pubsub-topic-list.js";
+import PKC from "../../../../dist/node/index.js";
+import path from "node:path";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 
 // Local-community helpers log through community._log (issue #493); fakes get the process-default root
@@ -342,6 +347,113 @@ describe("pubsub: listenToIncomingRequests shares the node's subscription list",
         // the answer of the older request is not kept either
         await listenToIncomingRequests(community);
         expect(ls).toHaveBeenCalledTimes(2);
+    });
+});
+
+// Issue #607. A community that starts unsubscribes its topic ("make sure it's not hanging") and then subscribes it.
+// Each of the two used to drop the shared list, so every community that started made kubo list all its topics and
+// decoded all of them: starting N communities read N lists of up to N topics. These tests go through the real
+// client manager, with only the kubo client's pubsub calls stubbed.
+describe("pubsub: this process's own subscribes and unsubscribes do not make the shared list be read again", () => {
+    const kuboUrl = "http://127.0.0.1:59871/api/v0"; // nothing listens there, and nothing is asked of it
+    const nodeWithStubbedPubsub = async ({ subscribedOnKubo }: { subscribedOnKubo: string[] }) => {
+        const pkc = await PKC({
+            kuboRpcClientsOptions: [kuboUrl],
+            pubsubKuboRpcClientsOptions: [kuboUrl],
+            httpRoutersOptions: [],
+            dataPath: path.join(process.cwd(), ".tmp", `pubsub-shared-list-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+        });
+        pkc.on("error", () => {});
+        const client = Object.values(pkc.clients.pubsubKuboRpcClients)[0]._client;
+        const kuboTopics = new Set(subscribedOnKubo);
+        const ls = vi.spyOn(client.pubsub, "ls").mockImplementation(async () => [...kuboTopics]);
+        const subscribe = vi.spyOn(client.pubsub, "subscribe").mockImplementation(async (topic) => {
+            kuboTopics.add(topic);
+        });
+        vi.spyOn(client.pubsub, "unsubscribe").mockImplementation(async () => {});
+        const listShared = () => listSubscribedPubsubTopicsShared({ client, maxAgeMs: 60_000 });
+        return { pkc, client, ls, subscribe, kuboTopics, listShared };
+    };
+    const handler = (): undefined => undefined;
+
+    it("starting many communities reads the list once", async () => {
+        const { pkc, ls, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: ["topic-of-someone-else"] });
+        try {
+            for (let i = 0; i < 20; i++) {
+                const topic = `topic-${i}`;
+                expect((await listShared()).has(topic)).to.equal(false);
+                // what listenToIncomingRequests does for a topic the list does not have
+                await pkc._clientsManager.pubsubUnsubscribe(topic, handler);
+                await pkc._clientsManager.pubsubSubscribe(topic, handler);
+                // the community's next cycle must find its topic, or it would tear the subscription down
+                expect((await listShared()).has(topic)).to.equal(true);
+            }
+            expect((await listShared()).has("topic-of-someone-else")).to.equal(true);
+            expect(ls).toHaveBeenCalledTimes(1);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    // Another handler of this process, or another process, may hold the topic too: only kubo knows whether it is
+    // still subscribed after one handler left it.
+    it("an unsubscribe of a topic the list has makes the list be read again", async () => {
+        const { pkc, ls, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: ["topic-a"] });
+        try {
+            expect((await listShared()).has("topic-a")).to.equal(true);
+            await pkc._clientsManager.pubsubUnsubscribe("topic-a", handler);
+            expect((await listShared()).has("topic-a")).to.equal(true); // kubo still lists it: the other holder
+            expect(ls).toHaveBeenCalledTimes(2);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    it("a subscribe that failed makes the list be read again", async () => {
+        const { pkc, ls, subscribe, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: [] });
+        try {
+            await listShared();
+            subscribe.mockRejectedValueOnce(new Error("kubo refused the subscribe"));
+            await expect(pkc._clientsManager.pubsubSubscribe("topic-a", handler)).rejects.toThrow();
+            expect((await listShared()).has("topic-a")).to.equal(false);
+            expect(ls).toHaveBeenCalledTimes(2);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    it("a list that was being read while a topic was subscribed is kept, with that topic in it", async () => {
+        const { pkc, client, ls, kuboTopics, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: [] });
+        try {
+            let answer!: (topics: string[]) => void;
+            ls.mockImplementationOnce(() => new Promise<string[]>((resolve) => (answer = resolve)));
+            const asked = listShared();
+            await pkc._clientsManager.pubsubSubscribe("topic-a", handler);
+            answer([]); // kubo built its answer before the subscribe landed
+            expect((await asked).has("topic-a")).to.equal(true);
+            expect((await listShared()).has("topic-a")).to.equal(true);
+            expect(ls).toHaveBeenCalledTimes(1);
+            expect(kuboTopics.has("topic-a")).to.equal(true);
+            expect(client).to.not.equal(undefined);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    it("a list that was being read while one of its topics was unsubscribed is not kept", async () => {
+        const { pkc, ls, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: ["topic-a"] });
+        try {
+            let answer!: (topics: string[]) => void;
+            ls.mockImplementationOnce(() => new Promise<string[]>((resolve) => (answer = resolve)));
+            const asked = listShared();
+            await pkc._clientsManager.pubsubUnsubscribe("topic-a", handler);
+            answer(["topic-a"]);
+            await asked;
+            await listShared();
+            expect(ls).toHaveBeenCalledTimes(2);
+        } finally {
+            await pkc.destroy();
+        }
     });
 });
 
