@@ -537,38 +537,60 @@ getAvailablePKCConfigsToTestAgainst({
             });
         }
 
-        // The record claims `<key>.bso`; `<key>.eth` is an alias of it (areEquivalentNames), so a loader of
-        // either accepts the record. The `.bso` loader is the control for the alias one.
-        for (const requestedTld of ["bso", "eth"] as const) {
-            it(`a loader by the record's name as .${requestedTld} keeps nameResolved and its registry entry`, async () => {
-                const staticCommunity = await publishStaticCommunityWithPostInPages({ withSelfResolvingName: true });
-                const recordName = staticCommunity.communityName!;
-                expect(recordName.endsWith(".bso")).to.be.true;
-                const requestedName = recordName.slice(0, -".bso".length) + "." + requestedTld;
-                const pkc = await config.pkcInstancePromise();
-                try {
-                    const first = await pkc.createCommunity({ address: requestedName });
-                    const mismatchErrors = collectMismatchErrors(first);
-                    await first.update();
-                    await waitForUpdatedAt(first, staticCommunity.communityRecord.updatedAt);
-                    await vi.waitFor(() => expect(first.nameResolved).to.equal(true), { timeout: 30_000, interval: 100 });
-                    expect(mismatchErrors).to.have.length(0);
+        // The record claims `<key>.bso`, and the mock resolver points `<key>.bso` and `<key>.eth` at the same key
+        it(`a loader by the record's name keeps nameResolved and its registry entry`, async () => {
+            const staticCommunity = await publishStaticCommunityWithPostInPages({ withSelfResolvingName: true });
+            const recordName = staticCommunity.communityName!;
+            expect(recordName.endsWith(".bso")).to.be.true;
+            const pkc = await config.pkcInstancePromise();
+            try {
+                const first = await pkc.createCommunity({ address: recordName });
+                const mismatchErrors = collectMismatchErrors(first);
+                await first.update();
+                await waitForUpdatedAt(first, staticCommunity.communityRecord.updatedAt);
+                await vi.waitFor(() => expect(first.nameResolved).to.equal(true), { timeout: 30_000, interval: 100 });
+                expect(mismatchErrors).to.have.length(0);
 
-                    // A second loader of the same name finds the running instance instead of starting another
-                    const second = await pkc.createCommunity({ address: requestedName });
-                    await second.update();
-                    await waitForUpdatedAt(second, staticCommunity.communityRecord.updatedAt);
-                    expect(pkc._updatingCommunities.size()).to.equal(1);
-                    expect(second.nameResolved).to.equal(true);
+                // A second loader of the same name finds the running instance instead of starting another
+                const second = await pkc.createCommunity({ address: recordName });
+                await second.update();
+                await waitForUpdatedAt(second, staticCommunity.communityRecord.updatedAt);
+                expect(pkc._updatingCommunities.size()).to.equal(1);
+                expect(second.nameResolved).to.equal(true);
 
-                    await second.stop();
-                    await first.stop();
-                } finally {
-                    await pkc.destroy();
-                    await staticCommunity.ipnsObj.pkc.destroy();
-                }
-            });
-        }
+                await second.stop();
+                await first.stop();
+            } finally {
+                await pkc.destroy();
+                await staticCommunity.ipnsObj.pkc.destroy();
+            }
+        });
+
+        // Issue #636: `<key>.eth` is not the name the record claims, even though it resolves to the same key. It used
+        // to be accepted as an alias of `<key>.bso`
+        it(`a loader by the .eth spelling of the record's .bso name is refused the record`, async () => {
+            const staticCommunity = await publishStaticCommunityWithPostInPages({ withSelfResolvingName: true });
+            const recordName = staticCommunity.communityName!;
+            const requestedName = recordName.slice(0, -".bso".length) + ".eth";
+            const pkc = await config.pkcInstancePromise();
+            try {
+                const byEthName = await pkc.createCommunity({ address: requestedName });
+                const mismatchErrors = collectMismatchErrors(byEthName);
+                await byEthName.update();
+                await vi.waitFor(() => expect(mismatchErrors.length).to.be.greaterThan(0), { timeout: 30_000, interval: 100 });
+                expect(mismatchErrors[0].code).to.equal(MISMATCH_CODE);
+                expect(mismatchErrors[0].details.requestedName).to.equal(requestedName);
+                expect(mismatchErrors[0].details.recordName).to.equal(recordName);
+                expect(mismatchErrors[0].details.recordUpdatedAt).to.equal(staticCommunity.communityRecord.updatedAt);
+                expect(mismatchErrors[0].details.retriableError).to.equal(true);
+                expect(byEthName.updatedAt).to.be.undefined;
+                expect(byEthName.address).to.equal(requestedName);
+                await byEthName.stop();
+            } finally {
+                await pkc.destroy();
+                await staticCommunity.ipnsObj.pkc.destroy();
+            }
+        });
 
         // A publication addressed to a name must not be sent once the community's record stops claiming it
         // (docs/protocol/names-and-addresses.md). With a by-key loader updating, the publishing caches were
