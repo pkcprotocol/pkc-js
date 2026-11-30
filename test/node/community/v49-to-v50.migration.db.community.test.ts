@@ -200,7 +200,27 @@ const createMigratedDb = async ({
             })]);
     };
 
-    await fill({ comment, edit, vote, moderate });
+    // What the community had published for the comment before the upgrade: for a post, its CommentUpdate file in a
+    // postUpdates bucket, and the further pages of its replies. Every migration drops this table before anything else
+    const published: Store["published"] = (commentLabel, { postUpdatesBucket, replyPageCids }) => {
+        const now = Math.floor(Date.now() / 1000);
+        (<DbHandlerPrivate>(<unknown>dbHandler))._db
+            .prepare(
+                `INSERT INTO commentUpdates (cid, upvoteCount, downvoteCount, replyCount, childCount, updatedAt, protocolVersion, signature,
+                    publishedToPostUpdatesMFS, insertedAt, postUpdatesBucket, replies) VALUES (?, 0, 0, 0, 0, ?, ?, ?, 1, ?, ?, ?)`
+            )
+            .run(
+                cids[commentLabel],
+                now,
+                env.PROTOCOL_VERSION,
+                JSON.stringify({ type: "ed25519", signature: `cu-sig-${counter++}`, publicKey: "cu-pk", signedPropertyNames: [] }),
+                now,
+                postUpdatesBucket ?? null,
+                replyPageCids ? JSON.stringify({ best: { commentCids: [], allPageCids: replyPageCids } }) : null
+            );
+    };
+
+    await fill({ comment, edit, vote, moderate, published });
 
     const priv = <DbHandlerPrivate>(<unknown>dbHandler);
     const migrate = async (version: number) => {
@@ -231,6 +251,7 @@ type Store = {
     edit: (commentLabel: string, signedFor: SignedFor) => Promise<void>;
     vote: (commentLabel: string) => void;
     moderate: (commentLabel: string, signedFor: SignedFor, commentModeration: Record<string, unknown>) => void;
+    published: (commentLabel: string, what: { postUpdatesBucket?: number; replyPageCids?: string[] }) => void;
 };
 type MigratedDb = Awaited<ReturnType<typeof createMigratedDb>>;
 
@@ -271,7 +292,7 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             db = await open({
                 address: "board.bso",
                 fromVersion: 49,
-                fill: async ({ comment, edit, vote, moderate }) => {
+                fill: async ({ comment, edit, vote, moderate, published }) => {
                     // What stays
                     await comment("bso-legacy-post", { legacyAddress: "board.bso" });
                     await comment("bso-keyed-post", { name: "board.bso", key: COMMUNITY_KEY });
@@ -303,6 +324,11 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
                     vote("bso-keyed-post");
                     vote("eth-legacy-post");
                     vote("bso-reply-under-eth");
+
+                    published("bso-keyed-post", { postUpdatesBucket: 86400, replyPageCids: ["QmPageOfRepliesUnderAPostThatStays"] });
+                    published("eth-legacy-post", { postUpdatesBucket: 604800, replyPageCids: ["QmPageOfRepliesUnderAnEthPost"] });
+                    published("eth-named-post", { postUpdatesBucket: 2592000 });
+                    published("bso-reply-under-eth", { replyPageCids: ["QmPageOfRepliesUnderAReplyUnderAnEthPost"] });
 
                     const farFuture = Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 60 * 60;
                     // signed for .bso: stay, the ban with them
@@ -377,6 +403,22 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             for (const label of PURGED) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(true);
             for (const label of KEPT) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(false);
             expect(db.community._blocksToRm).toEqual([]);
+        });
+
+        // The record a community publishes points at its postUpdates folder, so a purged post whose file stayed there
+        // would keep being served to anyone holding its cid. The migration drops the commentUpdates table, which is
+        // what says where each file is, before the purge runs
+        it("queues the purged posts' CommentUpdate files for removal from postUpdates, and no file of a post that stays", () => {
+            const queued = [...db.community._mfsPathsToRemove];
+            expect(queued.filter((mfsPath) => mfsPath.endsWith(`/604800/${db.cids["eth-legacy-post"]}/update`))).toHaveLength(1);
+            expect(queued.filter((mfsPath) => mfsPath.endsWith(`/2592000/${db.cids["eth-named-post"]}/update`))).toHaveLength(1);
+            expect(queued).toHaveLength(2);
+        });
+
+        it("unpins the reply pages of the purged comments, and not those of a post that stays", () => {
+            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAnEthPost")).toBe(true);
+            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAReplyUnderAnEthPost")).toBe(true);
+            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAPostThatStays")).toBe(false);
         });
 
         it("leaves the post that stays with only the reply that stays", () => {

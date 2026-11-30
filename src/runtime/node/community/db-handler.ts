@@ -668,6 +668,8 @@ export class DbHandler {
             this._db.exec("PRAGMA foreign_keys = OFF");
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
             for (const tableName of tablesToDrop) this._db.exec(`DROP TABLE IF EXISTS ${tableName}`);
+            // The table about to be dropped is the only record of where the v50 purge's comments are published
+            if (currentDbVersion < 50) this._rememberWhatIsPublishedBeforePurgingCommentsSignedForAnEthName();
             this._db.exec(`DROP TABLE IF EXISTS ${TABLES.COMMENT_UPDATES}`);
         }
 
@@ -1108,6 +1110,46 @@ export class DbHandler {
         log(`copyTable: copied table ${srcTable} to table ${dstTable}`);
     }
 
+    // Where the comments the v50 purge is about to take are published: the postUpdates bucket holding a post's
+    // CommentUpdate file, and the pinned pages of a comment's replies. Every migration starts by dropping the
+    // commentUpdates table, which is the only place that says so, and the purge runs after the tables are rewritten.
+    // Without this the purged posts' files would stay in postUpdates, which the community's record points at, and keep
+    // being served. Read on the schema the DB has before the migration, whatever its version, and only when the DB
+    // holds such a comment: any other community pays for one pass over its comments.
+    private _publishedBeforeV50Purge = new Map<string, Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">>();
+    private _rememberWhatIsPublishedBeforePurgingCommentsSignedForAnEthName() {
+        this._publishedBeforeV50Purge.clear();
+        if (!this._tableExists(TABLES.COMMENTS) || !this._tableExists(TABLES.COMMENT_UPDATES)) return;
+        const columnsOf = (table: string) => (this._db.pragma(`table_info(${table})`) as { name: string }[]).map((column) => column.name);
+        // the community a comment was signed for: `communityName` since v37, `subplebbitAddress` before
+        const communityColumn = ["communityName", "subplebbitAddress"].find((column) => columnsOf(TABLES.COMMENTS).includes(column));
+        const commentUpdateColumns = columnsOf(TABLES.COMMENT_UPDATES);
+        if (!communityColumn || !commentUpdateColumns.includes("postUpdatesBucket")) return;
+        const holdsSuchAComment = this._db
+            .prepare(`SELECT 1 FROM ${TABLES.COMMENTS} WHERE lower(${communityColumn}) LIKE '%.eth' AND ${communityColumn} != ? LIMIT 1`)
+            .get(this._community.address);
+        if (!holdsSuchAComment) return;
+        const hasReplies = commentUpdateColumns.includes("replies");
+        const rows = this._db
+            .prepare(
+                `SELECT cid, postUpdatesBucket, ${hasReplies ? "replies" : "NULL AS replies"} FROM ${TABLES.COMMENT_UPDATES}
+                 WHERE postUpdatesBucket IS NOT NULL ${hasReplies ? "OR replies LIKE '%allPageCids%'" : ""}`
+            )
+            .all() as { cid: string; postUpdatesBucket: number | null; replies: string | null }[];
+        for (const row of rows) {
+            let replies: unknown;
+            try {
+                replies = typeof row.replies === "string" ? JSON.parse(row.replies) : undefined;
+            } catch {
+                replies = undefined; // an unreadable row has nothing to unpin
+            }
+            this._publishedBeforeV50Purge.set(row.cid, <Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">>{
+                postUpdatesBucket: row.postUpdatesBucket ?? undefined,
+                replies: replies && typeof replies === "object" ? replies : undefined
+            });
+        }
+    }
+
     // v50 (issue #636), the one place pkc-js names a TLD. `x.bso` used to be an alias of the ENS name `x.eth`, so a
     // community named `x.bso` holds comments its authors signed for `x.eth`, most of them from before the community
     // took the `.bso` spelling. The two are different names now, in different registries: such a comment does not
@@ -1135,9 +1177,13 @@ export class DbHandler {
                 // Unpinned and left to the node's garbage collection. Removing the blocks at once, as a moderator's
                 // purge does, costs kubo about two seconds a block, which held a board with 900 of these comments in
                 // its first publish cycle for 34 minutes
-                addAllCidsUnderPurgedCommentToBeUnpinned(this._community, purged);
+                addAllCidsUnderPurgedCommentToBeUnpinned(this._community, {
+                    commentTableRow: purged.commentTableRow,
+                    commentUpdateTableRow: this._publishedBeforeV50Purge.get(purged.commentTableRow.cid)
+                });
             }
         }
+        this._publishedBeforeV50Purge.clear();
         // The comments that stay and have an edit purged get a new CommentUpdate
         const cidsOfEditedComments = (
             this._db.prepare(`SELECT DISTINCT commentCid FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).all(ownAddress) as {

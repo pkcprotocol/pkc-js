@@ -490,7 +490,7 @@ function replyPageCidsOfPurgedComment(purgedCommentAndCommentUpdate: PurgedComme
     if (!purgedCommentAndCommentUpdate?.commentUpdateTableRow?.replies) return [];
     // replies is DbRepliesFormat — flat per-sort with allPageCids
     const dbReplies = purgedCommentAndCommentUpdate.commentUpdateTableRow.replies as Record<string, DbRepliesSortEntry>;
-    return Object.values(dbReplies).flatMap((sortEntry) => sortEntry?.allPageCids ?? []);
+    return Object.values(dbReplies).flatMap((sortEntry) => (Array.isArray(sortEntry?.allPageCids) ? sortEntry.allPageCids : []));
 }
 
 export function addAllCidsUnderPurgedCommentToBeRemoved(
