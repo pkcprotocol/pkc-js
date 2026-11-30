@@ -1,4 +1,5 @@
 import { beforeAll } from "vitest";
+import Logger from "@pkcprotocol/pkc-logger";
 import {
     shouldExcludeChallengeCommentCids,
     shouldExcludePublication,
@@ -18,6 +19,9 @@ import validCommentEditFixture from "../fixtures/signatures/commentEdit/valid_co
 import validCommentFixture from "..//fixtures/signatures/comment/commentUpdate/valid_comment_ipfs.json" with { type: "json" };
 import validVoteFixture from "../fixtures/valid_vote.json" with { type: "json" };
 
+// Local-community helpers log through community._log (issue #493); fakes get the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:exclude" });
+
 // Type helpers for function signatures
 type ShouldExcludeArgs = Parameters<typeof shouldExcludePublication>[0];
 type CommunityChallengeArg = ShouldExcludeArgs["communityChallenge"];
@@ -27,6 +31,7 @@ type CommunityArg = ShouldExcludeArgs["community"];
 type AddToRateLimiterChallenges = Parameters<typeof addToRateLimiter>[0];
 type AddToRateLimiterRequest = Parameters<typeof addToRateLimiter>[1];
 type AddToRateLimiterSuccess = Parameters<typeof addToRateLimiter>[2];
+type AddToRateLimiterCommunityAddress = Parameters<typeof addToRateLimiter>[3];
 
 type ShouldExcludeChallengeSuccessChallenge = Parameters<typeof shouldExcludeChallengeSuccess>[0];
 type ShouldExcludeChallengeSuccessChallengeResults = Parameters<typeof shouldExcludeChallengeSuccess>[2];
@@ -86,6 +91,8 @@ const testShouldExcludeNameFailure = async (
     return result.nameFailure;
 };
 
+// The rateLimit cases here pass no community, or a mock without an address, to shouldExcludePublication,
+// so they count against the rate limiters of an undefined community address. Record into the same ones.
 const testAddToRateLimiter = (
     communityChallenges: Record<string, unknown>[],
     request: Record<string, unknown>,
@@ -94,7 +101,8 @@ const testAddToRateLimiter = (
     addToRateLimiter(
         communityChallenges as unknown as AddToRateLimiterChallenges,
         request as unknown as AddToRateLimiterRequest,
-        challengeSuccess as AddToRateLimiterSuccess
+        challengeSuccess as AddToRateLimiterSuccess,
+        undefined as unknown as AddToRateLimiterCommunityAddress
     );
 };
 
@@ -430,6 +438,7 @@ describe("shouldExcludePublication", () => {
 
         // Mock community with roles - the mod signer is a moderator
         const community = {
+            _log: testLog,
             roles: {
                 [modSigner.address]: { role: "moderator" }
             }
@@ -464,6 +473,7 @@ describe("shouldExcludePublication", () => {
 
         // Mock community with roles
         const community = {
+            _log: testLog,
             roles: {
                 [signers[0].address]: { role: "moderator" }
             }
@@ -504,7 +514,7 @@ describe("shouldExcludePublication", () => {
 
     it("names matches only when the wire name is the domain and it resolves to the signer", async () => {
         const communityChallenge = { exclude: [{ names: ["high-karma.bso"] }] };
-        const community = { _clientsManager: mockClientsManager, _pkc: PKC() };
+        const community = { _log: testLog, _clientsManager: mockClientsManager, _pkc: PKC() };
         const owner = { author: { address: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
         const impostor = { author: { address: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
         const ownerWithoutName = {
@@ -521,6 +531,7 @@ describe("shouldExcludePublication", () => {
     it("names does not match when the resolver throws", async () => {
         const communityChallenge = { exclude: [{ names: ["high-karma.bso"] }] };
         const community = {
+            _log: testLog,
             _clientsManager: {
                 resolveAuthorNameIfNeeded: async () => {
                     throw new Error("resolver down");
@@ -534,7 +545,12 @@ describe("shouldExcludePublication", () => {
 
     it("role with a domain role key is bound to the signer", async () => {
         const communityChallenge = { exclude: [{ roles: ["moderator"] }] };
-        const community = { roles: { "high-karma.bso": { role: "moderator" } }, _clientsManager: mockClientsManager, _pkc: PKC() };
+        const community = {
+            _log: testLog,
+            roles: { "high-karma.bso": { role: "moderator" } },
+            _clientsManager: mockClientsManager,
+            _pkc: PKC()
+        };
         const owner = { author: { address: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
         const impostor = { author: { address: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
         expect(await testShouldExcludePublication(communityChallenge, { comment: owner }, community)).to.equal(true);
@@ -547,6 +563,7 @@ describe("shouldExcludePublication", () => {
     describe("names and role keys match across .bso/.eth spellings and letter case (#424)", () => {
         const bot = authorSigners["high-karma.bso"];
         const community = {
+            _log: testLog,
             _clientsManager: {
                 resolveAuthorNameIfNeeded: async ({ authorName }: { authorName: string }) => ({
                     resolvedAuthorName: authorName.toLowerCase().replace(/\.bso$/, ".eth") === "bitsocialbot.eth" ? bot.address : null
@@ -1078,6 +1095,31 @@ describe("shouldExcludePublication", () => {
     });
 });
 
+// An exclude item is evaluated as three independent groups, not as one "all conditions hold" test: the author
+// conditions (shouldExcludePublication), `challenges` (shouldExcludeChallengeSuccess) and `community`
+// (shouldExcludeChallengeCommentCids). Each evaluator reads only its own fields, so an item that sets fields from
+// two groups excuses an author who satisfies either group. Pinned as the specified behaviour (BSIP-3, issue #485).
+describe("an exclude item that mixes roles and challenges excuses on either one", () => {
+    const communityChallenge = { exclude: [{ roles: ["moderator"], challenges: [1] }] };
+    const modSigner = signers[0];
+    const community = { roles: { [modSigner.address]: { role: "moderator" } } };
+
+    const postOfMod = clone(validCommentFixture);
+    postOfMod.author = { address: modSigner.address, displayName: "Mod User" };
+    postOfMod.signature = { ...postOfMod.signature, publicKey: modSigner.publicKey };
+    const postOfNonMod = clone(validCommentFixture);
+
+    it("a moderator is excused without passing challenge 1", async () => {
+        expect(await testShouldExcludePublication(communityChallenge, { comment: postOfMod }, community)).to.equal(true);
+        expect(testShouldExcludeChallengeSuccess(communityChallenge, 0, [{ success: false }, { success: false }])).to.equal(false);
+    });
+
+    it("a non-moderator is excused once challenge 1 succeeds", async () => {
+        expect(await testShouldExcludePublication(communityChallenge, { comment: postOfNonMod }, community)).to.equal(false);
+        expect(testShouldExcludeChallengeSuccess(communityChallenge, 0, [{ success: false }, { success: true }])).to.equal(true);
+    });
+});
+
 describe("shouldExcludeChallengeSuccess", () => {
     it("exclude 0, 1", () => {
         const communityChallenge = {
@@ -1335,6 +1377,7 @@ describe("an exclude that a comment-cid rule moots records no name failure", () 
         title: "combined exclude community",
         settings: { challenges },
         _pkc: PKC(),
+        _log: testLog,
         _clientsManager: {
             resolveAuthorNameIfNeeded: async () => {
                 throw new Error("resolver down");

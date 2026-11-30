@@ -1,4 +1,5 @@
 import { beforeAll } from "vitest";
+import Logger from "@pkcprotocol/pkc-logger";
 import {
     getChallengeVerification,
     getCommunityChallengeFromCommunityChallengeSettings
@@ -8,6 +9,9 @@ import type { DecryptedChallengeRequestMessageTypeWithCommunityAuthor } from "..
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 import { PKC } from "./fixtures/fixtures.ts";
 import signers from "../fixtures/signers.js";
+
+// Challenge helpers log through community._log (issue #493); fakes get the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:pending-approval" });
 
 // Wrapper function for type assertion boilerplate
 const testGetChallengeVerification = (challengeRequestMessage: unknown, community: unknown, getChallengeAnswers: GetChallengeAnswers) => {
@@ -27,6 +31,7 @@ interface MockChallengeSettings {
 
 interface MockCommunityWithChallenges {
     settings: { challenges: MockChallengeSettings[] };
+    _log: typeof testLog;
     _pkc: ReturnType<typeof PKC>;
     challenges?: unknown[];
 }
@@ -36,13 +41,15 @@ const createCommunityWithChallenges = async (
     challengeSettings: MockChallengeSettings[]
 ): Promise<MockCommunityWithChallenges> => {
     const community: MockCommunityWithChallenges = {
+        _log: testLog,
         settings: { challenges: challengeSettings },
         _pkc: pkcInstance
     };
     community.challenges = await Promise.all(
         challengeSettings.map(
             async (challenge) =>
-                (await getCommunityChallengeFromCommunityChallengeSettings({ communityChallengeSettings: challenge })).communityChallenge
+                (await getCommunityChallengeFromCommunityChallengeSettings({ communityChallengeSettings: challenge, log: testLog }))
+                    .communityChallenge
         )
     );
     return community;
@@ -55,7 +62,8 @@ describe("pending approval", () => {
         pkc = await PKC();
     });
 
-    const wrongAnswers = async (challenges: unknown[]): Promise<string[]> => challenges.map(() => "wrong");
+    const wrongAnswers: GetChallengeAnswers = async (challenges) =>
+        Object.fromEntries(Object.keys(challenges).map((index) => [index, "wrong"]));
 
     it("fails comments when pending-approval challenges are answered incorrectly", async () => {
         const challengeSettings = [
@@ -97,7 +105,7 @@ describe("pending approval", () => {
         const community = await createCommunityWithChallenges(pkc, challengeSettings);
         const challengeRequestMessage = { comment: { author: { address: "author-comment" } } };
 
-        const answers = async () => ["password-1", "password-2"];
+        const answers = async () => ({ "0": "password-1", "1": "password-2" });
         const verification = await testGetChallengeVerification(challengeRequestMessage, community, answers);
 
         expect(verification.pendingApproval).to.equal(true);
@@ -116,7 +124,7 @@ describe("pending approval", () => {
         const community = await createCommunityWithChallenges(pkc, challengeSettings);
         const challengeRequestMessage = { vote: { author: { address: "author-vote" } } };
 
-        const correctAnswers = async () => ["password"];
+        const correctAnswers = async () => ({ "0": "password" });
         const verification = await testGetChallengeVerification(challengeRequestMessage, community, correctAnswers);
 
         expect(verification.pendingApproval).to.equal(undefined);
@@ -168,7 +176,7 @@ describe("pending approval", () => {
         const community = await createCommunityWithChallenges(pkc, challengeSettings);
         const challengeRequestMessage = { comment: { author: { address: "author-comment" } } };
 
-        const answers = async () => ["first", "wrong", "wrong"];
+        const answers = async () => ({ "0": "first", "1": "wrong", "2": "wrong" });
         const verification = await testGetChallengeVerification(challengeRequestMessage, community, answers);
 
         expect(verification.pendingApproval).to.equal(undefined);
@@ -193,7 +201,7 @@ describe("pending approval", () => {
         const community = await createCommunityWithChallenges(pkc, challengeSettings);
         const challengeRequestMessage = { comment: { author: { address: "author-comment" } } };
 
-        const answers = async () => ["first", "wrong"];
+        const answers = async () => ({ "0": "first", "1": "wrong" });
         const verification = await testGetChallengeVerification(challengeRequestMessage, community, answers);
 
         expect(verification.pendingApproval).to.equal(undefined);
@@ -234,7 +242,7 @@ describe("pending approval", () => {
         const community = await createCommunityWithChallenges(pkc, challengeSettings);
         const challengeRequestMessage = { comment: { author: { address: "rate-limited-author" } } };
 
-        const wrongAnswer = async () => ["wrong"];
+        const wrongAnswer = async () => ({ "0": "wrong" });
         const first = await testGetChallengeVerification(challengeRequestMessage, community, wrongAnswer);
         const second = await testGetChallengeVerification(challengeRequestMessage, community, wrongAnswer);
 
@@ -257,18 +265,18 @@ describe("pending approval", () => {
 
         const wrongRequest = {
             comment: { author: { address: "author-comment" } },
-            challengeAnswers: ["wrong"]
+            challengeAnswers: { "0": "wrong" }
         };
-        const wrongVerification = await testGetChallengeVerification(wrongRequest, community, async () => ["wrong"]);
+        const wrongVerification = await testGetChallengeVerification(wrongRequest, community, async () => ({ "0": "wrong" }));
         expect(wrongVerification.pendingApproval).to.equal(undefined);
         expect(wrongVerification.challengeSuccess).to.equal(false);
         expect(wrongVerification.challengeErrors[0]).to.equal("Wrong answer.");
 
         const correctRequest = {
             comment: { author: { address: "author-comment" } },
-            challengeAnswers: ["secret"]
+            challengeAnswers: { "0": "secret" }
         };
-        const correctVerification = await testGetChallengeVerification(correctRequest, community, async () => ["secret"]);
+        const correctVerification = await testGetChallengeVerification(correctRequest, community, async () => ({ "0": "secret" }));
         expect(correctVerification.pendingApproval).to.equal(true);
         expect(correctVerification.challengeSuccess).to.equal(true);
         expect(correctVerification.challengeErrors).to.equal(undefined);

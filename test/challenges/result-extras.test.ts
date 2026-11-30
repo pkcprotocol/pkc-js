@@ -1,9 +1,14 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import Logger from "@pkcprotocol/pkc-logger";
 import { getChallengeVerification, pkcJsChallenges } from "../../dist/node/runtime/node/community/challenges/index.js";
+import { validateChallengeResultExtras } from "../../dist/node/runtime/node/community/challenges/validate-challenge-result.js";
 import type { GetChallengeAnswers } from "../../dist/node/runtime/node/community/challenges/index.js";
 import type { DecryptedChallengeRequestMessageTypeWithCommunityAuthor } from "../../dist/node/pubsub-messages/types.js";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 import { PKC } from "./fixtures/fixtures.ts";
+
+// Local-community helpers log through community._log (issue #493); fakes get the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:result-extras" });
 
 // Helper that builds a synthetic challenge factory returning a fixed challenge-result shape so we
 // can exercise the aggregation and override-guard paths from the user's seat (the challenge author)
@@ -16,8 +21,7 @@ const makeExtrasChallenge = (resultLiteral: Record<string, unknown>) => () => ({
 describe("ChallengeResult extras: aggregation across successful challenges", () => {
     const author = { address: "QmTestAddr" };
     const challengeRequestMessage = {
-        comment: { author },
-        challengeAnswers: []
+        comment: { author }
     } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
 
     let mockPkc: ReturnType<typeof PKC>;
@@ -31,6 +35,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
             "extras-b": makeExtrasChallenge({ success: true, comment: { b: 2, c: 3 } })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "extras-a" }, { name: "extras-b" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -38,7 +43,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedComment?: Record<string, unknown> };
 
         expect(verification.challengeSuccess).to.equal(true);
@@ -51,6 +56,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
             "cu-b": makeExtrasChallenge({ success: true, commentUpdate: { reason: "second" } })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "cu-a" }, { name: "cu-b" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -58,7 +64,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedCommentUpdate?: Record<string, unknown> };
 
         expect(verification.challengeSuccess).to.equal(true);
@@ -70,6 +76,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
             "f-1": makeExtrasChallenge({ success: false, error: "denied", reason: "kyc missing" })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "f-1" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -77,7 +84,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedReason?: string; challengeErrors?: Record<string, string> };
 
         expect(verification.challengeSuccess).to.equal(false);
@@ -96,6 +103,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "low-confidence", pendingApproval: true }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -103,7 +111,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as {
             challengeSuccess: boolean;
             pendingApproval?: boolean;
@@ -121,8 +129,7 @@ describe("ChallengeResult extras: aggregation across successful challenges", () 
 describe("ChallengeResult extras: override-guard", () => {
     const author = { address: "QmTestAddr2" };
     const challengeRequestMessage = {
-        comment: { author },
-        challengeAnswers: []
+        comment: { author }
     } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
 
     let mockPkc: ReturnType<typeof PKC>;
@@ -138,6 +145,7 @@ describe("ChallengeResult extras: override-guard", () => {
             "bad-comment": makeExtrasChallenge({ success: true, comment: { content: "spoofed by challenge" } })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "bad-comment" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -147,7 +155,7 @@ describe("ChallengeResult extras: override-guard", () => {
             await getChallengeVerification({
                 challengeRequestMessage,
                 community,
-                getChallengeAnswers: (async () => []) as GetChallengeAnswers
+                getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
             });
         } catch (e) {
             caught = e as Error;
@@ -164,6 +172,7 @@ describe("ChallengeResult extras: override-guard", () => {
             "bad-cu": makeExtrasChallenge({ success: true, commentUpdate: { upvoteCount: 999 } })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "bad-cu" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -173,7 +182,7 @@ describe("ChallengeResult extras: override-guard", () => {
             await getChallengeVerification({
                 challengeRequestMessage,
                 community,
-                getChallengeAnswers: (async () => []) as GetChallengeAnswers
+                getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
             });
         } catch (e) {
             caught = e as Error;
@@ -182,11 +191,55 @@ describe("ChallengeResult extras: override-guard", () => {
         expect((caught as { code?: string })?.code).to.equal("ERR_CHALLENGE_RESULT_OVERRIDES_RESERVED_COMMENT_UPDATE_FIELD");
     });
 
+    // runtime/DB-only names CommentUpdateReservedFields rejects at verification, and a prototype key that cannot be
+    // carried as an own property (issue #572)
+    for (const reservedKey of ["raw", "state", "extraProps"]) {
+        it(`surfaces failure when a challenge sets the runtime-only commentUpdate key ${reservedKey}`, async () => {
+            const commentUpdate = JSON.parse(`{"${reservedKey}": "x"}`) as Record<string, unknown>;
+            (mockPkc.settings ??= {}).challenges = {
+                "bad-runtime": makeExtrasChallenge({ success: true, commentUpdate })
+            };
+            const community = {
+                _log: testLog,
+                settings: { challenges: [{ name: "bad-runtime" }] },
+                _pkc: mockPkc
+            } as unknown as LocalCommunity;
+
+            let caught: Error | undefined;
+            try {
+                await getChallengeVerification({
+                    challengeRequestMessage,
+                    community,
+                    getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
+                });
+            } catch (e) {
+                caught = e as Error;
+            }
+            expect((caught as { code?: string } | undefined)?.code).to.equal(
+                "ERR_CHALLENGE_RESULT_OVERRIDES_RESERVED_COMMENT_UPDATE_FIELD"
+            );
+        });
+    }
+
+    // The pipeline's zod parse already drops an own __proto__ key, so the guard is exercised directly: it must not
+    // depend on that parse, because a carrier built with `{}` cannot hold the key as an own property
+    it("the validator rejects an own __proto__ key on commentUpdate", () => {
+        const commentUpdate = JSON.parse('{"__proto__": "x"}') as Record<string, unknown>;
+        let caught: Error | undefined;
+        try {
+            validateChallengeResultExtras({ challengeResult: { success: true, commentUpdate }, challengeIndex: 0 });
+        } catch (e) {
+            caught = e as Error;
+        }
+        expect((caught as { code?: string } | undefined)?.code).to.equal("ERR_CHALLENGE_RESULT_OVERRIDES_RESERVED_COMMENT_UPDATE_FIELD");
+    });
+
     it("allows an arbitrary new key on `comment` (e.g. countryCode)", async () => {
         (mockPkc.settings ??= {}).challenges = {
             country: makeExtrasChallenge({ success: true, comment: { countryCode: "FR" } })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "country" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -194,7 +247,7 @@ describe("ChallengeResult extras: override-guard", () => {
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedComment?: Record<string, unknown> };
 
         expect(verification.challengeSuccess).to.equal(true);
@@ -209,6 +262,7 @@ describe("ChallengeResult extras: override-guard", () => {
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "author-country" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -216,7 +270,7 @@ describe("ChallengeResult extras: override-guard", () => {
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedCommentUpdate?: Record<string, unknown> };
 
         expect(verification.challengeSuccess).to.equal(true);
@@ -231,6 +285,7 @@ describe("ChallengeResult extras: override-guard", () => {
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "bad-author" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -240,7 +295,7 @@ describe("ChallengeResult extras: override-guard", () => {
             await getChallengeVerification({
                 challengeRequestMessage,
                 community,
-                getChallengeAnswers: (async () => []) as GetChallengeAnswers
+                getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
             });
         } catch (e) {
             caught = e as Error;
@@ -260,6 +315,7 @@ describe("ChallengeResult extras: override-guard", () => {
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "country-flair" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -267,7 +323,7 @@ describe("ChallengeResult extras: override-guard", () => {
         const verification = (await getChallengeVerification({
             challengeRequestMessage,
             community,
-            getChallengeAnswers: (async () => []) as GetChallengeAnswers
+            getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
         })) as { challengeSuccess: boolean; aggregatedCommentUpdate?: Record<string, unknown> };
 
         expect(verification.challengeSuccess).to.equal(true);
@@ -287,6 +343,7 @@ describe("ChallengeResult extras: override-guard", () => {
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "bad-ban" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -296,7 +353,7 @@ describe("ChallengeResult extras: override-guard", () => {
             await getChallengeVerification({
                 challengeRequestMessage,
                 community,
-                getChallengeAnswers: (async () => []) as GetChallengeAnswers
+                getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
             });
         } catch (e) {
             caught = e as Error;
@@ -313,6 +370,7 @@ describe("ChallengeResult extras: override-guard", () => {
             })
         };
         const community = {
+            _log: testLog,
             settings: { challenges: [{ name: "bad-score" }] },
             _pkc: mockPkc
         } as unknown as LocalCommunity;
@@ -322,7 +380,7 @@ describe("ChallengeResult extras: override-guard", () => {
             await getChallengeVerification({
                 challengeRequestMessage,
                 community,
-                getChallengeAnswers: (async () => []) as GetChallengeAnswers
+                getChallengeAnswers: (async () => ({})) as GetChallengeAnswers
             });
         } catch (e) {
             caught = e as Error;

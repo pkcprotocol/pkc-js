@@ -3,6 +3,7 @@ import { CID } from "multiformats/cid"; // re-sourced from kubo-rpc-client (iden
 import { peerIdFromString } from "@libp2p/peer-id";
 import { messages } from "../errors.js";
 import { difference, keys } from "remeda";
+import { isKeyAddress } from "../key-address.js";
 
 export const nonNegativeIntStringSchema = z
     .string()
@@ -27,16 +28,22 @@ export const CommunityAddressSchema = z.string().min(1); // TODO add a regex for
 
 export const AuthorAddressSchema = z.string().min(1);
 
+// A key address, in the one form the protocol gives it (BSIP-10): see src/key-address.ts
+export const KeyAddressSchema = z.string().refine((value) => isKeyAddress(value), messages.ERR_KEY_ADDRESS_IS_NOT_BASE58BTC);
+
 export const PKCTimestampSchema = z.number().positive().int(); // Math.round(Date.now() / 1000)
 
 export const ProtocolVersionSchema = z.string().min(1);
 
 export const UserAgentSchema = z.string().min(1); // TODO should use regex to validate
 
+// Only the shape BSIP-22 gives every wallet entry, whatever its type: verifyAuthorWalletEntry decides the rest. A
+// stricter check here (a positive timestamp, non-empty strings) rejected the whole publication or comment record over
+// an entry of a type this version does not know, which BSIP-22 says is unproven, not invalid.
 const WalletSchema = z.object({
     address: z.string(),
-    timestamp: PKCTimestampSchema,
-    signature: z.object({ signature: z.string().min(1), type: z.string().min(1) })
+    timestamp: z.number().int(),
+    signature: z.object({ signature: z.string(), type: z.string() })
 });
 
 const isIpfsCid = (value: string) => {
@@ -98,19 +105,24 @@ export const AuthorPubsubSchema = z
 
 export const ChallengeAnswerStringSchema = z.string(); // TODO add validation for challenge answer
 
-export const ChallengeAnswersSchema = ChallengeAnswerStringSchema.array().nonempty(); // for example ["1+1=2", "3+3=6"]
+// Answers keyed by challenge index (the position in community.challenges / settings.challenges, as a decimal string, the
+// same convention as challengeErrors). A challenge with no key has no answer, so a client can answer only the challenges
+// it chooses to. Used by CHALLENGEREQUEST (pre-answers) and CHALLENGEANSWER. Issue #567.
+export const ChallengeAnswersByIndexSchema = z
+    .record(nonNegativeIntStringSchema, ChallengeAnswerStringSchema)
+    .refine((answers) => Object.keys(answers).length > 0, "challengeAnswers must not be empty"); // for example { "0": "1+1=2", "2": "6" }
 export const CreatePublicationUserOptionsSchema = z.object({
     signer: CreateSignerSchema,
     author: AuthorPubsubSchema.partial().loose().optional(),
     communityAddress: CommunityAddressSchema.optional(), // derived as communityName || communityPublicKey if not provided
-    communityPublicKey: z.string().min(1).optional(), // IPNS key of the community; optional in schema for backward compat with old CommentIpfs, but communities mandate it on new incoming publications
+    communityPublicKey: KeyAddressSchema.optional(), // IPNS key of the community; optional in schema for backward compat with old CommentIpfs, but communities mandate it on new incoming publications
     communityName: z.string().min(1).optional(), // domain name of the community, if any
     protocolVersion: ProtocolVersionSchema.optional(),
     timestamp: PKCTimestampSchema.optional(),
     // pubsubMessage field will contain fields to be added to request.encrypted
     challengeRequest: z
         .object({
-            challengeAnswers: ChallengeAnswersSchema.optional(),
+            challengeAnswers: ChallengeAnswersByIndexSchema.optional(),
             challengeCommentCids: CidStringSchema.array().optional()
         })
         .optional()
@@ -165,7 +177,7 @@ export const PublicationBaseBeforeSigning = z.object({
 export const CommunityAuthorSchema = z.looseObject({
     postScore: z.number(), // total post karma in the community
     replyScore: z.number(), // total reply karma in the community
-    banExpiresAt: PKCTimestampSchema.optional(), // timestamp in second, if defined the author was banned for this comment
+    banExpiresAt: PKCTimestampSchema.optional(), // timestamp in seconds: the author's latest ban in this community, an author aggregate that lands on the author's comments (which ones depends on the pseudonymity mode), not a mark of which comment the ban was published on. A value in the past means the ban ran out or was lifted. For the comment a mod banned the author from, see commentUpdate.authorBanExpiresAt
     flairs: FlairSchema.array().optional(), // not part of the signature, mod can edit it after comment is published
     firstCommentTimestamp: PKCTimestampSchema, // timestamp of the first comment by the author in the community, used for account age based challenges
     lastCommentCid: CidStringSchema // last comment by the author in the community, can be used with author.previousCommentCid to get a recent author comment history in all communities
@@ -189,6 +201,15 @@ export const CommunityAuthorChallengeReservedFieldNames = [
 ] as const satisfies readonly (keyof z.infer<typeof CommunityAuthorSchema>)[];
 
 export const CommentAuthorSchema = CommunityAuthorSchema.pick({ banExpiresAt: true, flairs: true });
+
+// What a mod can set on the author through commentModeration.author. `banExpiresAt` takes three kinds of value
+// (issue #363): a future timestamp bans the author and marks the comment (commentUpdate.authorBanExpiresAt), a past
+// timestamp lifts the ban and leaves the mark, and 0 removes the mark from this comment without touching the ban
+// (author.community.banExpiresAt skips 0 rows). 0 is an input only, no published field ever carries it. null cannot
+// stand in for it because signing strips null values.
+export const CommentModerationAuthorSchema = CommentAuthorSchema.extend({
+    banExpiresAt: z.number().nonnegative().int().optional()
+});
 
 export const AuthorWithOptionalCommentUpdateSchema = AuthorPubsubSchema.extend({
     community: CommunityAuthorSchema.optional() // (added by CommentUpdate) up to date author properties specific to the community it's in

@@ -1,4 +1,5 @@
 import { createHeliaLight } from "helia";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import { libp2pDefaults, withLibp2p } from "@helia/libp2p";
 import { withBitswap } from "@helia/bitswap";
 import { ipns } from "@helia/ipns";
@@ -14,6 +15,7 @@ import { installWebTransportCloseShim } from "../runtime/node/webtransport-close
 import { CID } from "multiformats/cid";
 import { sha512 } from "multiformats/hashes/sha2";
 import { peerIdFromString } from "@libp2p/peer-id";
+import { generateKeyPair } from "@libp2p/crypto/keys";
 import { createBlockstoreForLibp2pJsClient } from "../runtime/node/blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
 import { delegatedRoutingV1HttpApiClientContentRouting } from "@helia/delegated-routing-v1-http-api-client";
@@ -21,7 +23,6 @@ import { NotFoundError, type AbortOptions, type Connection } from "@libp2p/inter
 import { unixfs } from "@helia/unixfs";
 import { fetch as libp2pFetch } from "@libp2p/fetch";
 import { pubSubIPNSRouting as createIpnsPubusubRouter } from "@helia/ipns";
-import Logger from "../logger.js";
 import type { AddResult, NameResolveOptions as KuboNameResolveOptions } from "kubo-rpc-client";
 import type { IpfsHttpClientPubsubMessage, ParsedPKCOptions } from "../types.js";
 
@@ -46,10 +47,43 @@ import { createDefaultDialTransportGater } from "./dial-transport-filter.js";
 import { pkcDialAddressSorter } from "./dial-address-sorter.js";
 import { binaryKeyToPubsubTopic, ipnsNameToIpnsOverPubsubTopic } from "../util.js";
 
-const log = Logger("pkc-js:libp2p-js");
+// How many topic subscriptions of ONE peer the gossipsub of a libp2p-js client keeps track of, as a memory budget:
+// each topic costs its length plus about 1 KiB, so 8 MiB is roughly 8000 topics. Subscriptions past the budget are
+// ignored without an error, and that peer is then never chosen as a recipient for those topics. gossipsub's own
+// default is 1 MiB (about 1000 topics), which a node hosting or seeding a few hundred communities already exceeds:
+// every community has a pubsub topic and an IPNS record topic (issue #602). The limit is applied by the node that
+// receives the subscriptions, so only this default helps a peer with many topics; an app that connects to peers with
+// more than this passes its own gossipsub({ maxTopicBytesPerPeer, decodeRpcLimits }) as libp2pOptions.services.pubsub.
+export const GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER = 8 * 1024 * 1024;
+
+// gossipsub also caps how many subscriptions ONE message may carry, and a message over the cap is rejected whole, not
+// trimmed. A peer announces all its topics in a single message when we connect, so with gossipsub's default cap of 5000
+// a peer subscribed to 5001 topics is known for none of them, which is far worse than the budget above running out.
+// Set well above what the budget admits (at most 8192 topics), so the budget, which degrades one topic at a time, is
+// always the limit that is reached first. The message's size in bytes is bounded separately by gossipsub.
+export const GOSSIPSUB_MAX_SUBSCRIPTIONS_PER_MESSAGE = 65536;
+
+// decodeRpcLimits replaces gossipsub's defaults as a whole, and the package does not export them: the other fields
+// are its defaults as of @libp2p/gossipsub 17.2.1 (dist/src/message/decodeRpc.js). Re-check them when upgrading.
+const GOSSIPSUB_DECODE_RPC_LIMITS = {
+    maxSubscriptions: GOSSIPSUB_MAX_SUBSCRIPTIONS_PER_MESSAGE,
+    maxMessages: 5000,
+    maxIhaveMessageIDs: 5000,
+    maxIwantMessageIDs: 5000,
+    maxControlMessages: 5000,
+    maxIdontwantMessageIDs: 512,
+    maxPeerInfos: 16
+};
 
 const libp2pJsClients: Partial<Record<string, Libp2pJsClient>> = {}; // key => pkc.clients.libp2pJsClients[key]
 const creatingLibp2pJsClients: Partial<Record<string, Promise<Libp2pJsClient>>> = {};
+
+// ipfs-unixfs-exporter accepts a CID object only from its own multiformats copy (it checks `instanceof CID`), and a
+// consumer's install can hold a second copy next to ours: our exact pin gets its own copy once a newer 14.x ships, and
+// a Yarn lockfile keeps two until `yarn dedupe`. A CID string is parsed by the exporter's own copy, so unixfs cat/stat
+// get the root that way. Upstream: ipfs/js-ipfs-unixfs#506. Covered by test/node/helia/two-multiformats-copies.test.ts.
+type UnixfsRoot = Parameters<ReturnType<typeof unixfs>["cat"]>[0];
+const asUnixfsRoot = (rootCidString: string): UnixfsRoot => rootCidString as unknown as UnixfsRoot;
 
 // TODO need to call ipnsRouter.cancel when our community stops updating
 // TODO we may need to remove libp2pJsClients and creatingLibp2pJsClients, I actually don't think they're needed
@@ -71,7 +105,7 @@ const DELEGATED_ROUTING_CONCURRENT_REQUESTS = 32;
 // Upstream: https://github.com/ipfs/helia-delegated-routing-v1-http-api/issues/208
 const DELEGATED_ROUTING_CACHE_NAME = "delegated-routing-v1-cache";
 
-function deleteLeftoverDelegatedRoutingCache() {
+function deleteLeftoverDelegatedRoutingCache(log: Logger) {
     // Only browsers have the Cache API (and the node build has no DOM lib to type it).
     const { caches } = globalThis as typeof globalThis & { caches?: { delete(cacheName: string): Promise<boolean> } };
     // Not awaited: on a large leftover cache the delete can take seconds and must not delay startup.
@@ -81,7 +115,7 @@ function deleteLeftoverDelegatedRoutingCache() {
 }
 
 // TODO can you verify if we're already content who has a specific and we fetch the CID even though http router says it has no providers, it should be able to load the CID
-function getDelegatedRoutingFields(routers: string[]) {
+function getDelegatedRoutingFields(routers: string[], log: Logger) {
     // @helia/delegated-routing-v1-http-api-client 8.x: the raw client returned by
     // delegatedRoutingV1HttpApiClient() no longer exposes the libp2p contentRouting/peerRouting
     // symbols, so putting it in `services` would silently register zero content routers
@@ -157,12 +191,17 @@ export function isLocalStoreIpnsRouter(router: unknown): boolean {
 // per-ttl revalidation of issues #301/#307 (which also re-warms the mesh via the network path).
 export const IPNS_PUSH_CHANNEL_WATCHDOG_MS = 15 * 60_000;
 
+// `log` is a child of the CREATING pkc instance's root (issue #493): the client is cached in a module-level map and
+// shared across instances, so a later instance that reuses it does not get these lines in its own buffer.
 export async function createLibp2pJsClientOrUseExistingOne(
     pkcOptions: Required<Pick<ParsedPKCOptions, "httpRoutersOptions">> &
         Pick<ParsedPKCOptions, "dataPath"> &
-        NonNullable<ParsedPKCOptions["libp2pJsClientsOptions"]>[number]
+        NonNullable<ParsedPKCOptions["libp2pJsClientsOptions"]>[number] & { log: Logger }
 ): Promise<Libp2pJsClient> {
     if (!pkcOptions.httpRoutersOptions?.length) throw Error("You need to have pkc.httpRouterOptions to set up helia");
+    const log = pkcOptions.log;
+    const pubsubLog = log.child({ namespace: "pubsub" });
+    const ipnsLog = log.child({ namespace: "ipns" });
     const existingClient = libp2pJsClients[pkcOptions.key];
     if (existingClient) {
         existingClient.countOfUsesOfInstance++;
@@ -187,7 +226,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // Must run before libp2p exists: Chromium crashes the tab when @libp2p/webtransport aborts a
         // connection that has a write pending (pkc-js#495, libp2p/js-libp2p#3699). No-op outside browsers.
         installWebTransportCloseShim();
-        deleteLeftoverDelegatedRoutingCache();
+        deleteLeftoverDelegatedRoutingCache(log);
         // A caller supplying their own heliaOptions.blockstore owns block storage entirely, so skip
         // ours rather than opening a directory or IndexedDB database nothing will read.
         let lruBlockstore: LruBlockstore | undefined;
@@ -205,6 +244,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
             // defaultMaxBytes comes from the backend we actually got: falling back to an in-memory
             // store means the cap is a heap budget, not a disk budget, and must be far smaller.
             lruBlockstore = new LruBlockstore(childBlockstore, {
+                log: log.child({ namespace: "blockstore" }),
                 maxBytes: pkcOptions.blockstoreOptions?.maxBytes ?? defaultMaxBytes,
                 lowWaterRatio: pkcOptions.blockstoreOptions?.lowWaterRatio
             });
@@ -250,10 +290,15 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // querying the public IPFS network in addition to the routers the user configured.
                     // Keep the service map narrow and explicit. (See review notes 2026-05-08.)
                     identify: identify(),
-                    pubsub: gossipsub(),
+                    // Both limits are per connected peer: how many of ITS topic subscriptions we remember, and how
+                    // many it may announce in one message (see GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER).
+                    pubsub: gossipsub({
+                        maxTopicBytesPerPeer: GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER,
+                        decodeRpcLimits: GOSSIPSUB_DECODE_RPC_LIMITS
+                    }),
                     // powers @helia/ipns pubsub fast-path: fetch latest record from new topic peers (PR ipfs/helia#906)
                     fetch: libp2pFetch(),
-                    ...getDelegatedRoutingFields(pkcOptions.httpRoutersOptions),
+                    ...getDelegatedRoutingFields(pkcOptions.httpRoutersOptions, log),
                     ...pkcOptions.libp2pOptions?.services
                 }
             },
@@ -286,13 +331,23 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // (e.g. `ipfs add --hash sha2-512`) and helia looks the hasher up before the first block
         // fetch, so keep sha2-512 to match what fetched under helia 6.
         const { libp2p: mergedLibp2pInit, bitswap: bitswapInit, blockBrokers: callerBlockBrokers, ...heliaLightInit } = mergedHeliaInit;
+        // Without a privateKey, @helia/libp2p's start() calls loadOrCreateSelfKey(), which reads the node's key from the
+        // libp2p keychain in helia's datastore, or generates one and stores it there. The keychain encrypts it with
+        // PBKDF2 + AES-GCM, which exists only in WebCrypto, so the node cannot start where crypto.subtle is missing (an
+        // insecure browser origin, React Native's Hermes; see runtime/browser/polyfill.ts). The default helia datastore
+        // is in-memory, so that stored key is never read back: generating the key here gives the same new peer id per
+        // instance and skips the keychain. A caller's libp2pOptions.privateKey is kept as is, and so is helia's own key
+        // handling when the caller supplies heliaOptions.datastore: it may persist, and the key stored in it keeps the
+        // peer id across restarts (reading it still needs WebCrypto).
+        const generateKeyHere = !mergedLibp2pInit?.privateKey && !heliaLightInit.datastore;
+        const libp2pInit = generateKeyHere ? { ...mergedLibp2pInit, privateKey: await generateKeyPair("Ed25519") } : mergedLibp2pInit ?? {};
         const heliaWithLibp2p = withLibp2p(
             createHeliaLight({
                 ...heliaLightInit,
                 blockBrokers: callerBlockBrokers,
                 hashers: [sha512, ...(heliaLightInit.hashers ?? [])]
             }),
-            mergedLibp2pInit ?? {}
+            libp2pInit
         );
         // The composition is typed as helia's default service map (dht, relay, upnp, ...) while our
         // `services` above replaces it; HeliaWithLibp2pPubsub is the narrow map we actually run.
@@ -407,6 +462,67 @@ export async function createLibp2pJsClientOrUseExistingOne(
 
         // A bitswap session over rootCid's DAG, seeded with connected peers (see MAX_BITSWAP_SESSION_SEED_PEERS above).
         // The caller closes it.
+        // The wait between two session attempts that found no providers (issue #562). A session
+        // snapshots its peers when it opens, so a peer holding the block that connects while we wait
+        // (the community connect a comment load runs next to its CID fetch) would not be asked until
+        // the wait ends, up to 8s later. So from the first no-providers failure on, one broadcast want
+        // for the root block stays open through helia.blockstore.get: bitswap sends its want list to
+        // every peer that connects, with no router query per retry. When the block arrives it is in
+        // the blockstore, the wait ends, and the next session reads it locally. It is a single want for
+        // a single CID, not the per-block want flood sessions exist to prevent (issue #189). An early
+        // wake-up is granted once: if later attempts still find no providers (a child block nobody
+        // has), the backoff applies in full so the routers are not hammered.
+        const createNoProvidersRetryWaiter = (rootCid: CID, signal: AbortSignal) => {
+            let wantController: AbortController | undefined;
+            let rootBlockArrived: Promise<void> | undefined;
+            let arrived = false;
+            let earlyWakeUsed = false;
+            const abortWant = () => wantController?.abort(signal.reason);
+            const startWant = () => {
+                wantController = new AbortController();
+                if (signal.aborted) abortWant();
+                else signal.addEventListener("abort", abortWant, { once: true });
+                const wantSignal = wantController.signal;
+                rootBlockArrived = (async () => {
+                    // Draining the stream is what stores the block
+                    for await (const _chunk of helia.blockstore.get(rootCid, { signal: wantSignal })) void _chunk;
+                    arrived = true;
+                })().catch((error) => {
+                    if (!wantSignal.aborted)
+                        log.trace("startWant: Broadcast want for", String(rootCid), "failed, keeping the retry backoff", error);
+                    // Never settle: the backoff timer stays the only thing that ends a wait
+                    return new Promise<void>(() => {});
+                });
+            };
+            return {
+                async wait(attempt: number) {
+                    const delayMs = Math.min(SESSION_NO_PROVIDERS_RETRY_BASE_DELAY_MS * 2 ** attempt, 8_000);
+                    if (signal.aborted) return;
+                    if (!rootBlockArrived) startWant();
+                    if (earlyWakeUsed) return delayAbortable(delayMs, signal);
+                    if (!arrived) {
+                        const endDelay = new AbortController();
+                        const endDelayOnAbort = () => endDelay.abort();
+                        signal.addEventListener("abort", endDelayOnAbort, { once: true });
+                        try {
+                            await Promise.race([delayAbortable(delayMs, endDelay.signal), rootBlockArrived]);
+                        } finally {
+                            signal.removeEventListener("abort", endDelayOnAbort);
+                            endDelay.abort(); // clears the timer when the block won the race
+                        }
+                    }
+                    if (arrived) {
+                        earlyWakeUsed = true;
+                        log.trace("wait: Root block", String(rootCid), "arrived through the broadcast want, retrying the session now");
+                    }
+                },
+                stop() {
+                    signal.removeEventListener("abort", abortWant);
+                    wantController?.abort();
+                }
+            };
+        };
+
         const createSeededBitswapSession = (rootCid: CID, scopeIpnsPubsubTopic?: string) => {
             const session = helia.blockstore.createSession(rootCid, {
                 // helia 7 sessions take providers as libp2p-key CIDs (or multiaddrs), not PeerIds
@@ -635,18 +751,24 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // callers that expect the sync contract. Instead, we expose `warmupForTopic(topic)` and
         // dedupe in-flight warmups via a per-topic Map, so concurrent callers share a single
         // findProviders/dial cycle.
+        // Aborted by the final stop(): ends every warmup and every cat() still in flight
+        const stopController = new AbortController();
         const WARMUP_MAX_PEERS = 4;
         const warmupPromisesByTopic = new Map<string, Promise<void>>();
         const warmupForTopic = (topic: string, options?: { signal?: AbortSignal }): Promise<void> => {
             if (helia.libp2p.services.pubsub.getSubscribers(topic).length > 0) return Promise.resolve();
             const existing = warmupPromisesByTopic.get(topic);
             if (existing) return existing;
+            // The final stop() ends a warmup that is still running (issue #541). A warmup started without a
+            // caller signal (the IPNS resolver's, for a name nobody is subscribed to) otherwise waits out its
+            // 10 s subscriber timeout on a stopped node, with its timer, poll interval and findProviders query.
             const p = connectToPubsubPeers({
                 helia,
                 pubsubTopic: topic,
                 maxPeers: WARMUP_MAX_PEERS,
                 options,
-                log: Logger("pkc-js:helia:pubsub:warmup")
+                stopSignal: stopController.signal,
+                log: pubsubLog
             })
                 .then(() => undefined)
                 .finally(() => {
@@ -665,13 +787,12 @@ export async function createLibp2pJsClientOrUseExistingOne(
                 });
         };
 
-        // Issue #345: every in-flight cat() also listens on this controller, and registers a promise
+        // Issue #345: every in-flight cat() also listens on stopController, and registers a promise
         // that settles once its generator has unwound. The final stop() aborts the controller and
         // waits for those promises before stopping helia, so no fetch (with or without a caller
         // signal) keeps creating bitswap sessions, querying routers, and logging after stop()
         // resolved. Under --per-test-logs such a late debug line lands while vitest is closing the
         // worker and fails an all-green run (EnvironmentTeardownError, CI run 34019332586).
-        const catStopController = new AbortController();
         const inFlightCats = new Set<Promise<void>>();
         // Bound on waiting for in-flight cats to unwind. They only need to observe the abort and
         // run their finally blocks, so this is never expected to be reached; it just keeps stop()
@@ -780,7 +901,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                     maxPeers: WARMUP_MAX_PEERS,
                                     validate: ipnsValidator,
                                     options,
-                                    log: Logger("pkc-js:helia:ipns:direct-fetch")
+                                    log: ipnsLog
                                 });
                                 if (direct.recordBytes) {
                                     directFetchOutcome = {
@@ -985,9 +1106,9 @@ export async function createLibp2pJsClientOrUseExistingOne(
                 // needs a blockstore, and blocks fetched through the session land in the same
                 // underlying blockstore helia uses, so nothing else changes.
                 // ipfsPath is either a bare cid or a `<root-cid>/sub/path`; derive both parts here, once,
-                // so root and sub-path can never disagree. unixfs cat takes the root CID plus the sub-path
-                // via the `path` option. (The multiformats 13/14 split that used to force string-only cat
-                // input is gone: helia 7 and our tree share a single multiformats copy.)
+                // so root and sub-path can never disagree. unixfs cat takes the root plus the sub-path via
+                // the `path` option. The root goes in as a string (see asUnixfsRoot); rootCid, parsed with
+                // our copy, validates it and seeds the session.
                 const [rootCidString, ...ipfsSubPathSegments] = ipfsPath.split("/");
                 const rootCid = CID.parse(rootCidString);
                 const ipfsSubPath = ipfsSubPathSegments.length > 0 ? ipfsSubPathSegments.join("/") : undefined;
@@ -1006,7 +1127,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     const abortFromCallerSignal = () => controller.abort(callerSignal?.reason);
                     if (callerSignal?.aborted) abortFromCallerSignal();
                     else callerSignal?.addEventListener("abort", abortFromCallerSignal, { once: true });
-                    // The final stop() aborts this one (issue #345), see catStopController above.
+                    // The final stop() aborts this one (issue #345), see stopController above.
                     const abortFromStop = () =>
                         controller.abort(
                             new PKCError("ERR_HELIAS_STOPPING_OR_STOPPED", {
@@ -1015,8 +1136,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                 ...getHeliaDebugContext(helia)
                             })
                         );
-                    if (catStopController.signal.aborted) abortFromStop();
-                    else catStopController.signal.addEventListener("abort", abortFromStop, { once: true });
+                    if (stopController.signal.aborted) abortFromStop();
+                    else stopController.signal.addEventListener("abort", abortFromStop, { once: true });
                     let markUnwound!: () => void;
                     const unwound = new Promise<void>((resolve) => (markUnwound = resolve));
                     inFlightCats.add(unwound);
@@ -1027,12 +1148,13 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                   timeoutMs
                               )
                             : undefined;
+                    const noProvidersRetryWaiter = createNoProvidersRetryWaiter(rootCid, controller.signal);
                     try {
                         for (let attempt = 0; ; attempt++) {
                             const session = createSeededBitswapSession(rootCid, bitswapSessionSeedScopeIpnsPubsubTopic);
                             let yieldedAnyBytes = false;
                             try {
-                                const catIterable = unixfs({ blockstore: session }).cat(rootCid, {
+                                const catIterable = unixfs({ blockstore: session }).cat(asUnixfsRoot(rootCidString), {
                                     ...unixfsCatOptions,
                                     path: ipfsSubPath,
                                     signal: controller.signal
@@ -1065,19 +1187,17 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                 // letting it run until maxProviders providers are found.
                                 session.close();
                             }
-                            await delayAbortable(
-                                Math.min(SESSION_NO_PROVIDERS_RETRY_BASE_DELAY_MS * 2 ** attempt, 8_000),
-                                controller.signal
-                            );
+                            await noProvidersRetryWaiter.wait(attempt);
                             if (controller.signal.aborted) {
                                 if (controller.signal.reason instanceof Error) throw controller.signal.reason;
                                 throw new PKCError("ERR_FETCH_CID_P2P_TIMEOUT", { ipfsPath, timeoutMs });
                             }
                         }
                     } finally {
+                        noProvidersRetryWaiter.stop();
                         if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
                         callerSignal?.removeEventListener("abort", abortFromCallerSignal);
-                        catStopController.signal.removeEventListener("abort", abortFromStop);
+                        stopController.signal.removeEventListener("abort", abortFromStop);
                         inFlightCats.delete(unwound);
                         markUnwound();
                     }
@@ -1166,8 +1286,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     controller.abort(new PKCError("ERR_HELIAS_STOPPING_OR_STOPPED", { heliaKey: pkcOptions.key, ipfsPath }));
                 if (callerSignal?.aborted) abortFromCaller();
                 else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
-                if (catStopController.signal.aborted) abortFromStop();
-                else catStopController.signal.addEventListener("abort", abortFromStop, { once: true });
+                if (stopController.signal.aborted) abortFromStop();
+                else stopController.signal.addEventListener("abort", abortFromStop, { once: true });
                 const timeoutTimer =
                     timeoutMs !== undefined
                         ? setTimeout(() => controller.abort(new PKCError("ERR_FETCH_CID_P2P_TIMEOUT", { ipfsPath, timeoutMs })), timeoutMs)
@@ -1179,7 +1299,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     for (let attempt = 0; ; attempt++) {
                         const session = createSeededBitswapSession(rootCid, options?.bitswapSessionSeedScopeIpnsPubsubTopic);
                         try {
-                            const stats = await unixfs({ blockstore: session }).stat(rootCid, {
+                            const stats = await unixfs({ blockstore: session }).stat(asUnixfsRoot(rootCidString), {
                                 path: subPathSegments.length > 0 ? subPathSegments.join("/") : undefined,
                                 signal: controller.signal
                             });
@@ -1200,7 +1320,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                 } finally {
                     if (timeoutTimer) clearTimeout(timeoutTimer);
                     callerSignal?.removeEventListener("abort", abortFromCaller);
-                    catStopController.signal.removeEventListener("abort", abortFromStop);
+                    stopController.signal.removeEventListener("abort", abortFromStop);
                 }
             },
             async add(
@@ -1259,7 +1379,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // End every in-flight cat() and let it unwind (close its bitswap session, run
                     // its finally) before helia goes down, so nothing fetch-related runs or logs
                     // after stop() resolves (issue #345).
-                    catStopController.abort();
+                    stopController.abort();
                     if (inFlightCats.size > 0) {
                         const unwindTimeout = new AbortController();
                         const allUnwound = Promise.all([...inFlightCats]).then(() => "unwound" as const);

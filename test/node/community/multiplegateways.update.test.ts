@@ -1,4 +1,5 @@
 import http, { IncomingMessage, ServerResponse, Server } from "http";
+import Logger from "@pkcprotocol/pkc-logger";
 import { describe, it, beforeAll, afterAll } from "vitest";
 import { mockGatewayPKC, mockPKC, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { signCommunity } from "../../../dist/node/signer/signatures.js";
@@ -9,6 +10,9 @@ import { convertBase58IpnsNameToBase36Cid } from "../../../dist/node/signer/util
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { SignerWithPublicKeyAddress } from "../../../dist/node/signer/index.js";
 import type { CommunityIpfsType } from "../../../dist/node/community/types.js";
+
+// Free signer/verify helpers and raw clients take a required log (issue #493); tests use the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:multiplegateways" });
 
 describe("Test fetching community record from multiple gateways (isolated)", async () => {
     // Mock gateway ports (chosen to avoid conflicts with test-server.js ports)
@@ -92,7 +96,7 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
 
     // Sign a community record
     const signRecord = async (record: Omit<CommunityIpfsType, "signature">): Promise<CommunityIpfsType> => {
-        const signature = await signCommunity({ community: record, signer: testSigner });
+        const signature = await signCommunity({ community: record, signer: testSigner, log: testLog });
         return { ...record, signature };
     };
 
@@ -130,7 +134,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const freshRecord = await signRecord(generateFreshRecord());
             const freshRecordJson = JSON.stringify(freshRecord);
             const freshRecordCid = await calculateIpfsHash(freshRecordJson);
-            res.setHeader("x-ipfs-roots", freshRecordCid);
             res.setHeader("etag", freshRecordCid);
             res.end(freshRecordJson);
         });
@@ -146,7 +149,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const freshRecord = await signRecord(generateFreshRecord());
             const freshRecordJson = JSON.stringify(freshRecord);
             const freshRecordCid = await calculateIpfsHash(freshRecordJson);
-            res.setHeader("x-ipfs-roots", freshRecordCid);
             res.setHeader("etag", freshRecordCid);
             res.end(freshRecordJson);
         });
@@ -171,7 +173,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const freshRecord = await signRecord(generateFreshRecord());
             const freshRecordJson = JSON.stringify(freshRecord);
             const freshRecordCid = await calculateIpfsHash(freshRecordJson);
-            res.setHeader("x-ipfs-roots", freshRecordCid);
             res.setHeader("etag", freshRecordCid);
             res.end(freshRecordJson);
         });
@@ -196,7 +197,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const oldRecord = await generateRecordWithAge(30 * 60);
             const oldRecordJson = JSON.stringify(oldRecord);
             const oldRecordCid = await calculateIpfsHash(oldRecordJson);
-            res.setHeader("x-ipfs-roots", oldRecordCid);
             res.setHeader("etag", oldRecordCid);
             res.end(oldRecordJson);
         });
@@ -212,7 +212,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const oldRecord = await generateRecordWithAge(60 * 60);
             const oldRecordJson = JSON.stringify(oldRecord);
             const oldRecordCid = await calculateIpfsHash(oldRecordJson);
-            res.setHeader("x-ipfs-roots", oldRecordCid);
             res.setHeader("etag", oldRecordCid);
             res.end(oldRecordJson);
         });
@@ -228,7 +227,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
             const oldRecord = await generateRecordWithAge(2 * 60 * 60);
             const oldRecordJson = JSON.stringify(oldRecord);
             const oldRecordCid = await calculateIpfsHash(oldRecordJson);
-            res.setHeader("x-ipfs-roots", oldRecordCid);
             res.setHeader("etag", oldRecordCid);
             res.end(oldRecordJson);
         });
@@ -256,7 +254,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
                 return;
             }
 
-            res.setHeader("x-ipfs-roots", conditional304RecordCid);
             res.setHeader("etag", `"${conditional304RecordCid}"`);
             res.end(conditional304RecordJson);
         });
@@ -280,7 +277,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
                 return;
             }
             if (!req.headers["if-none-match"]) await new Promise<void>((resolve) => setTimeout(resolve, 700));
-            res.setHeader("x-ipfs-roots", newerRecordCid);
             res.setHeader("etag", `"${newerRecordCid}"`);
             res.end(newerRecordJson);
         });
@@ -293,7 +289,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
                 res.end("Not found");
                 return;
             }
-            res.setHeader("x-ipfs-roots", conditional304RecordCid);
             res.setHeader("etag", `"${conditional304RecordCid}"`);
             res.end(conditional304RecordJson);
         });
@@ -319,7 +314,6 @@ describe("Test fetching community record from multiple gateways (isolated)", asy
                 return;
             }
             await new Promise<void>((resolve) => setTimeout(resolve, 700));
-            res.setHeader("x-ipfs-roots", newerRecordCid);
             res.setHeader("etag", `"${newerRecordCid}"`);
             res.end(newerRecordJson);
         });

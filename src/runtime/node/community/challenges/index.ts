@@ -4,6 +4,7 @@ import {
     shouldExcludeChallengeSuccess,
     addToRateLimiter
 } from "./exclude/index.js";
+import { challengeExchangeLog } from "../local-community/exchange-log.js";
 import { NO_OP_AUTHOR_IDENTITY_MATCHER, authorIdentityMatcherForRequest } from "../local-community/author-identity.js";
 import type { AuthorIdentityMatcher, NameIdentityFailure } from "../local-community/author-identity.js";
 
@@ -28,6 +29,7 @@ import type {
     CommunityChallenge,
     CommunityChallengeSetting
 } from "../../../../community/types.js";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import { LocalCommunity } from "../local-community.js";
 import { isEmpty, omit } from "remeda";
 import { ChallengeFileFactorySchema, ChallengeFileSchema, CommunityChallengeSettingSchema } from "../../../../community/schema.js";
@@ -39,7 +41,10 @@ type PendingChallenge = Challenge & { index: number };
 
 type DeferredChallenge = { index: number; communityChallenge: CommunityChallenge };
 
-export type GetChallengeAnswers = (challenges: Omit<Challenge, "verify">[]) => Promise<DecryptedChallengeAnswer["challengeAnswers"]>;
+// challenge index (as a decimal string) => the challenge that still needs an answer. The answers come back keyed the same way.
+export type GetChallengeAnswers = (
+    challenges: Record<string, Omit<Challenge, "verify">>
+) => Promise<DecryptedChallengeAnswer["challengeAnswers"]>;
 
 export type ChallengeResultAggregate = {
     aggregatedComment?: Record<string, unknown>;
@@ -217,6 +222,23 @@ const validateChallengeOrChallengeResult = ({
     return { ok: true };
 };
 
+// The logger handed to a challenge package's factory and validate hook (issues #493, #625): the caller's child under
+// the challenge's own namespace, tagged with the entry's index in settings.challenges so two entries of one challenge
+// can be told apart. A caller with no index (a registry listing) gets the namespace only.
+export const challengeFileLog = ({
+    log,
+    communityChallengeSettings,
+    challengeIndex
+}: {
+    log: Logger;
+    communityChallengeSettings: Pick<CommunityChallengeSetting, "name">;
+    challengeIndex?: number;
+}): Logger =>
+    log.child({
+        namespace: `challenge:${communityChallengeSettings.name || "path"}`,
+        ...(challengeIndex === undefined ? {} : { tags: { challengeIndex: String(challengeIndex) } })
+    });
+
 // load and validate a challenge factory + ChallengeFile for one challenge index
 const loadChallengeFile = async ({
     communityChallengeSettings,
@@ -248,7 +270,10 @@ const loadChallengeFile = async ({
             challengeIndex
         });
     }
-    const challengeFile = ChallengeFileFactory({ challengeSettings: communityChallengeSettings });
+    const challengeFile = ChallengeFileFactory({
+        challengeSettings: communityChallengeSettings,
+        log: challengeFileLog({ log: community._log, communityChallengeSettings, challengeIndex })
+    });
     validateChallengeFile({ challengeFile, challengeIndex, community });
     return { challengeFile };
 };
@@ -270,14 +295,38 @@ const callGetChallenge = async ({
     authorIdentityMatcher: AuthorIdentityMatcher;
 }): Promise<{ challengeOrChallengeResult: Challenge | ChallengeResult }> => {
     let challengeOrChallengeResult: Challenge | ChallengeResult;
+    const challengeName = communityChallengeSettings.name || communityChallengeSettings.path;
+    const startedAtMs = Date.now();
+    // Warn while the call is still running, so a challenge that never returns is reported too.
+    const slowWarningTimer = setTimeout(() => {
+        community._log.error(
+            `callGetChallenge: getChallenge() of challenge ${challengeIndex + 1} (${challengeName}) in community ${community.address} is still running after ${community._slowGetChallengeWarningMs / 1000}s.`,
+            "A publisher that receives no challenge or verification gives up after about two minutes and the publication looks failed to its author.",
+            "Slow work belongs behind pendingApproval. challengeRequestId:",
+            challengeRequestMessage.challengeRequestId.toString()
+        );
+    }, community._slowGetChallengeWarningMs);
+    slowWarningTimer.unref?.();
     try {
         challengeOrChallengeResult = await challengeFile.getChallenge({
             challengeSettings: communityChallengeSettings,
             challengeRequestMessage,
             challengeIndex,
+            challengeAnswer: challengeRequestMessage.challengeAnswers?.[String(challengeIndex)],
             community,
-            authorIdentityMatcher
+            authorIdentityMatcher,
+            // the exchange's child (publicKey + signature tags) under the challenge's own namespace (issue #493),
+            // tagged with this challenge's index (issue #625)
+            log: challengeExchangeLog(community, challengeRequestMessage.challengeRequestId).child({
+                namespace: communityChallengeSettings.name || "path",
+                tags: { challengeIndex: String(challengeIndex) }
+            })
         });
+        const elapsedMs = Date.now() - startedAtMs;
+        if (elapsedMs >= community._slowGetChallengeWarningMs)
+            community._log.error(
+                `callGetChallenge: getChallenge() of challenge ${challengeIndex + 1} (${challengeName}) in community ${community.address} took ${Math.round(elapsedMs / 1000)}s`
+            );
         validateChallengeOrChallengeResult({ challengeOrChallengeResult, challengeIndex, community });
     } catch (e) {
         throw new PKCError("ERR_INVALID_RESULT_FROM_GET_CHALLENGE_FUNCTION", {
@@ -287,6 +336,8 @@ const callGetChallenge = async ({
             challengeIndex: challengeIndex + 1,
             error: e
         });
+    } finally {
+        clearTimeout(slowWarningTimer);
     }
     return { challengeOrChallengeResult };
 };
@@ -432,7 +483,8 @@ const getPendingChallengesOrChallengeVerification = async ({
                     await getCommunityChallengeFromCommunityChallengeSettings({
                         communityChallengeSettings: s,
                         challengeIndex,
-                        pkc: community._pkc
+                        pkc: community._pkc,
+                        log: community._log
                     })
                 ).communityChallenge
         )
@@ -659,8 +711,15 @@ const getChallengeVerificationFromChallengeAnswers = async ({
 
     // Run verify() for every pending challenge in parallel.
     const verifyChallengePromises: Promise<ChallengeResult>[] = [];
-    for (const i in pendingChallenges) {
-        verifyChallengePromises.push(Promise.resolve(pendingChallenges[i].verify(challengeAnswers[i])));
+    for (const pendingChallenge of pendingChallenges) {
+        const challengeAnswer: string | undefined = challengeAnswers[String(pendingChallenge.index)];
+        // The author left this challenge out of the answer. verify() takes a string, so an unanswered challenge fails here
+        // rather than reaching the challenge with undefined. Issue #567.
+        verifyChallengePromises.push(
+            challengeAnswer === undefined
+                ? Promise.resolve({ success: false, error: "No answer." })
+                : Promise.resolve(pendingChallenge.verify(challengeAnswer))
+        );
     }
     const challengeResultsWithPendingIndexes = await Promise.all(verifyChallengePromises);
     for (const i in challengeResultsWithPendingIndexes) {
@@ -685,11 +744,13 @@ const getChallengeVerificationFromChallengeAnswers = async ({
         communityChallenges ??
         (await Promise.all(
             community.settings.challenges.map(
-                async (s) =>
+                async (s, challengeIndex) =>
                     (
                         await getCommunityChallengeFromCommunityChallengeSettings({
                             communityChallengeSettings: s,
-                            pkc: community._pkc
+                            challengeIndex,
+                            pkc: community._pkc,
+                            log: community._log
                         })
                     ).communityChallenge
             )
@@ -880,7 +941,9 @@ const getChallengeVerification = async ({
     // was able to verify without asking author for challenges
     let postAnswerAuthorIdentityMatcher: AuthorIdentityMatcher | undefined;
     if ("pendingChallenges" in res) {
-        const challengeAnswers = await getChallengeAnswers(res.pendingChallenges.map((challenge) => omit(challenge, ["index", "verify"])));
+        const challengeAnswers = await getChallengeAnswers(
+            Object.fromEntries(res.pendingChallenges.map((challenge) => [String(challenge.index), omit(challenge, ["index", "verify"])]))
+        );
         // The round-trip is what makes the identity verdict stale, so the round-trip is what invalidates it.
         // `identityMatcher` memoised its maxAge-0 resolve before the challenge went out, and the author had
         // until the exchange ttl to answer: a TXT record repointed in that window must not still read as
@@ -930,7 +993,7 @@ const getChallengeVerification = async ({
         challengeVerification.aggregatedReason = decisiveNameFailure.reason;
 
     // store the publication result and author address in mem cache for rateLimit exclude challenge settings
-    addToRateLimiter(community.settings?.challenges, challengeRequestMessage, challengeVerification.challengeSuccess);
+    addToRateLimiter(community.settings?.challenges, challengeRequestMessage, challengeVerification.challengeSuccess, community.address);
 
     // scenarios:
     // - all required challenges pass without pendingApproval flag -> publish normally
@@ -969,19 +1032,25 @@ const derivePublicOptions = (communityChallengeSettings: CommunityChallengeSetti
 const loadChallengeFileFromCommunityChallengeSettings = async ({
     communityChallengeSettings,
     challengeIndex,
-    pkc
+    pkc,
+    log
 }: {
     communityChallengeSettings: CommunityChallengeSetting;
     challengeIndex?: number;
     pkc?: PKCWithSettingsChallenges;
+    log: Logger; // the caller's logger; the factory gets a child of it (challengeFileLog)
 }): Promise<ChallengeFile> => {
+    const factoryArgs = {
+        challengeSettings: communityChallengeSettings,
+        log: challengeFileLog({ log, communityChallengeSettings, challengeIndex })
+    };
     // if the challenge is an external file, fetch it and override the communityChallengeSettings values
     let challengeFile: ChallengeFile | undefined = undefined;
     if (communityChallengeSettings.path) {
         try {
             const importedFile = await import(pathToFileURL(communityChallengeSettings.path).href);
             const ChallengeFileFactory = ChallengeFileFactorySchema.parse(importedFile.default);
-            challengeFile = ChallengeFileSchema.parse(ChallengeFileFactory({ challengeSettings: communityChallengeSettings }));
+            challengeFile = ChallengeFileSchema.parse(ChallengeFileFactory(factoryArgs));
         } catch (e) {
             throw new PKCError("ERR_FAILED_TO_IMPORT_CHALLENGE_FILE_FACTORY", {
                 path: communityChallengeSettings.path,
@@ -996,7 +1065,7 @@ const loadChallengeFileFromCommunityChallengeSettings = async ({
         const ChallengeFileFactory = ChallengeFileFactorySchema.parse(
             resolveRegisteredChallengeFactory({ name: communityChallengeSettings.name, challengeIndex, pkc })
         );
-        challengeFile = ChallengeFileSchema.parse(ChallengeFileFactory({ challengeSettings: communityChallengeSettings }));
+        challengeFile = ChallengeFileSchema.parse(ChallengeFileFactory(factoryArgs));
     }
     if (!challengeFile) throw Error("Failed to load challenge file");
     return challengeFile;
@@ -1006,14 +1075,16 @@ const loadChallengeFileFromCommunityChallengeSettings = async ({
 const getCommunityChallengeFromCommunityChallengeSettings = async ({
     communityChallengeSettings,
     challengeIndex,
-    pkc
+    pkc,
+    log
 }: {
     communityChallengeSettings: CommunityChallengeSetting;
     challengeIndex?: number;
     pkc?: PKCWithSettingsChallenges;
+    log: Logger;
 }): Promise<{ communityChallenge: CommunityChallenge }> => {
     communityChallengeSettings = CommunityChallengeSettingSchema.parse(communityChallengeSettings);
-    const challengeFile = await loadChallengeFileFromCommunityChallengeSettings({ communityChallengeSettings, challengeIndex, pkc });
+    const challengeFile = await loadChallengeFileFromCommunityChallengeSettings({ communityChallengeSettings, challengeIndex, pkc, log });
     const { challenge, type } = challengeFile;
     return {
         communityChallenge: {
@@ -1042,15 +1113,17 @@ export interface ChallengeLoadFailure {
 const deriveCommunityChallengesOrThrow = async ({
     challengeSettings,
     pkc,
-    communityAddress
+    communityAddress,
+    log
 }: {
     challengeSettings: CommunityChallengeSetting[];
     pkc?: PKCWithSettingsChallenges;
     communityAddress?: string;
+    log: Logger;
 }): Promise<CommunityChallenge[]> => {
     const results = await Promise.allSettled(
         challengeSettings.map((communityChallengeSettings, challengeIndex) =>
-            getCommunityChallengeFromCommunityChallengeSettings({ communityChallengeSettings, challengeIndex, pkc })
+            getCommunityChallengeFromCommunityChallengeSettings({ communityChallengeSettings, challengeIndex, pkc, log })
         )
     );
     const failures: ChallengeLoadFailure[] = [];

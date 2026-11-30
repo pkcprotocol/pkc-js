@@ -12,7 +12,7 @@ import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { CommunityListIpfsType } from "../../../dist/node/community-list/types.js";
 import { buildSignedCommunityListRecord, mockCommunityListEntries } from "./communitylist-test-util.js";
 
-const log = Logger("pkc-js:test:community-list:signatures");
+const log = Logger({ namespace: "pkc-js:test:community-list:signatures" });
 
 // These tests call verifyCommunityList directly against a locally-constructed PKC instance, with no
 // RPC round-trip to exercise, so running them under the RPC config would only repeat the same calls
@@ -38,6 +38,12 @@ describeSkipIfRpc("verifyCommunityList", () => {
         expect([...validRecord.signature.signedPropertyNames].sort()).to.deep.equal(
             ["title", "description", "author", "communities", "timestamp", "protocolVersion"].sort()
         );
+    });
+
+    it("rejects a record whose signature.type is not ed25519, even over a valid signature (issue #614)", async () => {
+        const otherType = clone(validRecord);
+        otherType.signature.type = "secp256k1";
+        expect((await verifyCommunityList({ communityList: otherType })).valid).to.equal(false);
     });
 
     it("rejects a record whose signature bytes are tampered", async () => {
@@ -111,6 +117,33 @@ describeSkipIfRpc("verifyCommunityList", () => {
             reason: messages.ERR_COMMUNITY_LIST_AUTHOR_INCLUDES_RESERVED_FIELD
         });
     });
+
+    // A name like a member of an object (or starting with _) would become an own member of list.author and of the entries,
+    // the same class the comment gates close. __proto__ comes from JSON.parse as an own key
+    for (const key of ["toString", "constructor", "_x", "__proto__"]) {
+        it(`rejects a record, its author and an entry that carry the key ${key}`, async () => {
+            const topLevel = <CommunityListIpfsType>JSON.parse(JSON.stringify(validRecord));
+            Object.defineProperty(topLevel, key, { value: "x", enumerable: true, configurable: true, writable: true });
+            expect(await verifyCommunityList({ communityList: topLevel })).to.deep.equal({
+                valid: false,
+                reason: messages.ERR_COMMUNITY_LIST_INCLUDES_FORBIDDEN_KEY
+            });
+
+            const inAuthor = <CommunityListIpfsType>JSON.parse(JSON.stringify(validRecord));
+            Object.defineProperty(inAuthor.author, key, { value: "x", enumerable: true, configurable: true, writable: true });
+            expect(await verifyCommunityList({ communityList: inAuthor })).to.deep.equal({
+                valid: false,
+                reason: messages.ERR_COMMUNITY_LIST_AUTHOR_INCLUDES_FORBIDDEN_KEY
+            });
+
+            const inEntry = <CommunityListIpfsType>JSON.parse(JSON.stringify(validRecord));
+            Object.defineProperty(inEntry.communities[0], key, { value: "x", enumerable: true, configurable: true, writable: true });
+            expect(await verifyCommunityList({ communityList: inEntry })).to.deep.equal({
+                valid: false,
+                reason: messages.ERR_COMMUNITY_LIST_ENTRY_INCLUDES_FORBIDDEN_KEY
+            });
+        });
+    }
 
     it("rejects a record whose entry carries a reserved runtime field (e.g. address)", async () => {
         const withReservedEntry = clone(validRecord);

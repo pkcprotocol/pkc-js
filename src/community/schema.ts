@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import {
     AuthorAddressSchema,
     ChallengeAnswerStringSchema,
@@ -21,6 +22,7 @@ import { difference, isEmpty, keys, omit } from "remeda";
 import type { DecryptedChallengeRequestMessageTypeWithCommunityAuthor } from "../pubsub-messages/types.js";
 import { messages } from "../errors.js";
 import { isStringDomain } from "../domain-util.js";
+import { isKeyAddress } from "../key-address.js";
 
 // Other props of Community Ipfs here
 export const CommunityEncryptionSchema = z.looseObject({
@@ -32,6 +34,12 @@ export const CommunityRoleNames = z.enum(["owner", "admin", "moderator"]);
 export const CommunityRoleSchema = z.looseObject({
     role: CommunityRoleNames.or(z.string().min(1))
 });
+
+// A role is granted to a domain name or to a key address, nothing else: any other string could never match a signer
+export const CommunityRoleKeySchema = AuthorAddressSchema.refine(
+    (key) => isStringDomain(key) || isKeyAddress(key),
+    messages.ERR_ROLE_KEY_IS_NOT_A_NAME_OR_KEY_ADDRESS
+);
 
 export const PubsubTopicSchema = z.string().min(1);
 
@@ -169,7 +177,7 @@ export const ChallengeExcludePublicationTypeSchema = z
 export const ChallengeExcludePublicKeySchema = AuthorAddressSchema.refine(
     (address) => !isStringDomain(address),
     messages.ERR_CHALLENGE_EXCLUDE_PUBLIC_KEYS_MUST_NOT_BE_DOMAIN
-);
+).refine((address) => isKeyAddress(address), messages.ERR_KEY_ADDRESS_IS_NOT_BASE58BTC);
 export const ChallengeExcludeNameSchema = AuthorAddressSchema.refine(
     (name) => isStringDomain(name),
     messages.ERR_CHALLENGE_EXCLUDE_NAMES_MUST_BE_DOMAIN
@@ -216,17 +224,28 @@ export const CommunityChallengeSettingSchema = z
     .strict()
     .refine((challengeData) => challengeData.path || challengeData.name, "Path or name of challenge has to be defined");
 
+// A logger handed to an extension point (issue #493): a child of the community's logger, so a package's lines carry the
+// community's tags and land in the pkc instance's buffer. Required everywhere, the validate hooks included (issue #625):
+// core always passes one, so a package logs through it without keeping a logger of its own as a fallback.
+const LoggerArgSchema = z.custom<Logger>((value) => typeof value === "function", { message: "log must be a pkc-logger Logger" });
+
 export const GetChallengeArgsSchema = z.object({
     challengeSettings: CommunityChallengeSettingSchema,
     challengeRequestMessage: z.custom<DecryptedChallengeRequestMessageTypeWithCommunityAuthor>(), // no need to validate because extra props may be there
     challengeIndex: z.number().int().nonnegative(),
+    // This challenge's own pre-answer from challengeRequestMessage.challengeAnswers, undefined when the author sent none
+    // for this index. Optional so a challenge package written against an older core still type-checks. Issue #567.
+    challengeAnswer: z.string().optional(),
     community: z.custom<LocalCommunity>(),
     // Decides whether a configured identity string (a listed address, a domain) refers to this publication's
     // author, binding a domain to the signer rather than to the publisher-controlled author.address. Shared
     // across the whole challenge request so the author's domain is resolved at most once. Optional so a
     // challenge package written against an older core still type-checks; built-in challenges always receive
     // it. See docs/protocol/challenge-authoring.md and issues #267, #353, #354.
-    authorIdentityMatcher: z.custom<AuthorIdentityMatcher>().optional()
+    authorIdentityMatcher: z.custom<AuthorIdentityMatcher>().optional(),
+    // The exchange's logger (issue #493): the community's child tagged with its publicKey and the publication's
+    // signature and this challenge's challengeIndex, under the challenge's own namespace. Required (issue #625).
+    log: LoggerArgSchema
 });
 
 // Loose, not strict: an unknown key here would be a parse error, and a parse error takes community
@@ -252,7 +271,7 @@ export const ChallengeFileSchema = z.looseObject({
     // so a package needs no pkc-js import; core wraps it in a PKCError with code
     // ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED. See docs/protocol/challenge-authoring.md.
     validateChallengeSettings: z
-        .function({ input: [z.object({ challengeSettings: CommunityChallengeSettingSchema })], output: z.void() })
+        .function({ input: [z.object({ challengeSettings: CommunityChallengeSettingSchema, log: LoggerArgSchema })], output: z.void() })
         .optional()
 });
 
@@ -268,7 +287,8 @@ export const CommunityChallengeSchema = z.looseObject({
     publicOptions: z.record(z.string(), z.string()).optional()
 });
 export const ChallengeFileFactoryArgsSchema = z.object({
-    challengeSettings: CommunityChallengeSettingSchema
+    challengeSettings: CommunityChallengeSettingSchema,
+    log: LoggerArgSchema // the caller's child under `challenge:<name>`, tagged with challengeIndex (issues #493, #625)
 });
 
 export const ChallengeFileFactorySchema = z.function({ input: [ChallengeFileFactoryArgsSchema], output: ChallengeFileSchema });
@@ -301,7 +321,8 @@ export const CommunityPagesSettingsSchema = z
     .strict();
 
 export const PageSortFileFactoryArgsSchema = z.object({
-    pageSortSettings: CommunityPageSortSettingSchema
+    pageSortSettings: CommunityPageSortSettingSchema,
+    log: LoggerArgSchema // the caller's child under `page-sort:<name>` (issues #493, #625)
 });
 
 export const PageSortScopeSchema = z.enum(["posts", "replies"]);
@@ -340,7 +361,7 @@ export const PageSortFileSchema = z.looseObject({
     }),
     // Sync semantic validation of the entry, same contract as ChallengeFile.validateChallengeSettings
     validatePageSortSettings: z
-        .function({ input: [z.object({ pageSortSettings: CommunityPageSortSettingSchema })], output: z.void() })
+        .function({ input: [z.object({ pageSortSettings: CommunityPageSortSettingSchema, log: LoggerArgSchema })], output: z.void() })
         .optional()
 });
 
@@ -377,7 +398,7 @@ export const CommunityPageSortsSchema = z
 // only surface much later, inside peerIdFromString during publishAnchorRecord, long after the community
 // was created and keyed by it. Validate it as the IPNS name it has to be, at creation.
 export const CommunityAnchorSchema = z
-    .object({ publicKey: z.string().refine((arg) => isIpnsName(arg), messages.ERR_ANCHOR_PUBLIC_KEY_IS_INVALID) })
+    .object({ publicKey: z.string().refine((arg) => isIpnsName(arg) && isKeyAddress(arg), messages.ERR_ANCHOR_PUBLIC_KEY_IS_INVALID) })
     .strict();
 
 export const CommunityIpfsSchema = z
@@ -402,7 +423,7 @@ export const CommunityIpfsSchema = z
         postUpdates: z.record(nonNegativeIntStringSchema, CidStringSchema).optional(),
         title: z.string().optional(),
         description: z.string().optional(),
-        roles: z.record(AuthorAddressSchema, CommunityRoleSchema).optional(),
+        roles: z.record(CommunityRoleKeySchema, CommunityRoleSchema).optional(),
         rules: z.string().array().optional(),
         lastPostCid: CidStringSchema.optional(),
         lastCommentCid: CidStringSchema.optional(),
@@ -463,7 +484,7 @@ export const CommunitySettingsSchema = z
 
 const CommunityRoleToEditSchema = CommunityRoleSchema.or(z.undefined()); // when we pass undefined we're removing the role
 
-const CommunityRolesToEditSchema = z.record(AuthorAddressSchema, CommunityRoleToEditSchema);
+const CommunityRolesToEditSchema = z.record(CommunityRoleKeySchema, CommunityRoleToEditSchema);
 
 export const CommunityEditOptionsSchema = CommunityIpfsSchema.pick({
     flairs: true,
@@ -599,6 +620,10 @@ export const CommunityIpfsReservedFields = difference(
         "nameResolved",
         "ipnsHops",
         "anchor",
+        // derived by the client from the address it loaded; a record that signed them would pick the pubsub topic
+        "ipnsName",
+        "ipnsPubsubTopic",
+        "ipnsPubsubTopicRoutingCid",
         "raw",
         "shortCommunityAddress",
         "deleted",

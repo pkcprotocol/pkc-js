@@ -1,6 +1,8 @@
 import signers from "../../../../fixtures/signers.js";
+import Logger from "@pkcprotocol/pkc-logger";
 import { it, describe, expect, beforeAll, afterAll } from "vitest";
 import {
+    createAuthorWalletEntry,
     generateMockPost,
     publishRandomReply,
     publishWithExpectedResult,
@@ -22,6 +24,9 @@ import type {
 import type { PKC } from "../../../../../dist/node/pkc/pkc.js";
 import type { RemoteCommunity } from "../../../../../dist/node/community/remote-community.js";
 import type { Comment } from "../../../../../dist/node/publications/comment/comment.js";
+
+// Free signer/verify helpers and raw clients take a required log (issue #493); tests use the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:publish" });
 
 // Helper type for replies that requires both cid and parentCid
 type ReplyWithRequiredFields = Required<Pick<CommentIpfsWithCidDefined, "cid" | "parentCid"> & { communityAddress: string }>;
@@ -205,17 +210,13 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
         });
 
         it(`Can publish a post with author.wallets`, async () => {
-            const wallets = {
-                eth: {
-                    address: "rinse12.eth",
-                    timestamp: Math.round(Date.now() / 1000),
-                    signature: { type: "eip191", signature: "0xnotactualsignaturejusttosatisfyschema" }
-                }
-            };
+            const signer = await pkc.createSigner();
+            // community acceptance verifies every wallet proof (BSIP-22), so the entry has to be a real one
+            const wallets = { eth: createAuthorWalletEntry({ authorPublicKey: signer.address }) };
             const post = await generateMockPost({
                 communityAddress: communityAddress,
                 pkc: pkc,
-                postProps: { author: { wallets } }
+                postProps: { author: { wallets }, signer }
             });
             expect(post.author.wallets).to.deep.equal(wallets);
             await publishWithExpectedResult({ publication: post, expectedChallengeSuccess: true });
@@ -331,7 +332,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 content: "Mock content - 1690130836.1711266" + Math.random(),
                 title: "Mock Post - 1690130836.1711266" + Math.random()
             };
-            const signature = await signComment({ comment: { ...propsToSign, signer }, pkc: pkc });
+            const signature = await signComment({ comment: { ...propsToSign, signer }, pkc: pkc, log: testLog });
             const post = await pkc.createComment({
                 communityPublicKey,
                 timestamp: propsToSign.timestamp,

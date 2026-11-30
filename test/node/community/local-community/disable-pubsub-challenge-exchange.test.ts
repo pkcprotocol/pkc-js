@@ -9,6 +9,7 @@
 // genuinely cannot be expressed over RPC, and each has its own describeSkipIfRpc suite below with
 // the reason stated.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import Logger from "@pkcprotocol/pkc-logger";
 import {
     mockPKC,
     mockRemotePKC,
@@ -26,6 +27,9 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+
+// Local-community helpers log through community._log (issue #493); fakes get the process-default root
+const testLog = Logger({ namespace: "pkc-js:test:disable-pubsub-challenge-exchange" });
 
 const mathChallenge = [{ name: "question", options: { question: "1+1=?", answer: "2" } }];
 
@@ -272,7 +276,7 @@ describe("owner publishing while the exchange is disabled", async () => {
         const challengesReceived: DecryptedChallengeMessageType[] = [];
         post.on("challenge", (challengeMsg) => {
             challengesReceived.push(challengeMsg);
-            post.publishChallengeAnswers({ challengeAnswers: ["2"] });
+            post.publishChallengeAnswers({ challengeAnswers: { "0": "2" } });
         });
 
         await publishWithExpectedResult({ publication: post, expectedChallengeSuccess: true });
@@ -280,8 +284,8 @@ describe("owner publishing while the exchange is disabled", async () => {
         // the exchange really ran in-process rather than the publication being waved through: the
         // community issued the math question configured in settings.challenges
         expect(challengesReceived).to.have.lengthOf(1);
-        expect(challengesReceived[0].challenges).to.have.lengthOf(1);
-        expect(challengesReceived[0].challenges[0].challenge).to.equal(mathChallenge[0].options.question);
+        expect(Object.keys(challengesReceived[0].challenges)).to.deep.equal(["0"]);
+        expect(challengesReceived[0].challenges["0"].challenge).to.equal(mathChallenge[0].options.question);
         expect(challengesReceived[0].challenges[0].type).to.equal("text/plain");
         expect(post.cid).to.be.a("string");
     });
@@ -292,7 +296,7 @@ describe("owner publishing while the exchange is disabled", async () => {
         const verificationsReceived: DecryptedChallengeVerificationMessageType[] = [];
         post.on("challenge", (challengeMsg) => {
             challengesReceived.push(challengeMsg);
-            post.publishChallengeAnswers({ challengeAnswers: ["wrong answer"] });
+            post.publishChallengeAnswers({ challengeAnswers: { "0": "wrong answer" } });
         });
         post.on("challengeverification", (verification) => verificationsReceived.push(verification));
 
@@ -301,7 +305,7 @@ describe("owner publishing while the exchange is disabled", async () => {
         // the failure has to come from the question being asked and answered wrong, not from the
         // challenge never being issued: read-only mode removes the network path, not the pipeline
         expect(challengesReceived).to.have.lengthOf(1);
-        expect(challengesReceived[0].challenges[0].challenge).to.equal(mathChallenge[0].options.question);
+        expect(challengesReceived[0].challenges["0"].challenge).to.equal(mathChallenge[0].options.question);
         expect(verificationsReceived).to.have.lengthOf(1);
         expect(verificationsReceived[0].challengeSuccess).to.be.false;
         expect(verificationsReceived[0].challengeErrors).to.deep.equal({ "0": "Wrong answer." });
@@ -523,12 +527,18 @@ describe("challenge exchange topic derivation", async () => {
     );
 
     it("returns the explicit pubsubTopic when the exchange is enabled", () => {
-        const community = { pubsubTopic: "custom-topic", signer: { address: "signer-address" }, settings: {} } as unknown as LocalCommunity;
+        const community = {
+            _log: testLog,
+            pubsubTopic: "custom-topic",
+            signer: { address: "signer-address" },
+            settings: {}
+        } as unknown as LocalCommunity;
         expect(challengeExchangePubsubTopic(community)).to.equal("custom-topic");
     });
 
     it("falls back to the signer address, never to the community address", () => {
         const community = {
+            _log: testLog,
             address: "community.bso",
             pubsubTopic: undefined,
             signer: { address: "signer-address" },
@@ -539,6 +549,7 @@ describe("challenge exchange topic derivation", async () => {
 
     it("returns undefined when the exchange is disabled, while the raw topic is still resolvable", () => {
         const community = {
+            _log: testLog,
             pubsubTopic: "custom-topic",
             signer: { address: "signer-address" },
             settings: { disablePubsubChallengeExchange: true }

@@ -1,4 +1,3 @@
-import Logger from "../logger.js";
 import { RemoteCommunity } from "./remote-community.js";
 import type { RpcRemoteCommunityType, CommunityEvents, CommunityRpcErrorToTransmit } from "./types.js";
 import { keys } from "remeda";
@@ -10,11 +9,16 @@ import { RpcLocalCommunity } from "./rpc-local-community.js";
 import {
     findStartedCommunity,
     findUpdatingCommunity,
+    refreshTrackedCommunityAliases,
     trackUpdatingCommunity,
     untrackUpdatingCommunity
 } from "../pkc/tracked-instance-registry-util.js";
 
 export class RpcRemoteCommunity extends RemoteCommunity {
+    protected override _logNamespace(): string {
+        return "pkc-js:rpc-remote-community";
+    }
+
     private _updateRpcSubscriptionId?: number = undefined;
     // Bumped by every stop(), so an update() still creating its updating entry, or a communityUpdate subscribe answered
     // after it, can tell its run was cancelled
@@ -81,12 +85,12 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     protected _processUpdateEventFromRpcUpdate(args: any) {
         // This function is to handle "update" event emitted after calling rpcRemoteCommunity.update()
         // It's overidden in rpc-local-community
-        const log = Logger("pkc-js:rpc-remote-community:_processUpdateEventFromRpcUpdate");
+        const log = this._log;
         let updateRecord: RpcRemoteCommunityType;
         try {
             updateRecord = parseRpcRemoteCommunityUpdateEventWithPKCErrorIfItFails(args.params.result);
         } catch (e) {
-            log.error("Failed to parse the schema of remote community sent by rpc", e);
+            log.error("_processUpdateEventFromRpcUpdate: Failed to parse the schema of remote community sent by rpc", e);
             this.emit("error", <PKCError>e);
             throw e;
         }
@@ -95,6 +99,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         if (updateRecord.resetInstance && updateRecord.runtimeFields.newPublicKey) {
             this._clearDataForKeyMigration(updateRecord.runtimeFields.newPublicKey);
             if (typeof updateRecord.runtimeFields.nameResolved === "boolean") this.nameResolved = updateRecord.runtimeFields.nameResolved;
+            refreshTrackedCommunityAliases(this._pkc, this);
             this.emit("update", this);
             return;
         }
@@ -116,6 +121,9 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         // The merge skips undefined, and JSON drops it, so a server whose verdict was cleared (the record
         // dropped or changed its name) sends no nameResolved at all
         if (runtimeFieldsWithoutUpdatingState.nameResolved === undefined) this.nameResolved = undefined;
+        // The verdict arrives after the record, and a key-addressed updating instance is findable under its
+        // record's name only while that name is proven, so the registry follows the verdict
+        refreshTrackedCommunityAliases(this._pkc, this);
 
         // Emit "update" then updatingstatechange, in the order the non-RPC loop does
         this._changeStateEmitEventEmitStateChangeEvent({
@@ -247,6 +255,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         if ("code" in error && error.code === "ERR_COMMUNITY_NAME_RESOLVES_TO_DIFFERENT_PUBLIC_KEY" && error.details?.newPublicKey) {
             this._clearDataForKeyMigration(error.details.newPublicKey);
             this.nameResolved = true;
+            refreshTrackedCommunityAliases(this._pkc, this);
             this.emit("update", this);
         }
         // Emit "error" then updatingstatechange, like the non-RPC loop; the server's notification for
@@ -258,7 +267,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     }
 
     async _initRpcUpdateSubscription() {
-        const log = Logger("pkc-js:rpc-remote-community:_initRpcUpdateSubscription");
+        const log = this._log;
         this._setState("updating");
         // stop() has no subscription id to unsubscribe until the response arrives, so a stop() in the meantime
         // only bumps this count, and the response below is the run's to end
@@ -273,7 +282,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
                 publicKey: this.publicKey
             }));
         } catch (e) {
-            log.error("Failed to receive communityUpdate from RPC due to error", e);
+            log.error("_initRpcUpdateSubscription: Failed to receive communityUpdate from RPC due to error", e);
             // stop() already set the states of the cancelled run, and the instance may be on a new run by now
             if (stoppedWhileSubscribing()) return;
             this._setState("stopped");
@@ -314,7 +323,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     }
 
     async _createAndSubscribeToNewUpdatingCommunity(updatingCommunity?: RpcRemoteCommunity) {
-        const log = Logger("pkc-js:rpc-remote-community:_createNewUpdatingCommunity");
+        const log = this._log;
         const stopCountBeforeCreate = this._stopCount;
         const updatingSub =
             updatingCommunity ||
@@ -329,7 +338,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
             return;
         }
         trackUpdatingCommunity(this._pkc, updatingSub);
-        log("Creating a new entry for this._pkc._updatingCommunities", this.address);
+        log("_createNewUpdatingCommunity: Creating a new entry for this._pkc._updatingCommunities", this.address);
 
         if (updatingSub !== this)
             // in pkc.createCommunity() this function is called with the community instance itself
@@ -345,15 +354,11 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     }
 
     override async update() {
-        const log = Logger("pkc-js:rpc-remote-community:update");
-
         if (this.state === "started") throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: this.address });
         if (this.state !== "stopped") return; // No need to do anything if community is already updating
         this._setState("updating");
         try {
-            const existingSub = findUpdatingCommunity(this._pkc, { publicKey: this.publicKey, name: this.name }) as
-                | RpcRemoteCommunity
-                | undefined;
+            const existingSub = findUpdatingCommunity(this._pkc, this._registryLookup()) as RpcRemoteCommunity | undefined;
             if (existingSub) {
                 if (existingSub === this) await this._initRpcUpdateSubscription();
                 else if (this._sharesRequestedIdentityWith(existingSub)) await this._initMirroringUpdatingCommunity(existingSub);
@@ -363,7 +368,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
                 // instance on its own instead, untracked, since the entry already owns the registry aliases.
                 else await this._initRpcUpdateSubscription();
             } else {
-                const startedSub = findStartedCommunity(this._pkc, { publicKey: this.publicKey, name: this.name });
+                const startedSub = findStartedCommunity(this._pkc, this._registryLookup());
                 if (startedSub) await this._initMirroringUpdatingCommunity(startedSub as RpcLocalCommunity);
                 else {
                     // creating a new entry in pkc._updatingCommunities
@@ -427,8 +432,12 @@ export class RpcRemoteCommunity extends RemoteCommunity {
             this._updatingRpcCommunityInstanceWithListeners.community._numOfListenersForUpdatingInstance === 0 &&
             this._updatingRpcCommunityInstanceWithListeners.community.state === "updating"
         ) {
-            const log = Logger("pkc-js:rpc-remote-community:_cleanupMirroringUpdatingCommunity");
-            log("Cleaning up pkc._updatingCommunities", this.address, "There are no communities using it for updates");
+            const log = this._log;
+            log(
+                "_cleanupMirroringUpdatingCommunity: Cleaning up pkc._updatingCommunities",
+                this.address,
+                "There are no communities using it for updates"
+            );
             // Untrack before stop() to prevent findUpdatingCommunity from returning a dying entry
             // during the async stop window (stop() awaits RPC unsubscribe)
             untrackUpdatingCommunity(this._pkc, this._updatingRpcCommunityInstanceWithListeners.community);
@@ -438,7 +447,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     }
 
     override async stop() {
-        const log = Logger("pkc-js:rpc-remote-community:stop");
+        const log = this._log;
         if (this.state === "stopped") return;
         this._stopCount++;
         // The next update() is a new run whose listeners have not been told about any refused record
@@ -457,9 +466,9 @@ export class RpcRemoteCommunity extends RemoteCommunity {
                 try {
                     await this._pkc._pkcRpcClient!.unsubscribe(subscriptionId);
                 } catch (e) {
-                    log.error("Failed to unsubscribe from communityUpdate", e);
+                    log.error("stop: Failed to unsubscribe from communityUpdate", e);
                 }
-                log.trace(`Stopped the update of remote community (${this.address}) via RPC`);
+                log.trace(`stop: Stopped the update of remote community (${this.address}) via RPC`);
             }
             // Untracked even without a subscription id. _createAndSubscribeToNewUpdatingCommunity
             // tracks the instance BEFORE _initRpcUpdateSubscription assigns that id, so a subscribe

@@ -12,6 +12,7 @@ import { PKCError } from "../../../dist/node/pkc-error.js";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import { CommunityList } from "../../../dist/node/community-list/community-list.js";
 import type { CommunityListIpfsType } from "../../../dist/node/community-list/types.js";
+import { parseRpcFetchCommunityListParam } from "../../../dist/node/clients/rpc-client/rpc-schema-util.js";
 import { addCommunityListRecordToIpfs, buildSignedCommunityListRecord, mockCommunityListEntries } from "./communitylist-test-util.js";
 
 const expectPKCErrorCode = (err: unknown, code: keyof typeof messages) => {
@@ -138,6 +139,32 @@ getAvailablePKCConfigsToTestAgainst({ includeOnlyTheseTests: ["remote-kubo-rpc",
             expect(list.state).to.equal("stopped");
         });
 
+        it("a list a few bytes under 2mb publishes and loads: the limit counts the record's bytes", async () => {
+            // The limit used to be checked against the UnixFS DAG size on publish and on the RPC client's load, which is
+            // about 500 bytes more than the file at this size, while every other loader counted the file's bytes. A
+            // list in that window published nowhere and loaded only without RPC (issue #485)
+            const limitBytes = 2 * 1024 * 1024;
+            const signer = await pkc.createSigner();
+            const timestamp = Math.round(Date.now() / 1000);
+            const listWithTagOf = (tagLength: number) =>
+                pkc.createCommunityList({
+                    signer,
+                    timestamp,
+                    communities: [{ ...mockCommunityListEntries[0], tags: ["x".repeat(tagLength)] }]
+                });
+            const small = await listWithTagOf(1000);
+            await small.publish();
+            const smallBytes = new TextEncoder().encode(JSON.stringify(small.raw.communityList)).length;
+
+            const targetBytes = limitBytes - 100;
+            const list = await listWithTagOf(1000 + targetBytes - smallBytes);
+            const cid = await list.publish();
+            expect(new TextEncoder().encode(JSON.stringify(list.raw.communityList)).length).to.equal(targetBytes);
+
+            const loaded = await pkc.getCommunityList({ cid });
+            expect(loaded.communities?.[0].tags?.[0].length).to.equal(1000 + targetBytes - smallBytes);
+        });
+
         it("publishes a revision from a loaded instance's props, as the spec documents", async () => {
             // docs/protocol/community-lists.md: "Publishing a revision means calling createCommunityList()
             // again with the previous record's props (obtained from a loaded instance)". A loaded
@@ -165,6 +192,69 @@ getAvailablePKCConfigsToTestAgainst({ includeOnlyTheseTests: ["remote-kubo-rpc",
             // runtime fields are stripped before signing, so the carried-over entries are byte-identical
             expect(revision.raw.communityList?.communities.slice(0, 2)).to.deep.equal(original.raw.communityList?.communities);
             expect(revision.raw.communityList?.author).to.deep.equal({ displayName: "Curator" });
+        });
+
+        it("publishes a revision from raw.communityList once signature, timestamp and protocolVersion are removed", async () => {
+            // The recipe in docs/protocol/community-lists.md: raw.communityList is the signed record as fetched, so
+            // it has no runtime fields to strip, only the signature (refused on create), the old timestamp and the
+            // old protocolVersion (kept as given when passed, so a revision would be signed with the old version)
+            const signer = await pkc.createSigner();
+            const original = await pkc.createCommunityList({
+                signer,
+                title: "v1",
+                description: "kept as is",
+                author: { displayName: "Curator" },
+                communities: mockCommunityListEntries
+            });
+            const cid = await original.publish();
+            const loaded = await pkc.getCommunityList({ cid });
+            const { signature, timestamp, protocolVersion, ...previousProps } = loaded.raw.communityList!;
+            expect(signature.publicKey).to.equal(signer.publicKey);
+            expect(protocolVersion).to.be.a("string");
+
+            const revision = await pkc.createCommunityList({
+                ...previousProps,
+                signer,
+                communities: [...previousProps.communities, { publicKey: signers[2].address, title: "Added in v2" }]
+            });
+            const revisionCid = await revision.publish();
+            expect(revisionCid).to.not.equal(cid);
+
+            const loadedRevision = await pkc.getCommunityList({ cid: revisionCid });
+            const revisionRecord = loadedRevision.raw.communityList!;
+            // the revision differs from the original only by the added entry, the new timestamp and its signature
+            expect(revisionRecord.communities.slice(0, 2)).to.deep.equal(loaded.raw.communityList!.communities);
+            expect(revisionRecord.communities[2]).to.deep.equal({ publicKey: signers[2].address, title: "Added in v2" });
+            expect(revisionRecord.title).to.equal("v1");
+            expect(revisionRecord.description).to.equal("kept as is");
+            expect(revisionRecord.author).to.deep.equal({ displayName: "Curator" });
+            expect(revisionRecord.timestamp).to.be.at.least(timestamp);
+            expect(revisionRecord.signature.signature).to.not.equal(signature.signature);
+        });
+
+        it("createCommunityList refuses raw.communityList while it still carries its signature", async () => {
+            const signer = await pkc.createSigner();
+            const original = await pkc.createCommunityList({ signer, title: "v1", communities: mockCommunityListEntries });
+            const loaded = await pkc.getCommunityList({ cid: await original.publish() });
+
+            await expect(pkc.createCommunityList({ ...loaded.raw.communityList!, signer })).rejects.toMatchObject({
+                code: "ERR_INVALID_CREATE_COMMUNITY_LIST_OPTIONS_SCHEMA"
+            });
+        });
+
+        it("options that carry a cid are never a revision: a cid takes the load branch and allows nothing else", async () => {
+            // Why a revision cannot start from the loaded instance itself: its cid selects the load-by-CID schema
+            const signer = await pkc.createSigner();
+            const original = await pkc.createCommunityList({ signer, title: "v1", communities: mockCommunityListEntries });
+            const cid = await original.publish();
+            const loaded = await pkc.getCommunityList({ cid });
+
+            const optionsFromLoadedInstance = { cid: loaded.cid!, signer, title: "v2", communities: loaded.communities! };
+            await expect(pkc.createCommunityList(optionsFromLoadedInstance)).rejects.toMatchObject({
+                code: "ERR_INVALID_CREATE_COMMUNITY_LIST_OPTIONS_SCHEMA"
+            });
+            // the cid alone loads the original
+            expect((await pkc.createCommunityList({ cid: loaded.cid! })).cid).to.equal(cid);
         });
 
         it("update() after publish() emits update with the already-loaded record and stops itself", async () => {
@@ -592,5 +682,20 @@ describe("communitylist load lifecycle", () => {
         const outcome = await Promise.race([settled, new Promise((resolve) => setTimeout(() => resolve("pending"), 3000))]);
         expect(outcome).to.equal("rejected");
         expect(fetchCalls).to.equal(1); // stop() cancelled the retry
+    });
+});
+
+// The RPC server parses fetchCommunityList params with this function. The client refuses a CIDv1 before calling, but
+// the server is reachable by any client, so it must refuse one too (BSIP-15: a list address is a CIDv0)
+describe("RPC fetchCommunityList params", () => {
+    const cidV0 = "QmYHzA8euDgUpNy3fh7JRwpPwt6jCgF35YTutYkyGGyr8f";
+
+    it("accepts a CIDv0 and tolerates unknown members", () => {
+        expect(parseRpcFetchCommunityListParam({ cid: cidV0, futureOption: true }).cid).to.equal(cidV0);
+    });
+
+    it("rejects a CIDv1", () => {
+        const cidV1 = CID.parse(cidV0).toV1().toString();
+        expect(() => parseRpcFetchCommunityListParam({ cid: cidV1 })).to.throw(messages.ERR_COMMUNITY_LIST_CID_MUST_BE_V0);
     });
 });

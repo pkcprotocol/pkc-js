@@ -1,12 +1,10 @@
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { getAuthorWalletProofMessage, verifyAuthorWalletEntry } from "../signer/author-wallet-proof.js";
 import PKCIndex from "../index.js";
 import type { PKCCommunitiesEntry } from "../clients/rpc-client/types.js";
-import {
-    calculateStringSizeSameAsIpfsAddCidV0,
-    hasTransientNetworkErrorCode,
-    removeUndefinedValuesRecursively,
-    retryKuboIpfsAdd,
-    timestamp
-} from "../util.js";
+import { utf8ByteLength, hasTransientNetworkErrorCode, removeUndefinedValuesRecursively, retryKuboIpfsAdd, timestamp } from "../util.js";
 import type { NetworkErrorDetails } from "../util.js";
 import retry from "retry";
 import { getCommunityAddressFromRecord } from "../publications/publication-community.js";
@@ -21,7 +19,10 @@ import Publication from "../publications/publication.js";
 import { v4 as uuidv4 } from "uuid";
 import { createMockPubsubClient } from "./mock-ipfs-client.js";
 import { EventEmitter } from "events";
-import Logger from "../logger.js";
+import Logger from "@pkcprotocol/pkc-logger";
+
+// Free signer/verify helpers take a required log (issue #493); test-util logs through the process-default root
+const testLog = Logger({ namespace: "pkc-js:test-util" });
 import { clone, flat, isEmpty, keys, mergeDeep, omit, pick } from "remeda";
 import { LocalCommunity } from "../runtime/node/community/local-community.js";
 import { RpcLocalCommunity } from "../community/rpc-local-community.js";
@@ -212,6 +213,29 @@ function generateRandomTimestamp(parentTimestamp?: number): number {
     }
 
     return randomTimestamp;
+}
+
+// An author.wallets entry signed the way a wallet signs a BSIP-22 proof (EIP-191 personal_sign, low s, v of 27 or 28),
+// for the key address of the publication that will carry it. The default wallet key is a test key: never use it elsewhere.
+export function createAuthorWalletEntry({
+    authorPublicKey,
+    entryTimestamp = timestamp(),
+    walletPrivateKeyHex = "02".repeat(32)
+}: {
+    authorPublicKey: string;
+    entryTimestamp?: number;
+    walletPrivateKeyHex?: string;
+}) {
+    const walletPrivateKey = hexToBytes(walletPrivateKeyHex);
+    const address = `0x${bytesToHex(keccak_256(secp256k1.getPublicKey(walletPrivateKey, false).slice(1)).slice(12))}`;
+    const messageBytes = utf8ToBytes(getAuthorWalletProofMessage({ authorPublicKey, walletAddress: address, timestamp: entryTimestamp }));
+    const digest = keccak_256(new Uint8Array([...utf8ToBytes(`\x19Ethereum Signed Message:\n${messageBytes.length}`), ...messageBytes]));
+    const compact = bytesToHex(secp256k1.sign(digest, walletPrivateKey, { prehash: false }));
+    for (const v of [27, 28]) {
+        const entry = { address, timestamp: entryTimestamp, signature: { signature: `0x${compact}${v.toString(16)}`, type: "eip191" } };
+        if (verifyAuthorWalletEntry({ entry, authorPublicKey, nowSeconds: entryTimestamp }).outcome === "valid") return entry;
+    }
+    throw Error("createAuthorWalletEntry: failed to produce a valid wallet entry");
 }
 
 export async function generateMockPost({
@@ -703,7 +727,7 @@ export async function mockPKCV2({ pkcOptions, forceMockPubsub, stubStorage, mock
 }
 
 export async function mockPKC(pkcOptions?: InputPKCOptions, forceMockPubsub = false, stubStorage = true, mockResolve = true) {
-    const log = Logger("pkc-js:test-util:mockPKC");
+    const log = Logger({ namespace: "pkc-js:test-util:mockPKC" });
     if (pkcOptions?.pkcRpcClientsOptions && pkcOptions?.kuboRpcClientsOptions)
         throw Error("Can't have both kubo and RPC config. Is this a mistake?");
     if (pkcOptions?.pkcRpcClientsOptions && pkcOptions?.libp2pJsClientsOptions)
@@ -1036,7 +1060,7 @@ export async function findCommentInCommunityInstancePagesPreloadedAndPageCids(op
             comments: loadedAllHotPagesComments.map((c) => c.raw)
         };
         const postInPage = findCommentInHierarchicalPageIpfsRecursively(pageIpfs, comment.cid);
-        if (postInPage) return mapPageIpfsCommentToPageJsonComment(postInPage);
+        if (postInPage) return mapPageIpfsCommentToPageJsonComment(postInPage, community._log);
         else return undefined;
     } else if (Object.keys(community.posts?.pageCids).length > 0) {
         const postsNewPageCid = community.posts.pageCids.new;
@@ -1050,7 +1074,7 @@ export async function findReplyInParentCommentPagesInstancePreloadedAndPageCids(
     parentComment: Comment;
 }): Promise<CommentWithinRepliesPostsPageJson | undefined> {
     const { parentComment, reply } = opts;
-    const log = Logger("pkc-js:test-util:waitTillReplyInParentPagesInstance");
+    const log = Logger({ namespace: "pkc-js:test-util:waitTillReplyInParentPagesInstance" });
     if (reply?.parentCid !== parentComment?.cid) throw Error("You need to provide a reply that's direct child of parentComment");
     log("waiting for reply", reply.cid, "in parent comment", parentComment.cid, "replyCount of parent comment", parentComment.replyCount);
 
@@ -1070,7 +1094,7 @@ export async function findReplyInParentCommentPagesInstancePreloadedAndPageCids(
             comments: loadedAllBestPagesComments.map((c) => c.raw)
         };
         const replyInPage = findCommentInHierarchicalPageIpfsRecursively(pageIpfs, reply.cid);
-        if (replyInPage) return mapPageIpfsCommentToPageJsonComment(replyInPage);
+        if (replyInPage) return mapPageIpfsCommentToPageJsonComment(replyInPage, parentComment._log);
         else return undefined;
     } else {
         if (!("new" in parentComment.replies.pageCids)) {
@@ -1111,7 +1135,7 @@ export async function iterateThroughPagesToFindCommentInParentPagesInstance(
     const preloadedPage = Object.keys(pages.pages)[0];
 
     const commentInPage = findCommentInPageInstance(pages, commentCid);
-    if (commentInPage) return mapPageIpfsCommentToPageJsonComment(commentInPage);
+    if (commentInPage) return mapPageIpfsCommentToPageJsonComment(commentInPage, pages._clientsManager._log);
 
     if (pages.pages[preloadedPage]?.nextCid || pages.pageCids.new) {
         // means we have multiple pages
@@ -1154,7 +1178,7 @@ export async function generatePostToAnswerMathQuestion(props: Partial<CreateComm
     const mockPost = await generateMockPost({ communityAddress: props.communityAddress, pkc, postProps: props });
     mockPost.removeAllListeners("challenge");
     mockPost.once("challenge", (challengeMessage) => {
-        mockPost.publishChallengeAnswers({ challengeAnswers: ["2"] });
+        mockPost.publishChallengeAnswers({ challengeAnswers: { "0": "2" } });
     });
 
     return mockPost;
@@ -1219,6 +1243,10 @@ export async function resolveWhenConditionIsTrue(options: ResolveWhenConditionIs
 export async function disableValidationOfSignatureBeforePublishing(publication: Publication) {
     //@ts-expect-error
     publication._validateSignatureHook = async () => {};
+    // The local wallet-proof check is client-side validation too: a test that crafts a wire payload a client would
+    // never send needs it off to reach the community's own check (issue #566)
+    //@ts-expect-error
+    publication._validateAuthorWalletProofs = () => {};
 }
 
 export async function overrideCommentInstancePropsAndSign(comment: Comment, props: CreateCommentOptions) {
@@ -1249,7 +1277,8 @@ export async function overrideCommentInstancePropsAndSign(comment: Comment, prop
             signer: comment.signer,
             communityAddress: comment.communityAddress
         }),
-        pkc: comment._pkc
+        pkc: comment._pkc,
+        log: testLog
     });
 
     comment.raw.pubsubMessageToPublish = pubsubPublication;
@@ -1268,7 +1297,8 @@ export async function overrideCommentEditInstancePropsAndSign(commentEdit: Comme
             signer: commentEdit.signer,
             communityAddress: commentEdit.communityAddress
         }),
-        pkc: commentEdit._pkc
+        pkc: commentEdit._pkc,
+        log: testLog
     });
 
     disableValidationOfSignatureBeforePublishing(commentEdit);
@@ -1297,7 +1327,7 @@ export async function ensurePublicationIsSigned(
 }
 
 export async function setExtraPropOnCommentAndSign(comment: Comment, extraProps: Object, includeExtraPropInSignedPropertyNames: boolean) {
-    const log = Logger("pkc-js:test-util:setExtraPropOnVoteAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropOnVoteAndSign" });
 
     // With deferred signing, the publication may not be signed yet
     if (!comment.raw.pubsubMessageToPublish) {
@@ -1327,7 +1357,7 @@ export async function setExtraPropOnCommentAndSign(comment: Comment, extraProps:
 }
 
 export async function setExtraPropOnVoteAndSign(vote: Vote, extraProps: Object, includeExtraPropInSignedPropertyNames: boolean) {
-    const log = Logger("pkc-js:test-util:setExtraPropOnVoteAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropOnVoteAndSign" });
 
     // With deferred signing, the publication may not be signed yet
     if (!vote.raw.pubsubMessageToPublish) {
@@ -1360,7 +1390,7 @@ export async function setExtraPropOnCommentEditAndSign(
     extraProps: Object,
     includeExtraPropInSignedPropertyNames: boolean
 ) {
-    const log = Logger("pkc-js:test-util:setExtraPropOnCommentEditAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropOnCommentEditAndSign" });
 
     // With deferred signing, the publication may not be signed yet
     if (!commentEdit.raw.pubsubMessageToPublish) {
@@ -1393,7 +1423,7 @@ export async function setExtraPropOnCommentModerationAndSign(
     extraProps: any,
     includeExtraPropInSignedPropertyNames: boolean
 ) {
-    const log = Logger("pkc-js:test-util:setExtraPropOnCommentModerationAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropOnCommentModerationAndSign" });
 
     if (!commentModeration.raw.pubsubMessageToPublish) {
         await commentModeration._initCommunity();
@@ -1430,7 +1460,7 @@ export async function setExtraPropOnChallengeRequestAndSign({
     extraProps: Object;
     includeExtraPropsInRequestSignedPropertyNames: boolean;
 }) {
-    const log = Logger("pkc-js:test-util:setExtraPropOnChallengeRequestAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropOnChallengeRequestAndSign" });
 
     //@ts-expect-error
     publication._signAndValidateChallengeRequestBeforePublishing = async (requestWithoutSignature, signer) => {
@@ -1449,13 +1479,13 @@ export async function publishChallengeAnswerMessageWithExtraProps({
     includeExtraPropsInChallengeSignedPropertyNames
 }: {
     publication: Publication;
-    challengeAnswers: string[];
+    challengeAnswers: Record<string, string>;
     extraProps: Object;
     includeExtraPropsInChallengeSignedPropertyNames: boolean;
 }) {
     // we're crafting a challenge answer from scratch here
 
-    const log = Logger("pkc-js:test-util:setExtraPropsOnChallengeAnswerMessageAndSign");
+    const log = Logger({ namespace: "pkc-js:test-util:setExtraPropsOnChallengeAnswerMessageAndSign" });
     const signer = Object.values(publication._challengeExchanges)[0].signer;
     if (!signer) throw Error("Signer is undefined for this challenge exchange");
     const encryptedChallengeAnswers = await encryptEd25519AesGcm(
@@ -1493,10 +1523,10 @@ export async function publishChallengeMessageWithExtraProps({
     extraProps: Object;
     includeExtraPropsInChallengeSignedPropertyNames: boolean;
 }) {
-    const log = Logger("pkc-js:test-util:publishChallengeMessageWithExtraProps");
+    const log = Logger({ namespace: "pkc-js:test-util:publishChallengeMessageWithExtraProps" });
 
     const encryptedChallenges = await encryptEd25519AesGcmPublicKeyBuffer(
-        deterministicStringify({ challenges: [] })!,
+        deterministicStringify({ challenges: { "0": { challenge: "1+1=?", type: "text/plain", caseInsensitive: true } } })!, // a CHALLENGE is a non-empty record keyed by challenge index
         pubsubSigner.privateKey,
         Object.values(publication._challengeExchanges)[0].challengeRequest.signature.publicKey
     );
@@ -1536,7 +1566,7 @@ export async function publishChallengeVerificationMessageWithExtraProps({
     extraProps: Object;
     includeExtraPropsInChallengeSignedPropertyNames: boolean;
 }) {
-    const log = Logger("pkc-js:test-util:publishChallengeVerificationMessageWithExtraProps");
+    const log = Logger({ namespace: "pkc-js:test-util:publishChallengeVerificationMessageWithExtraProps" });
 
     const toSignChallengeVerification: Omit<ChallengeVerificationMessageType, "signature"> = cleanUpBeforePublishing({
         type: "CHALLENGEVERIFICATION",
@@ -1569,7 +1599,7 @@ export async function publishChallengeVerificationMessageWithEncryption(
     toEncrypt: Object,
     verificationProps?: Partial<ChallengeVerificationMessageType>
 ) {
-    const log = Logger("pkc-js:test-util:publishChallengeVerificationMessageWithExtraProps");
+    const log = Logger({ namespace: "pkc-js:test-util:publishChallengeVerificationMessageWithExtraProps" });
 
     const challengeRequest = Object.values(publication._challengeExchanges)[0].challengeRequest;
     const toSignChallengeVerification: Omit<ChallengeVerificationMessageType, "signature"> = cleanUpBeforePublishing({
@@ -1587,7 +1617,11 @@ export async function publishChallengeVerificationMessageWithEncryption(
 
     toSignChallengeVerification.encrypted = encrypted;
 
-    const signature = await signChallengeVerification({ challengeVerification: toSignChallengeVerification, signer: pubsubSigner });
+    const signature = await signChallengeVerification({
+        challengeVerification: toSignChallengeVerification,
+        signer: pubsubSigner,
+        log: testLog
+    });
 
     await publishOverPubsub(pubsubSigner.address, { ...toSignChallengeVerification, signature });
 }
@@ -1595,7 +1629,9 @@ export async function publishChallengeVerificationMessageWithEncryption(
 export async function addStringToIpfs(content: string): Promise<string> {
     const pkc = await mockPKCNoDataPathWithOnlyKuboClient();
     const ipfsClient = pkc._clientsManager.getDefaultKuboRpcClient();
-    const cid = (await retryKuboIpfsAdd({ content, ipfsClient: ipfsClient._client, log: Logger("pkc-js:test-util:addStringToIpfs") })).path;
+    const cid = (
+        await retryKuboIpfsAdd({ content, ipfsClient: ipfsClient._client, log: Logger({ namespace: "pkc-js:test-util:addStringToIpfs" }) })
+    ).path;
     await pkc.destroy();
     return cid;
 }
@@ -1774,10 +1810,15 @@ export async function createNewIpns() {
     const signer = await pkc.createSigner();
     signer.ipfsKey = new Uint8Array(await getIpfsKeyFromPrivateKey(signer.privateKey));
 
-    await importSignerIntoKuboNode(signer.address, signer.ipfsKey, {
-        url: pkc.kuboRpcClientsOptions![0].url!.toString(),
-        headers: pkc.kuboRpcClientsOptions![0].headers
-    });
+    await importSignerIntoKuboNode(
+        signer.address,
+        signer.ipfsKey,
+        {
+            url: pkc.kuboRpcClientsOptions![0].url!.toString(),
+            headers: pkc.kuboRpcClientsOptions![0].headers
+        },
+        pkc._log
+    );
 
     // Publishes an arbitrary IPNS value under this signer's key. `value` may be a bare CID,
     // an "/ipfs/<cid>" path, or an "/ipns/<name>" path (the latter creates a recursive/
@@ -1898,7 +1939,11 @@ export async function createDelegatedCommunityIpns(
 
         // content is signed by the MINTER key (Mn) by default — the terminal of the chain. A test
         // may override contentSigner to simulate a record whose signer is NOT the terminal key.
-        communityRecord.signature = await signCommunity({ community: communityRecord, signer: opts?.contentSigner ?? minter.signer });
+        communityRecord.signature = await signCommunity({
+            community: communityRecord,
+            signer: opts?.contentSigner ?? minter.signer,
+            log: testLog
+        });
         const communityRecordJson = JSON.stringify(communityRecord);
         const cid = await addStringToIpfs(communityRecordJson);
 
@@ -1949,7 +1994,7 @@ export async function publishCommunityRecordWithExtraProp(opts?: {
         signedPropertyNames,
         communityRecord,
         ipnsObj.signer,
-        Logger("pkc-js:test-util:publishCommunityRecordWithExtraProp")
+        Logger({ namespace: "pkc-js:test-util:publishCommunityRecordWithExtraProp" })
     );
 
     await ipnsObj.publishToIpns(JSON.stringify(communityRecord), opts?.ttl ? { ttl: opts.ttl } : undefined);
@@ -1979,7 +2024,7 @@ export async function createMockedCommunityIpns(communityOpts: CreateNewLocalCom
     // The key must be deleted, not left undefined: _signJson picks signed props by key presence.
     if (!communityRecord.pubsubTopic) delete communityRecord.pubsubTopic;
 
-    communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer });
+    communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer, log: testLog });
     await ipnsObj.publishToIpns(JSON.stringify(communityRecord));
 
     await ipnsObj.pkc.destroy();
@@ -2008,7 +2053,7 @@ export async function createStaticCommunityRecordForComment(opts?: {
         };
         if (!communityRecord.posts) delete communityRecord.posts;
         // Always publish a valid record first so the IPNS key is established for gateway discovery
-        communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer });
+        communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer, log: testLog });
         await ipnsObj.publishToIpns(JSON.stringify(communityRecord));
 
         const commentToPublish = await commentPKC.createComment({
@@ -2091,9 +2136,16 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
     // The embedded comments are signed with communityName too, as a client that loaded the community by its name
     // signs them. Requires withSelfResolvingName.
     withCommentsClaimingName?: boolean;
+    // The post's replies are reachable only through replies.pageCids: the first page holds another reply and links to a
+    // second page that holds the returned replyCid. Nothing is preloaded, so a client has to walk both pages (#515)
+    withReplyOnSecondPageOfPostPageCids?: boolean;
+    // The record carries no posts pages, so the post's CommentUpdate can only come from postUpdates
+    withPostOnlyInPostUpdates?: boolean;
 }) {
     if (opts?.withCommentsClaimingName && !opts.withSelfResolvingName)
         throw Error("withCommentsClaimingName requires withSelfResolvingName");
+    if (opts?.withReplyInPostPages && opts.withReplyOnSecondPageOfPostPageCids)
+        throw Error("withReplyInPostPages and withReplyOnSecondPageOfPostPageCids are mutually exclusive");
     const ipnsObj = await createNewIpns();
     const communityAddress = ipnsObj.signer.address;
     const communityName = opts?.withSelfResolvingName ? selfResolvingMockNameForAddress(communityAddress) : undefined;
@@ -2162,7 +2214,7 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
             replyCid = reply.commentCid;
             const replyCommentUpdate = {
                 ...reply.commentUpdateWithoutSignature,
-                signature: await signCommentUpdate({ update: reply.commentUpdateWithoutSignature, signer: ipnsObj.signer })
+                signature: await signCommentUpdate({ update: reply.commentUpdateWithoutSignature, signer: ipnsObj.signer, log: testLog })
             };
             postCommentUpdateWithoutSignature = {
                 ...post.commentUpdateWithoutSignature,
@@ -2175,9 +2227,44 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
                 }
             };
         }
+        let replyPageCids: { first: string; second: string } | undefined;
+        if (opts?.withReplyOnSecondPageOfPostPageCids) {
+            // Both replies share one timestamp, so neither the "new" nor the "old" walk meets a comment on the first
+            // page that tells it to stop before the second page
+            const repliesTimestamp = post.commentIpfs.timestamp;
+            const createPageEntry = async (content: string) => {
+                const reply = await createStaticPageComment(
+                    { parentCid: commentCid, postCid: commentCid, content, timestamp: repliesTimestamp },
+                    1
+                );
+                const replyCommentUpdate = {
+                    ...reply.commentUpdateWithoutSignature,
+                    signature: await signCommentUpdate({
+                        update: reply.commentUpdateWithoutSignature,
+                        signer: ipnsObj.signer,
+                        log: testLog
+                    })
+                };
+                return { cid: reply.commentCid, entry: { comment: JSON.parse(reply.commentIpfsJson), commentUpdate: replyCommentUpdate } };
+            };
+            const replyOnFirstPage = await createPageEntry(`Static reply on the first page - ${Date.now()}`);
+            const replyOnSecondPage = await createPageEntry(`Static reply on the second page - ${Date.now()}`);
+            replyCid = replyOnSecondPage.cid;
+            const secondPageCid = await addStringToIpfs(JSON.stringify({ comments: [replyOnSecondPage.entry] }));
+            const firstPageCid = await addStringToIpfs(JSON.stringify({ comments: [replyOnFirstPage.entry], nextCid: secondPageCid }));
+            replyPageCids = { first: firstPageCid, second: secondPageCid };
+            postCommentUpdateWithoutSignature = {
+                ...post.commentUpdateWithoutSignature,
+                replyCount: 2,
+                childCount: 2,
+                lastChildCid: replyCid,
+                lastReplyTimestamp: repliesTimestamp,
+                replies: { pages: {}, pageCids: { new: firstPageCid, old: firstPageCid } }
+            };
+        }
         const commentUpdate = {
             ...postCommentUpdateWithoutSignature,
-            signature: await signCommentUpdate({ update: postCommentUpdateWithoutSignature, signer: ipnsObj.signer })
+            signature: await signCommentUpdate({ update: postCommentUpdateWithoutSignature, signer: ipnsObj.signer, log: testLog })
         };
 
         // postUpdates folder on the test Kubo: <folderCid>/<postCid>/update.
@@ -2191,7 +2278,9 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
 
         const communityRecord = <CommunityIpfsType>{
             ...(await getTemplateCommunityRecord(ipnsObj.pkc)),
-            posts: { pages: { hot: { comments: [{ comment: JSON.parse(post.commentIpfsJson), commentUpdate }] } } },
+            ...(opts?.withPostOnlyInPostUpdates
+                ? {}
+                : { posts: { pages: { hot: { comments: [{ comment: JSON.parse(post.commentIpfsJson), commentUpdate }] } } } }),
             postUpdates: { "86400": folderCid },
             pubsubTopic: communityAddress,
             encryption: encryptionForSigner(ipnsObj.signer),
@@ -2199,10 +2288,20 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
         };
         if (communityName) communityRecord.name = communityName;
         else delete communityRecord.name;
-        communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer });
+        if (opts?.withPostOnlyInPostUpdates) delete communityRecord.posts;
+        communityRecord.signature = await signCommunity({ community: communityRecord, signer: ipnsObj.signer, log: testLog });
         await ipnsObj.publishToIpns(JSON.stringify(communityRecord));
 
-        return { communityAddress, communityName, commentCid, replyCid, communityRecord, ipnsObj };
+        return {
+            communityAddress,
+            communityName,
+            commentCid,
+            replyCid,
+            replyPageCids,
+            postUpdatesFolderCid: folderCid,
+            communityRecord,
+            ipnsObj
+        };
     } catch (e) {
         return destroyIpnsPkcAndRethrow(e);
     } finally {
@@ -2381,22 +2480,6 @@ export function mockPostToFailToLoadFromPostUpdates(postToBeMocked: Comment) {
         updatingPostComment._clientsManager._fetchPostCommentUpdateFromGateways = async () => {
             throw new PKCError("ERR_FAILED_TO_FETCH_COMMENT_UPDATE_FROM_ALL_POST_UPDATES_RANGES");
         };
-}
-
-export function mockPostToHaveCommunityWithNoPostUpdates(postToBeMocked: Comment) {
-    const updatingPostComment = findUpdatingComment(postToBeMocked._pkc, { cid: postToBeMocked.cid! });
-    if (!updatingPostComment) throw Error("Post should be updating before starting to mock");
-    if (postToBeMocked._pkc._pkcRpcClient) throw Error("Can't mock Post to to fail loading post from postUpdates when pkc is using RPC");
-
-    mockCommentToNotUsePagesForUpdates(postToBeMocked);
-    const originalCommunityUpdateHandle = updatingPostComment._clientsManager.handleUpdateEventFromCommunity.bind(
-        updatingPostComment._clientsManager
-    );
-    updatingPostComment._clientsManager.handleUpdateEventFromCommunity = (community: RemoteCommunity) => {
-        delete community.postUpdates;
-        delete community.raw.communityIpfs!.postUpdates;
-        return originalCommunityUpdateHandle(community);
-    };
 }
 
 export async function createCommentUpdateWithInvalidSignature(commentCid: string) {
@@ -2793,7 +2876,7 @@ export async function forceCommunityToGenerateAllPostsPages(community: RemoteCom
 
     community.setMaxListeners(100);
     if (Object.keys(community.posts.pageCids).length > 0) return;
-    const curRecordSize = await calculateStringSizeSameAsIpfsAddCidV0(JSON.stringify(rawCommunityRecord));
+    const curRecordSize = utf8ByteLength(JSON.stringify(rawCommunityRecord));
 
     const maxCommentSize = 30000;
     const defaultContent = "x".repeat(FORCE_COMMUNITY_MIN_POST_CONTENT_BYTES); // 30kb
@@ -2894,15 +2977,9 @@ export async function getRandomPostCidFromSub(communityAddress: string, pkc: PKC
     return lastPostCid;
 }
 
-export function mockNameResolvers<T extends { name: string }>({
-    pkc,
-    resolveFunction
-}: {
-    pkc: PKC;
-    resolveFunction: (opts: T) => Promise<{ publicKey: string; [key: string]: string } | undefined>;
-}) {
+export function mockNameResolvers({ pkc, resolveFunction }: { pkc: PKC; resolveFunction: NameResolver["resolve"] }) {
     if (pkc._pkcRpcClient) throw Error("Can't mock name resolvers with pkc rpc clients");
-    pkc.nameResolvers = [createMockNameResolver({ resolveFunction: (opts) => resolveFunction(opts as T) })];
+    pkc.nameResolvers = [createMockNameResolver({ resolveFunction })];
 }
 
 export function processAllCommentsRecursively(
@@ -2939,7 +3016,7 @@ export async function fetchCidWithTransientRetry({
     attempts?: number;
     minTimeoutMs?: number;
 }): Promise<Awaited<ReturnType<PKC["fetchCid"]>>> {
-    const log = Logger("pkc-js:test-util:fetchCidWithTransientRetry");
+    const log = Logger({ namespace: "pkc-js:test-util:fetchCidWithTransientRetry" });
     for (let attempt = 1; ; attempt++) {
         try {
             return await pkc.fetchCid({ cid });

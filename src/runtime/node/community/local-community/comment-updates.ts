@@ -1,13 +1,15 @@
 import { stringify as deterministicStringify } from "safe-stable-stringify";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import pLimit from "p-limit";
-import Logger from "../../../../logger.js";
-import { timestamp, writeKuboFilesWithTimeout } from "../../../../util.js";
+import { timestamp } from "../../../../util.js";
 import env from "../../../../version.js";
 import { calculateInlineRepliesBudget } from "../../util.js";
 import { cleanUpBeforePublishing, signCommentUpdate, verifyCommentUpdate } from "../../../../signer/signatures.js";
+import { computePseudonymityAuthorTag, derivePseudonymityTagSharedKey } from "../../../../signer/pseudonymity-author-tag.js";
 import { PKCError } from "../../../../pkc-error.js";
 import { getAuthorNameFromWire } from "../../../../publications/publication-author.js";
 import { deriveDbReplies } from "../../util.js";
+import { commentUpdateToDbRow } from "../comment-update-row.js";
 import type {
     CommentsTableRow,
     CommentUpdatesRow,
@@ -19,7 +21,7 @@ import type { LocalCommunity } from "../local-community.js";
 import { createCommunityAuthorMemo, type CalculatedCommentUpdate, type CommunityAuthorMemo } from "../db-handler.js";
 import type { CommentUpdateToWriteToDbAndPublishToIpfs } from "./defaults.js";
 import { rmUnneededMfsPaths } from "./cleanup.js";
-import { rebuildPostUpdatesBucket } from "./post-updates-bucket.js";
+import { writePostUpdatesToBucket } from "./post-updates-bucket.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
 
@@ -59,6 +61,38 @@ export function calculateLocalMfsPathForCommentUpdate(
     return [calculateLocalMfsPathForPostUpdatesBucket(community, timestampRange), postDbComment.cid, "update"].join("/");
 }
 
+// The pseudonymity author tag for one aliased comment, or undefined when the comment has no alias row
+// (mods, non-pseudonymous comments). Fail-soft: a stored author key the key exchange cannot handle (a
+// small-order point, say — kept as defence in depth even though verifyBufferEd25519 now rejects those)
+// yields no tag and an error log rather than throwing, so one unrecognizable author never wedges the
+// whole update cycle. K is cached per author on the community (recomputed if the signer rotated); the
+// per-comment HMAC over the cid is always recomputed.
+function computePseudonymityAuthorTagForComment(community: LocalCommunity, commentCid: string, log: Logger): string | undefined {
+    const aliasRow = community._dbHandler.queryPseudonymityAliasByCommentCid(commentCid);
+    if (!aliasRow) return undefined;
+
+    const authorPublicKeyBase64 = aliasRow.originalAuthorPublicKey;
+    const signerPublicKey = community.signer.publicKey;
+    try {
+        let cached = community._pseudonymityTagKeyCache.get(authorPublicKeyBase64);
+        if (!cached || cached.signerPublicKey !== signerPublicKey) {
+            const sharedKey = derivePseudonymityTagSharedKey({
+                communityPrivateKeyBase64: community.signer.privateKey,
+                authorPublicKeyBase64
+            });
+            cached = { signerPublicKey, sharedKey };
+            community._pseudonymityTagKeyCache.set(authorPublicKeyBase64, cached);
+        }
+        return computePseudonymityAuthorTag({ sharedKey: cached.sharedKey, commentCid });
+    } catch (e) {
+        log.error(
+            `computePseudonymityAuthorTagForComment: Failed to derive pseudonymityAuthorTag for comment (${commentCid}) with author public key (${authorPublicKeyBase64}); publishing the CommentUpdate without a tag`,
+            e
+        );
+        return undefined;
+    }
+}
+
 export async function calculateNewCommentUpdate(opts: {
     community: LocalCommunity;
     comment: CommentsTableRow;
@@ -78,10 +112,13 @@ export async function calculateNewCommentUpdate(opts: {
     };
 }): Promise<CommentUpdateToWriteToDbAndPublishToIpfs> {
     const { community, comment, batchStartTimestamp, precomputed } = opts;
-    const log = Logger("pkc-js:local-community:_calculateNewCommentUpdate");
+    const log = community._log;
 
     // If we're here that means we're gonna calculate the new update and publish it
-    log.trace(`Attempting to calculate new CommentUpdate for comment (${comment.cid}) on community`, community.address);
+    log.trace(
+        `_calculateNewCommentUpdate: Attempting to calculate new CommentUpdate for comment (${comment.cid}) on community`,
+        community.address
+    );
 
     // This comment will have the local new CommentUpdate, which we will publish to IPFS fiels
     // It includes new author.community as well as updated values in CommentUpdate (except for replies field)
@@ -99,7 +136,7 @@ export async function calculateNewCommentUpdate(opts: {
             : currentTimestamp;
     // The updatedAt values are what a client compares against when it ignores a CommentUpdate as not newer (issue #456)
     log.trace(
-        "Calculated comment update for comment",
+        "_calculateNewCommentUpdate: Calculated comment update for comment",
         comment.cid,
         "on community",
         community.address,
@@ -120,6 +157,12 @@ export async function calculateNewCommentUpdate(opts: {
             protocolVersion: env.PROTOCOL_VERSION
         })
     };
+
+    // Own-post recognition tag on comments this community aliased (issue #381). Follows the existence
+    // of an alias row, so it covers every mode and stays on comments aliased while pseudonymityMode was
+    // on even after it is turned off. Mods are never aliased, so their comments get no tag.
+    const pseudonymityAuthorTag = computePseudonymityAuthorTagForComment(community, comment.cid, log);
+    if (pseudonymityAuthorTag) commentUpdatePriorToSigning.pseudonymityAuthorTag = pseudonymityAuthorTag;
 
     const inlineRepliesBudget = calculateInlineRepliesBudget({
         comment,
@@ -156,7 +199,7 @@ export async function calculateNewCommentUpdate(opts: {
 
     const newCommentUpdate: CommentUpdateType = {
         ...commentUpdatePriorToSigning,
-        signature: await signCommentUpdate({ update: commentUpdatePriorToSigning, signer: community.signer })
+        signature: await signCommentUpdate({ update: commentUpdatePriorToSigning, signer: community.signer, log: community._log })
     };
 
     await validateCommentUpdateSignature(community, newCommentUpdate, comment, log);
@@ -180,15 +223,22 @@ export async function calculateNewCommentUpdate(opts: {
         );
         community._mfsPathsToRemove.add(oldPostUpdates);
     }
-    const newCommentUpdateDbRecord = <CommentUpdatesTableRowInsert>{
-        ...newCommentUpdate,
-        // Store CID refs instead of full inline page data — see deriveDbReplies()
-        replies: deriveDbReplies({ replies: newCommentUpdate.replies, allPageCids, flatSortNames: generatedRepliesPages?.flatSortNames }),
-        postUpdatesBucket: newPostUpdateBucket,
-        publishedToPostUpdatesMFS: false,
-
-        insertedAt: batchStartTimestamp
-    };
+    // commentUpdateToDbRow moves the keys CommentUpdateSchema does not know (a challenge's commentUpdate extras) into extraProps,
+    // so the page entry rebuilt from this row is the record signed above (issue #572)
+    const newCommentUpdateDbRecord = commentUpdateToDbRow({
+        update: newCommentUpdate,
+        dbOnlyFields: {
+            // Store CID refs instead of full inline page data — see deriveDbReplies()
+            replies: deriveDbReplies({
+                replies: newCommentUpdate.replies,
+                allPageCids,
+                flatSortNames: generatedRepliesPages?.flatSortNames
+            }),
+            postUpdatesBucket: newPostUpdateBucket,
+            publishedToPostUpdatesMFS: false,
+            insertedAt: batchStartTimestamp
+        }
+    });
     return {
         newCommentUpdate,
         newCommentUpdateToWriteToDb: newCommentUpdateDbRecord,
@@ -211,11 +261,14 @@ export async function validateCommentUpdateSignature(
         community,
         comment,
         validatePages: community._pkc.validatePages,
-        validateUpdateSignature: true
+        validateUpdateSignature: true,
+        log: community._log
     };
     const validation = await verifyCommentUpdate(verificationOpts);
     if (!validation.valid) {
-        log.error(`CommentUpdate (${comment.cid}) signature is invalid due to (${validation.reason}). This is a critical error`);
+        log.error(
+            `_calculateNewCommentUpdate: CommentUpdate (${comment.cid}) signature is invalid due to (${validation.reason}). This is a critical error`
+        );
         throw new PKCError("ERR_COMMENT_UPDATE_SIGNATURE_IS_INVALID", { validation, verificationOpts });
     }
 }
@@ -237,7 +290,7 @@ export async function updateCommentsThatNeedToBeUpdated(
     // their cids. A caller that wants every row, such as a test walking a small board, omits it.
     onCommentUpdatesWritten?: (rows: CommentUpdateToWriteToDbAndPublishToIpfs[]) => void | Promise<void>
 ): Promise<CommentUpdateToWriteToDbAndPublishToIpfs[] | void> {
-    const log = Logger(`pkc-js:local-community:_updateCommentsThatNeedToBeUpdated`);
+    const log = community._log;
 
     // Must be captured before the flag query below reads the DB — see the batchStartTimestamp
     // param of calculateNewCommentUpdate (issue #209).
@@ -253,7 +306,9 @@ export async function updateCommentsThatNeedToBeUpdated(
     if (commentsToUpdateCount === 0) return onCommentUpdatesWritten ? undefined : [];
 
     community._communityUpdateTrigger = true;
-    log(`Will update ${commentsToUpdateCount} comments in this update loop for community (${community.address})`);
+    log(
+        `_updateCommentsThatNeedToBeUpdated: Will update ${commentsToUpdateCount} comments in this update loop for community (${community.address})`
+    );
 
     // Deepest depth first across the whole board: a comment's counts, last reply and reply pages read its children's
     // CommentUpdates, so every child is calculated and written before any parent. Within a depth the fields of every
@@ -308,7 +363,7 @@ export async function writePostUpdatesToMfs(
     community: LocalCommunity,
     postCommentUpdateRows: (CommentUpdateToWriteToDbAndPublishToIpfs & { localMfsPath: string })[]
 ): Promise<number> {
-    const log = Logger("pkc-js:local-community:sync:_syncPostUpdatesFilesystemWithIpfs");
+    const log = community._log;
 
     const postUpdatesDirectory = `/${community.address}`;
 
@@ -319,16 +374,13 @@ export async function writePostUpdatesToMfs(
     const liveCommentUpdates = postCommentUpdateRows.filter((row) => community._dbHandler.commentExistsInDb(row.newCommentUpdate.cid));
     const purgedMidSyncCount = postCommentUpdateRows.length - liveCommentUpdates.length;
     if (purgedMidSyncCount > 0)
-        log(`Skipping ${purgedMidSyncCount} post CommentUpdate(s) for community ${community.address} whose comment was purged mid-sync`);
+        log(
+            `_syncPostUpdatesFilesystemWithIpfs: Skipping ${purgedMidSyncCount} post CommentUpdate(s) for community ${community.address} whose comment was purged mid-sync`
+        );
 
     const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
     await rmUnneededMfsPaths(community);
-    let postUpdatesDirectoryCid: Awaited<ReturnType<typeof kuboRpc._client.files.flush>> | undefined;
 
-    // A bucket that gets enough of the slice's posts is rebuilt in node and swapped in whole (issue
-    // #471: on a bucket of thousands of posts every files.write costs the daemon a walk of the bucket,
-    // ipfs/boxo#1226). The others get their files written one by one as before. The threshold is
-    // per bucket: a cycle that touches a few posts in a big bucket still writes a few files.
     const rowsByBucketPath = new Map<string, typeof liveCommentUpdates>();
     for (const row of liveCommentUpdates) {
         const bucket = row.newCommentUpdateToWriteToDb.postUpdatesBucket;
@@ -338,65 +390,25 @@ export async function writePostUpdatesToMfs(
         if (bucketRows) bucketRows.push(row);
         else rowsByBucketPath.set(bucketPath, [row]);
     }
-    const rowsToWriteOneByOne: typeof liveCommentUpdates = [];
-    const keptPostsByRebuiltBucket: { bucketPath: string; keptPostCids: string[] }[] = [];
-    for (const [bucketPath, rows] of rowsByBucketPath) {
-        if (rows.length < community._postUpdatesNodeBuiltBucketMinPosts) {
-            rowsToWriteOneByOne.push(...rows);
-            continue;
-        }
-        const { keptPostCids } = await rebuildPostUpdatesBucket({
-            community,
-            bucketPath,
-            posts: rows.map((row) => ({
-                postCid: row.newCommentUpdate.cid,
-                updateFileBytes: textEncoder.encode(deterministicStringify(row.newCommentUpdate))
-            }))
-        });
-        keptPostsByRebuiltBucket.push({ bucketPath, keptPostCids });
+
+    // Each bucket is swapped whole, and a swap carries over the entries the bucket had when it was read.
+    // An entry removed from the live bucket between that read and the swap is back afterwards, so every
+    // removal that was queued or started while the buckets were being swapped is noted, and repeated below.
+    const mfsPathsRemovedDuringWrites = new Set(community._mfsPathsToRemove);
+    community._mfsPathRemovalWatchers.add(mfsPathsRemovedDuringWrites);
+    try {
+        for (const [bucketPath, rows] of rowsByBucketPath)
+            await writePostUpdatesToBucket({
+                community,
+                bucketPath,
+                posts: rows.map((row) => ({
+                    postCid: row.newCommentUpdate.cid,
+                    updateFileBytes: textEncoder.encode(deterministicStringify(row.newCommentUpdate))
+                }))
+            });
+    } finally {
+        community._mfsPathRemovalWatchers.delete(mfsPathsRemovedDuringWrites);
     }
-
-    // 50 is measured, not arbitrary. Benchmarked against kubo 0.43.0 (6 communities syncing
-    // concurrently, 600 writes each, warm repo): 50 and 100 are within noise of each other
-    // (~3650 vs ~3710 writes/s) and 200/400 are 9-12% SLOWER. Above ~200, concurrent files.write
-    // with parents:true also starts failing outright with "file already exists" as the implicit
-    // parent mkdir races itself. Raising this buys nothing.
-    const BATCH_SIZE = 50;
-    for (let index = 0; index < rowsToWriteOneByOne.length; index += BATCH_SIZE) {
-        const batch = rowsToWriteOneByOne.slice(index, index + BATCH_SIZE);
-
-        await Promise.all(
-            batch.map(async (row) => {
-                const { localMfsPath, newCommentUpdate } = row;
-                const content = deterministicStringify(newCommentUpdate);
-
-                await writeKuboFilesWithTimeout({
-                    ipfsClient: kuboRpc._client,
-                    log,
-                    path: localMfsPath,
-                    content,
-                    options: {
-                        create: true,
-                        truncate: true,
-                        parents: true,
-                        // flush:false: the batch is flushed once below. With flush:true every write
-                        // re-serializes the bucket's directory and the path up to the MFS root; on a
-                        // sharded bucket that was most of the daemon's CPU for a cycle (issue #471).
-                        // Kubo counts unflushed operations globally (Internal.MFSNoFlushLimit, 256 by
-                        // default, reset by any flush) and fails a write past the limit instead of
-                        // flushing; under multi-community concurrency the batches of several
-                        // communities can add up to it, so writeKuboFilesWithTimeout rewrites with
-                        // flush:true when the daemon reports the limit.
-                        flush: false
-                    }
-                });
-            })
-        );
-
-        postUpdatesDirectoryCid = await kuboRpc._client.files.flush(postUpdatesDirectory);
-    }
-    if (rowsToWriteOneByOne.length === 0 && keptPostsByRebuiltBucket.length > 0)
-        postUpdatesDirectoryCid = await kuboRpc._client.files.flush(postUpdatesDirectory);
 
     // The filter above still leaves a window: a purge landing between it and the writes has already
     // run its own MFS cleanup, so the write resurrects the purged post's update file with nothing
@@ -404,27 +416,37 @@ export async function writePostUpdatesToMfs(
     // always deletes from the DB before removing MFS paths, so any purge whose rm preceded one of
     // the writes is visible to this re-check. If the rm here fails the paths stay queued in
     // _mfsPathsToRemove and the rmUnneededMfsPaths call above retries them next sync. See issue #304.
-    // A rebuilt bucket carries the same window for the entries it kept: a purge that removed one of
-    // them from the old bucket after the rebuild listed it is undone by the swap.
+    const writtenMfsPaths = new Set(
+        liveCommentUpdates.filter((row) => community._dbHandler.commentExistsInDb(row.newCommentUpdate.cid)).map((row) => row.localMfsPath)
+    );
+    const swappedBucketPaths = [...rowsByBucketPath.keys()];
     const mfsPathsPurgedDuringWrites = [
         ...liveCommentUpdates
             .filter((row) => !community._dbHandler.commentExistsInDb(row.newCommentUpdate.cid))
             .map((row) => row.localMfsPath),
-        ...keptPostsByRebuiltBucket.flatMap(({ bucketPath, keptPostCids }) =>
-            keptPostCids.filter((postCid) => !community._dbHandler.commentExistsInDb(postCid)).map((postCid) => `${bucketPath}/${postCid}`)
-        )
+        // Removals from a bucket that was swapped meanwhile, other than a path this slice has just written
+        // for a post that is still there. The post's whole entry goes, as the swap brought all of it back.
+        ...[...mfsPathsRemovedDuringWrites]
+            .filter(
+                (mfsPath) =>
+                    swappedBucketPaths.some((bucketPath) => mfsPath.startsWith(`${bucketPath}/`)) &&
+                    !writtenMfsPaths.has(mfsPath) &&
+                    !writtenMfsPaths.has(`${mfsPath}/update`)
+            )
+            .map((mfsPath) => mfsPath.replace(/\/update$/, ""))
     ];
     if (mfsPathsPurgedDuringWrites.length > 0) {
         log(
-            `${mfsPathsPurgedDuringWrites.length} post CommentUpdate(s) of community ${community.address} were purged during the MFS writes. Removing their MFS entries`
+            `_syncPostUpdatesFilesystemWithIpfs: ${mfsPathsPurgedDuringWrites.length} post CommentUpdate(s) of community ${community.address} were purged during the MFS writes. Removing their MFS entries`
         );
         for (const mfsPath of mfsPathsPurgedDuringWrites) community._mfsPathsToRemove.add(mfsPath);
         await rmUnneededMfsPaths(community);
-        postUpdatesDirectoryCid = await kuboRpc._client.files.flush(postUpdatesDirectory);
     }
+    // Every swap has flushed already: this is for the folder's cid in the log line below
+    const postUpdatesDirectoryCid = liveCommentUpdates.length > 0 ? await kuboRpc._client.files.flush(postUpdatesDirectory) : undefined;
 
     log(
-        "Community",
+        "_syncPostUpdatesFilesystemWithIpfs: Community",
         community.address,
         "Synced",
         liveCommentUpdates.length,
@@ -459,11 +481,13 @@ export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity
     if (!community.postUpdates) return;
     // Look for posts whose buckets should be changed
 
-    const log = Logger("pkc-js:local-community:start:_adjustPostUpdatesBucketsIfNeeded");
+    const log = community._log;
     const postsWithOutdatedPostUpdateBucket = community._dbHandler.queryPostsWithOutdatedBuckets(community._postUpdatesBuckets);
     if (postsWithOutdatedPostUpdateBucket.length === 0) return;
 
     community._dbHandler.forceUpdateOnAllCommentsWithCid(postsWithOutdatedPostUpdateBucket.map((post) => post.cid));
 
-    log(`Found ${postsWithOutdatedPostUpdateBucket.length} posts with outdated buckets and forced their updates`);
+    log(
+        `_adjustPostUpdatesBucketsIfNeeded: Found ${postsWithOutdatedPostUpdateBucket.length} posts with outdated buckets and forced their updates`
+    );
 }

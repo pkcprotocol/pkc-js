@@ -206,7 +206,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
 
         it("loads a new-format CommentIpfs (no wire author.address) and derives author.publicKey and author.address from signature", async () => {
             const signer = signers[7];
-            const log = Logger("pkc-js:test:getcomment:new-format-derivation");
+            const log = Logger({ namespace: "pkc-js:test:getcomment:new-format-derivation" });
             const signedPropertyNames = ["content", "title", "author", "subplebbitAddress", "protocolVersion", "timestamp", "depth"];
             const commentIpfs = {
                 content: `New format no author.address ${Date.now()}`,
@@ -231,7 +231,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
 
         it("loads a new-format CommentIpfs with domain author.name and derives author.publicKey from signature", async () => {
             const signer = signers[7];
-            const log = Logger("pkc-js:test:getcomment:new-format-domain");
+            const log = Logger({ namespace: "pkc-js:test:getcomment:new-format-domain" });
             const signedPropertyNames = ["content", "title", "author", "subplebbitAddress", "protocolVersion", "timestamp", "depth"];
             const commentIpfs = {
                 content: `New format domain author ${Date.now()}`,
@@ -303,7 +303,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             // signature.signedPropertyNames is rejected (issue #249), so the record is signed fresh
             // with them included instead of patching them onto an already-signed fixture.
             const signer = signers[7];
-            const log = Logger("pkc-js:test:getcomment:key-rotation");
+            const log = Logger({ namespace: "pkc-js:test:getcomment:key-rotation" });
             const signedPropertyNames = ["content", "title", "communityName", "communityPublicKey", "protocolVersion", "timestamp"];
             const commentIpfs = {
                 content: `Key rotation content ${Date.now()}`,
@@ -372,7 +372,10 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                     expect((error.details.gatewayToError as Record<string, PKCError>)["http://localhost:18080"].code).to.equal(
                         "ERR_GATEWAY_TIMED_OUT_OR_ABORTED"
                     );
-                } else expect(error.code).to.equal("ERR_FETCH_CID_P2P_TIMEOUT");
+                }
+                // A fetch that ends before the timeout, e.g. because kubo's RPC could not be reached in time, is reported
+                // as ERR_FAILED_TO_FETCH_IPFS_CID_VIA_IPFS_P2P. Either way the comment could not be fetched (issue #497).
+                else expect(error.code).to.be.oneOf(["ERR_FETCH_CID_P2P_TIMEOUT", "ERR_FAILED_TO_FETCH_IPFS_CID_VIA_IPFS_P2P"]);
             }
             await customPKC.destroy();
         });

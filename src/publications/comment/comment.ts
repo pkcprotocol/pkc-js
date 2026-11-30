@@ -1,4 +1,5 @@
 import retry, { RetryOperation } from "retry";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import {
     createAbortError,
     deepMergeRuntimeFields,
@@ -7,8 +8,7 @@ import {
     isAbortError,
     isIpns,
     retryKuboIpfsAdd,
-    shortifyCid,
-    sleepUntilTimeoutOrAbort
+    shortifyCid
 } from "../../util.js";
 import Publication from "../publication.js";
 import { getCommunityAddressFromRecord, getCommunityPublicKeyFromWire, getCommunityNameFromWire } from "../publication-community.js";
@@ -16,7 +16,6 @@ import type { DecryptedChallengeVerification } from "../../pubsub-messages/types
 import type { AuthorWithOptionalCommentUpdateJson, PublicationTypeName } from "../../types.js";
 
 import type { RepliesPagesTypeIpfs } from "../../pages/types.js";
-import Logger from "../../logger.js";
 import { PKC } from "../../pkc/pkc.js";
 import { signComment, verifyCommentIpfs, verifyCommentPubsubMessage, verifyCommentUpdate } from "../../signer/signatures.js";
 import assert from "assert";
@@ -46,6 +45,7 @@ import { RepliesPages } from "../../pages/pages.js";
 import { findCommentInPageInstanceRecursively, parseRawPages } from "../../pages/util.js";
 import { CommentIpfsSchema, CommentUpdateForChallengeVerificationSchema, CommentUpdateSchema } from "./schema.js";
 import { parseRpcCommentEventWithPKCErrorIfItFails, parseRpcCommentUpdateEventWithPKCErrorIfItFails } from "../../schema/schema-util.js";
+import { assignUnknownProps, mergeAuthorProps } from "../../unknown-props.js";
 import type { SignerType } from "../../signer/types.js";
 import type { CreatePublicationOptions } from "../../types.js";
 import { CommentClientsManager } from "./comment-client-manager.js";
@@ -119,8 +119,12 @@ export class Comment
     archived?: CommentUpdateType["archived"];
     removed?: CommentUpdateType["removed"];
     reason?: CommentUpdateType["reason"];
+    authorBanExpiresAt?: CommentUpdateType["authorBanExpiresAt"];
     lastChildCid?: CommentUpdateType["lastChildCid"];
     lastReplyTimestamp?: CommentUpdateType["lastReplyTimestamp"];
+    // Own-post recognition tag on comments the community aliased on a pseudonymityMode board (issue #381).
+    // Present only on aliased comments; clients that hold the account key reproduce it to mark "(You)".
+    pseudonymityAuthorTag?: CommentUpdateType["pseudonymityAuthorTag"];
     pendingApproval?: CommentUpdateForChallengeVerification["pendingApproval"];
     approved?: CommentUpdateType["approved"];
     number?: CommentUpdateType["number"];
@@ -150,6 +154,10 @@ export class Comment
     private _postForUpdating?: CommentClientsManager["_postForUpdating"];
 
     _numOfListenersForUpdatingInstance = 0;
+    // Bumped by update() and stop(). The start-up of an update awaits pkc.createComment() for the shared instance, or the
+    // RPC commentUpdateSubscribe, and compares it afterwards: once a stop() ran, that start-up is stale and must not
+    // track, mirror, start or subscribe anything. `state` alone cannot tell, because a new update() sets it to "updating" again
+    private _updateAttempt = 0;
 
     _updatingCommentInstance?: { comment: Comment } & Pick<PublicationEvents, "error" | "updatingstatechange" | "update" | "statechange"> =
         undefined; // the comment instance we're mirroing
@@ -166,10 +174,19 @@ export class Comment
             pageCids: {},
             pkc: this._pkc,
             community: { publicKey: this.communityPublicKey, name: this.communityName },
-            parentComment: this
+            parentComment: this,
+            log: this._log.child({ namespace: "replies" })
         });
 
         hideClassPrivateProps(this);
+    }
+
+    protected override _logNamespace(): string {
+        return "pkc-js:comment";
+    }
+
+    override _refreshLogTags() {
+        this._log.setTags({ signature: this.signature?.signature, cid: this.cid });
     }
 
     override _initClients() {
@@ -222,7 +239,7 @@ export class Comment
         this.flairs = o.flairs;
         this.quotedCids = o.quotedCids;
         this.gallery = o.gallery;
-        this.crosspost = o.crosspost ? cloneCrosspostForRuntime(o.crosspost) : undefined;
+        this.crosspost = o.crosspost ? cloneCrosspostForRuntime(o.crosspost, this._log) : undefined;
     }
 
     _initLocalProps(props: {
@@ -238,7 +255,7 @@ export class Comment
     protected override async _signPublicationOptionsToPublish(
         cleanedPublication: unknown
     ): Promise<CommentPubsubMessagePublication["signature"]> {
-        return signComment({ comment: cleanedPublication as CommentOptionsToSign, pkc: this._pkc });
+        return signComment({ comment: cleanedPublication as CommentOptionsToSign, pkc: this._pkc, log: this._log });
     }
 
     _initPubsubMessageProps(props: CommentPubsubMessagePublication) {
@@ -247,22 +264,24 @@ export class Comment
     }
 
     _initIpfsProps(props: CommentIpfsType) {
-        const log = Logger("pkc-js:comment:_initIpfsProps");
+        const log = this._log;
         // we're loading remote CommentIpfs
         this.raw.comment = props;
         this._initProps(props);
 
         const unknownProps = difference(keys(props), keys(CommentIpfsSchema.shape));
         if (unknownProps.length > 0) {
-            const unknownPropsWithValues = pick(props, unknownProps);
             log(
-                `Found unknown props on loaded CommentIpfs (cid: ${this.cid})`,
-                unknownPropsWithValues,
-                "Full props:",
-                props,
+                `_initIpfsProps: Found unknown props on loaded CommentIpfs (cid: ${this.cid})`,
+                pick(props, unknownProps),
                 "Will set them on the Comment instance"
             );
-            Object.assign(this, unknownPropsWithValues);
+            const { skipped } = assignUnknownProps({ target: this, record: props, knownKeys: keys(CommentIpfsSchema.shape) });
+            if (skipped.length > 0)
+                log.error(
+                    `_initIpfsProps: Refused unknown props of CommentIpfs (cid: ${this.cid}) that collide with the instance`,
+                    skipped
+                );
         }
         this._setAuthorNameResolvedFromCache();
     }
@@ -368,7 +387,7 @@ export class Comment
         this.linkHtmlTagName = props.linkHtmlTagName;
         this.quotedCids = props.quotedCids;
         this.gallery = props.gallery;
-        this.crosspost = props.crosspost ? cloneCrosspostForRuntime(props.crosspost) : undefined;
+        this.crosspost = props.crosspost ? cloneCrosspostForRuntime(props.crosspost, this._log) : undefined;
         // Initializing Comment Ipfs props
         if ("depth" in props && typeof props.depth === "number") {
             this.depth = props.depth;
@@ -384,7 +403,7 @@ export class Comment
     }
 
     _initCommentUpdate(props: CommentUpdateType | CommentWithinRepliesPostsPageJson, community?: Pick<CommunityIpfsType, "signature">) {
-        const log = Logger("pkc-js:comment:_initCommentUpdate");
+        const log = this._log;
         if ("depth" in props) {
             // CommentWithinPageJson — no extra setup needed
         } else {
@@ -393,8 +412,10 @@ export class Comment
 
             const unknownProps = difference(keys(props), keys(CommentUpdateSchema.shape));
             if (unknownProps.length > 0) {
-                log("Found unknown props on CommentUpdate record", unknownProps, "Will set them on Comment instance");
-                Object.assign(this, pick(props, unknownProps));
+                log("_initCommentUpdate: Found unknown props on CommentUpdate record", unknownProps, "Will set them on Comment instance");
+                const { skipped } = assignUnknownProps({ target: this, record: props, knownKeys: keys(CommentUpdateSchema.shape) });
+                if (skipped.length > 0)
+                    log.error("_initCommentUpdate: Refused unknown props of CommentUpdate that collide with the instance", skipped);
             }
         }
 
@@ -409,6 +430,7 @@ export class Comment
         this.archived = props.archived;
         this.removed = props.removed;
         this.reason = props.reason;
+        this.authorBanExpiresAt = props.authorBanExpiresAt;
         this.edit = props.edit;
         this.protocolVersion = props.protocolVersion;
 
@@ -421,13 +443,18 @@ export class Comment
                   : this.spoiler;
 
         this.nsfw = typeof props.nsfw === "boolean" ? props.nsfw : typeof props.edit?.nsfw === "boolean" ? props.edit?.nsfw : this.nsfw;
-        if (props.author) Object.assign(this.author, props.author);
+        if (props.author) {
+            const { skipped } = mergeAuthorProps({ target: this.author, props: props.author });
+            if (skipped.length > 0)
+                this._log.error("_initCommentUpdate: Refused author props of CommentUpdate that collide with an object", skipped);
+        }
         if (props.edit?.content) this.content = props.edit.content;
         // TODO flairs merging strategy will likely change — currently first-defined wins (mod > author edit > existing)
         this.flairs = props.flairs || props.edit?.flairs || this.flairs;
         this.author.flairs = props.author?.community?.flairs || props.edit?.author?.flairs || this.author?.flairs;
         this.lastChildCid = props.lastChildCid;
         this.lastReplyTimestamp = props.lastReplyTimestamp;
+        this.pseudonymityAuthorTag = "pseudonymityAuthorTag" in props ? props.pseudonymityAuthorTag : undefined;
 
         this._updateRepliesPostsInstance(props.replies, community);
         if (typeof this.pendingApproval === "boolean" || "pendingApproval" in props)
@@ -446,7 +473,7 @@ export class Comment
         community?: Pick<CommunityIpfsType, "signature">
     ) {
         assert(this.cid, "Can't update comment.replies without comment.cid being defined");
-        const log = Logger("pkc-js:comment:_updateRepliesPostsInstanceIfNeeded");
+        const log = this._log;
         const communitySignature = community?.signature || this.replies._community.signature;
         const repliesCreationTimestamp = this.updatedAt;
         if (typeof repliesCreationTimestamp !== "number") throw Error("comment.updatedAt should be defined when updating replies");
@@ -465,7 +492,7 @@ export class Comment
         } else if (!newReplies.pageCids && "pages" in newReplies && newReplies.pages) {
             // only pages is provided
             this.replies.updateProps({
-                ...parseRawPages(newReplies),
+                ...parseRawPages(newReplies, this._log),
                 community: this.replies._community,
                 pageCids: {}
             });
@@ -474,9 +501,9 @@ export class Comment
             const shouldUpdateReplies = !isDeepEqual(this.replies.pageCids, newReplies.pageCids);
 
             if (shouldUpdateReplies) {
-                log.trace(`Updating the props of comment instance (${this.cid}) replies`);
+                log.trace(`_updateRepliesPostsInstanceIfNeeded: Updating the props of comment instance (${this.cid}) replies`);
                 const parsedPages = <Pick<RepliesPages, "pages"> & { pagesIpfs: RepliesPagesTypeIpfs | undefined }>(
-                    parseRawPages(newReplies)
+                    parseRawPages(newReplies, this._log)
                 );
                 this.replies.updateProps({
                     ...parsedPages,
@@ -490,7 +517,7 @@ export class Comment
     private async _verifyChallengeVerificationCommentProps(
         decryptedVerification: DecryptedChallengeVerification
     ): Promise<PKCError | undefined> {
-        const log = Logger("pkc-js:comment:publish:_verifyChallengeVerificationCommentProps");
+        const log = this._log;
 
         if (!this.raw.pubsubMessageToPublish) throw Error("comment._pubsubMsgToPublish should be defined at this point");
         // verify that the community did not change any props that we published
@@ -503,8 +530,7 @@ export class Comment
                 pubsubMsgFromSub: pubsubMsgFromCommentIpfs,
                 originalPubsubMsg: this.raw.pubsubMessageToPublish
             });
-            log.error(error);
-            this.emit("error", error);
+            log.error("_verifyChallengeVerificationCommentProps:", error);
             return error;
         }
 
@@ -529,8 +555,7 @@ export class Comment
                 reason: commentIpfsValidity.reason,
                 decryptedChallengeVerification: decryptedVerification
             });
-            log.error(error);
-            this.emit("error", error);
+            log.error("_verifyChallengeVerificationCommentProps:", error);
             return error;
         }
         const commentUpdateValidity = await verifyCommentUpdate({
@@ -540,15 +565,15 @@ export class Comment
             community: this._community!,
             resolveAuthorNames: this._pkc.resolveAuthorNames,
             validateUpdateSignature: true,
-            validatePages: true
+            validatePages: true,
+            log: this._log
         });
         if (!commentUpdateValidity.valid) {
             const error = new PKCError("ERR_COMMUNITY_SENT_CHALLENGE_VERIFICATION_WITH_INVALID_COMMENTUPDATE", {
                 reason: commentUpdateValidity.reason,
                 decryptedChallengeVerification: decryptedVerification
             });
-            log.error(error);
-            this.emit("error", error);
+            log.error("_verifyChallengeVerificationCommentProps:", error);
             return error;
         }
 
@@ -558,8 +583,7 @@ export class Comment
                 calculatedCid,
                 decryptedChallengeVerification: decryptedVerification
             });
-            log.error(error);
-            this.emit("error", error);
+            log.error("_verifyChallengeVerificationCommentProps:", error);
             return error;
         }
     }
@@ -568,19 +592,26 @@ export class Comment
         // Will add and pin our own comment to IPFS
         // only if we're connected to kubo or helia/libp2p
 
-        const log = Logger("pkc-js:comment:publish:_addOwnCommentToIpfsIfConnectedToIpfsClient");
+        const log = this._log;
         if (!this.raw.comment) throw Error("comment.raw.commentIpfs should be defined after challenge verification");
         if (Object.keys(this._pkc.clients.kuboRpcClients).length === 0) {
-            log("No kubo rpc client found, will not add newly published comment", this.cid, "to ipfs");
+            log(
+                "_addOwnCommentToIpfsIfConnectedToIpfsClient: No kubo rpc client found, will not add newly published comment",
+                this.cid,
+                "to ipfs"
+            );
             return;
         }
         if (decryptedVerification.commentUpdate.pendingApproval) {
-            log("comment is pending approval, we're not gonna add it to IPFS node for now", this.cid);
+            log(
+                "_addOwnCommentToIpfsIfConnectedToIpfsClient: comment is pending approval, we're not gonna add it to IPFS node for now",
+                this.cid
+            );
             return;
         }
         if (decryptedVerification.comment.signature.publicKey !== this.raw.pubsubMessageToPublish?.signature?.publicKey) {
             log(
-                "We received a CommentIpfs whose publicKey is different than the one we published. We're gonna assume it's annoymized and skip adding to IPFS"
+                "_addOwnCommentToIpfsIfConnectedToIpfsClient: We received a CommentIpfs whose publicKey is different than the one we published. We're gonna assume it's annoymized and skip adding to IPFS"
             );
             return;
         }
@@ -588,7 +619,7 @@ export class Comment
         // use p-retry here, 3 times maybe?
         const addRes = await retryKuboIpfsAdd({
             ipfsClient: kuboRpcClient._client,
-            log: Logger("pkc-js:comment:publish:_addOwnCommentToIpfsIfConnectedToIpfsClient"),
+            log: this._log,
             content: JSON.stringify(this.raw.comment),
             options: { pin: true }
         });
@@ -599,12 +630,19 @@ export class Comment
                 expectedCidString: decryptedVerification.commentUpdate.cid,
                 expectedCid: CID.parse(decryptedVerification.commentUpdate.cid)
             });
-        else log("Added the file of comment ipfs", this.cid, "to IPFS network successfully");
+        else log("_addOwnCommentToIpfsIfConnectedToIpfsClient: Added the file of comment ipfs", this.cid, "to IPFS network successfully");
     }
 
     _initCommentUpdateFromChallengeVerificationProps(commentUpdate: CommentUpdateForChallengeVerification) {
         this.raw.commentUpdateFromChallengeVerification = commentUpdate;
-        if (commentUpdate.author) Object.assign(this.author, commentUpdate.author);
+        if (commentUpdate.author) {
+            const { skipped } = mergeAuthorProps({ target: this.author, props: commentUpdate.author });
+            if (skipped.length > 0)
+                this._log.error(
+                    "_initCommentUpdateFromChallengeVerificationProps: Refused author props of the challenge verification that collide with an object",
+                    skipped
+                );
+        }
         this.protocolVersion = commentUpdate.protocolVersion;
         if ("pendingApproval" in commentUpdate) this.pendingApproval = commentUpdate.pendingApproval;
         else this.pendingApproval = false;
@@ -613,17 +651,33 @@ export class Comment
     }
 
     private async _updateCommentPropsFromDecryptedChallengeVerification(decryptedVerification: DecryptedChallengeVerification) {
-        const log = Logger("pkc-js:comment:publish:_updateCommentPropsFromDecryptedChallengeVerification");
+        const log = this._log;
 
         this.setCid(decryptedVerification.commentUpdate.cid);
         this._initIpfsProps(decryptedVerification.comment);
         this._initCommentUpdateFromChallengeVerificationProps(decryptedVerification.commentUpdate);
+        // The first line that carries the comment's cid tag (setCid refreshed them), so a cid query also finds a
+        // comment that was only published through this instance (issue #493)
+        log("_updateCommentPropsFromDecryptedChallengeVerification: The community accepted the comment and assigned it the cid", this.cid);
 
         // handle extra props here
         const unknownProps = difference(keys(decryptedVerification.commentUpdate), keys(CommentUpdateForChallengeVerificationSchema.shape));
         if (unknownProps.length > 0) {
-            log("Found unknown props on decryptedVerification.commentUpdate record", unknownProps, "Will set them on Comment instance");
-            Object.assign(this, pick(decryptedVerification.commentUpdate, unknownProps));
+            log(
+                "_updateCommentPropsFromDecryptedChallengeVerification: Found unknown props on decryptedVerification.commentUpdate record",
+                unknownProps,
+                "Will set them on Comment instance"
+            );
+            const { skipped } = assignUnknownProps({
+                target: this,
+                record: decryptedVerification.commentUpdate,
+                knownKeys: keys(CommentUpdateForChallengeVerificationSchema.shape)
+            });
+            if (skipped.length > 0)
+                log.error(
+                    "_updateCommentPropsFromDecryptedChallengeVerification: Refused unknown props of the challenge verification that collide with the instance",
+                    skipped
+                );
         }
         this.emit("update", this);
         // RPC clients rely on the server for name resolution (sent via runtimeFields)
@@ -636,16 +690,18 @@ export class Comment
         decryptedVerification: DecryptedChallengeVerification
     ) {
         // We're gonna update Comment instance with DecryptedChallengeVerification.{comment, commentUpdate}
-        const log = Logger("pkc-js:comment:publish:_verifyDecryptedChallengeVerificationAndUpdateCommentProps");
+        const log = this._log;
         log(
-            "Received update props from community after succcessful challenge exchange. Will attempt to validate if not connected to RPC",
+            "_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Received update props from community after succcessful challenge exchange. Will attempt to validate if not connected to RPC",
             decryptedVerification
         );
 
         if (!this._pkc._pkcRpcClient) {
             // no need to validate if RPC
+            // Thrown, not emitted here: the publication ends as failed with this error. Emitting it and returning let the
+            // verdict be reported as "succeeded" for a comment that was never installed on this instance
             const errorInVerificationProps = await this._verifyChallengeVerificationCommentProps(decryptedVerification);
-            if (errorInVerificationProps) return;
+            if (errorInVerificationProps) throw errorInVerificationProps;
         }
 
         await this._updateCommentPropsFromDecryptedChallengeVerification(decryptedVerification);
@@ -653,7 +709,12 @@ export class Comment
         // Add the comment to IPFS network in the background
         if (Object.keys(this._pkc.clients.kuboRpcClients).length > 0 || Object.keys(this._pkc.clients.libp2pJsClients).length > 0)
             this._addOwnCommentToIpfsIfConnectedToIpfsClient(decryptedVerification).catch((err) =>
-                log.error(`Failed to add the file of comment ipfs`, this.cid, "to ipfs network due to error", err)
+                log.error(
+                    `_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Failed to add the file of comment ipfs`,
+                    this.cid,
+                    "to ipfs network due to error",
+                    err
+                )
             );
     }
 
@@ -664,6 +725,7 @@ export class Comment
     setCid(newCid: string) {
         this.cid = newCid;
         this.shortCid = shortifyCid(this.cid);
+        this._refreshLogTags();
         refreshTrackedCommentAliases(this._pkc, this);
     }
 
@@ -704,7 +766,9 @@ export class Comment
         return new Promise((resolve) => {
             this._commentIpfsloadingOperation!.attempt(async (curAttempt) => {
                 if (this.raw.comment) return resolve(this.raw.comment);
-                log.trace(`Retrying to load comment ipfs (${this.cid}) for the ${curAttempt}th time`);
+                log.trace(
+                    `_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Retrying to load comment ipfs (${this.cid}) for the ${curAttempt}th time`
+                );
                 try {
                     const commentInPage = this._clientsManager._findCommentInPagesOfUpdatingCommentsOrCommunity();
                     if (commentInPage) {
@@ -720,7 +784,10 @@ export class Comment
                     if (error instanceof PKCError && error.details)
                         error.details = { ...error.details, commentCid: this.cid, retryCount: curAttempt };
                     if (this._isCommentIpfsErrorRetriable(<PKCError>error)) {
-                        log.error(`Error on loading comment ipfs (${this.cid}) for the ${curAttempt}th time`, error);
+                        log.error(
+                            `_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Error on loading comment ipfs (${this.cid}) for the ${curAttempt}th time`,
+                            error
+                        );
 
                         this._changeCommentStateEmitEventEmitStateChangeEvent({
                             newUpdatingState: "waiting-retry",
@@ -728,7 +795,11 @@ export class Comment
                         });
 
                         if (curAttempt === 1 && this.communityAddress) {
-                            log("Failed the first time in loading comment", this.cid, "will try to load from community pages");
+                            log(
+                                "_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Failed the first time in loading comment",
+                                this.cid,
+                                "will try to load from community pages"
+                            );
                             // if we fail for second time, start trying to find CommentIpfs using pages instead of comment.cid
                             await this._clientsManager._fetchCommentIpfsFromPages();
                         }
@@ -743,28 +814,40 @@ export class Comment
         });
     }
 
-    // Kicked off in parallel with the in-flight CommentIpfs fetch. After a short delay,
-    // if raw.comment still hasn't loaded, call pkc.getCommunity. Subscribing to the
-    // community's IPNS pubsub topic connects us to peers that likely have the comment
-    // block, and bitswap will then automatically fetch it from them. Without this, on
-    // libp2pjs with no provider record for the comment CID, we'd wait the full ~60s
-    // cat() timeout before any retry path tried to connect to community peers.
-    private _scheduleParallelCommunityConnect(log: Logger) {
-        if (!this.communityName && !this.communityPublicKey) return;
-        const stopSignal = this._getStopAbortSignal();
-        // Fire-and-forget: wait 5s (or until stopped), then connect. sleepUntilTimeoutOrAbort detaches its
-        // abort listener on both outcomes so it never leaks on the long-lived stop signal (see issue #147).
-        void (async () => {
-            await sleepUntilTimeoutOrAbort(5_000, stopSignal);
-            if (this.raw.comment) return;
-            if (this._isStopAbortRequested() || this._pkc.destroyed) return;
-            log("Starting parallel pkc.getCommunity for", this.cid, "so bitswap can fetch the comment block from community peers");
-            try {
-                await this._pkc.getCommunity({ name: this.communityName, publicKey: this.communityPublicKey });
-            } catch (err) {
-                if (!isAbortError(err as Error)) log.error("Parallel pkc.getCommunity failed for", this.cid, err);
-            }
-        })();
+    // Started at the same moment as the CommentIpfs fetch, by both update() and pkc.getComment()
+    // (issue #562). A fresh comment CID is often not listed on the HTTP routers yet, while the
+    // community always is: pkc.getCommunity connects us to the community's peers, and the pending
+    // want for the comment block is then served by one of them (see createNoProvidersRetryWaiter in
+    // helia-for-pkc.ts for how an in-flight fetch picks up a peer that connects late).
+    //
+    // Not started when it cannot help: no community identity on the comment, the community already
+    // updating on this pkc (its peers are connected), or no P2P client (a gateway cannot serve
+    // bitswap, and under a PKC RPC client the server runs this instead).
+    //
+    // Resolves with the error the community load failed with, if any, and never rejects. An abort is
+    // not a failure. `abortSignal` cancels the community load; update() passes its stop signal.
+    async _startParallelCommunityConnect({ abortSignal }: { abortSignal?: AbortSignal }): Promise<Error | undefined> {
+        const log = this._log;
+        if (!this.communityName && !this.communityPublicKey) return undefined;
+        if (this.raw.comment) return undefined;
+        if (abortSignal?.aborted || this._pkc.destroyed) return undefined;
+        const hasP2PClient =
+            Object.keys(this._pkc.clients.libp2pJsClients).length > 0 || Object.keys(this._pkc.clients.kuboRpcClients).length > 0;
+        if (!hasP2PClient) return undefined;
+        if (findUpdatingCommunity(this._pkc, { publicKey: this.communityPublicKey, name: this.communityName })) return undefined;
+        log(
+            "_startParallelCommunityConnect: Starting parallel pkc.getCommunity for",
+            this.cid,
+            "so bitswap can fetch the comment block from community peers"
+        );
+        try {
+            await this._pkc.getCommunity({ name: this.communityName, publicKey: this.communityPublicKey, abortSignal });
+            return undefined;
+        } catch (err) {
+            if (abortSignal?.aborted || isAbortError(err as Error)) return undefined;
+            log.error("_startParallelCommunityConnect: Parallel pkc.getCommunity failed for", this.cid, err);
+            return err as Error;
+        }
     }
 
     async _attemptToFetchCommentIpfsIfNeeded(log: Logger) {
@@ -776,10 +859,13 @@ export class Comment
                 if (isAbortError(newCommentIpfsOrNonRetriableError) && (this.state === "stopped" || this._isStopAbortRequested())) return;
                 // This is a non-retriable error, it should stop the comment from updating
                 log.error(
-                    `Encountered a non retriable error while loading CommentIpfs (${this.cid}), will stop the update loop`,
+                    `_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Encountered a non retriable error while loading CommentIpfs (${this.cid}), will stop the update loop`,
                     newCommentIpfsOrNonRetriableError
                 );
                 // We can't proceed with an invalid CommentIpfs, so we're stopping the update loop and emitting an error event for the user
+                // _stopUpdateLoop() drops the stop signal without aborting it, which would leave the parallel
+                // community load running with a signal no later stop() can reach
+                this._abortStopOperations(`Aborting comment operations for ${this.cid} because its CommentIpfs failed to load`);
                 await this._stopUpdateLoop();
                 this._changeCommentStateEmitEventEmitStateChangeEvent({
                     newUpdatingState: "failed",
@@ -788,7 +874,9 @@ export class Comment
                 });
                 return;
             } else {
-                log(`Loaded the CommentIpfs props of cid (${this.cid}) correctly, updating the instance props`);
+                log(
+                    `_verifyDecryptedChallengeVerificationAndUpdateCommentProps: Loaded the CommentIpfs props of cid (${this.cid}) correctly, updating the instance props`
+                );
                 this._initIpfsProps(newCommentIpfsOrNonRetriableError);
                 this._changeCommentStateEmitEventEmitStateChangeEvent({
                     newUpdatingState: "succeeded",
@@ -800,7 +888,7 @@ export class Comment
     }
 
     async _attemptInfintelyToLoadCommentIpfs() {
-        const log = Logger("pkc-js:comment:update:attemptInfintelyToLoadCommentIpfs");
+        const log = this._log;
 
         this._commentIpfsloadingOperation = retry.operation({ forever: true, factor: 2 });
         await this._attemptToFetchCommentIpfsIfNeeded(log);
@@ -808,7 +896,6 @@ export class Comment
     }
 
     async startCommentUpdateCommunitySubscription() {
-        const log = Logger("pkc-js:comment:update:startCommentUpdateCommunitySubscription");
         if (this.state === "stopped") return; // we may have called stop() before reaching comment update subscription and after loading commentipfs
         if (this.depth === 0) {
             if (!this._communityForUpdating)
@@ -833,9 +920,9 @@ export class Comment
     }
 
     async loadCommentIpfsAndStartCommentUpdateSubscription() {
-        const log = Logger("pkc-js:update:loadCommentIpfsAndStartCommentUpdateSubscription");
+        const log = this._log;
         this._createStopAbortController();
-        this._scheduleParallelCommunityConnect(log);
+        void this._startParallelCommunityConnect({ abortSignal: this._getStopAbortSignal() });
         await this._attemptInfintelyToLoadCommentIpfs();
         if (!this.raw.comment) {
             if (this.state === "stopped" || this._isStopAbortRequested()) return;
@@ -845,7 +932,7 @@ export class Comment
             await this.startCommentUpdateCommunitySubscription(); // can only proceed if commentIpfs has been loaded successfully
         } catch (e) {
             if (isAbortError(e) && (this.state === "stopped" || this._isStopAbortRequested())) return;
-            log.error("Failed to start comment update subscription to community", e);
+            log.error("loadCommentIpfsAndStartCommentUpdateSubscription: Failed to start comment update subscription to community", e);
         }
     }
 
@@ -924,16 +1011,16 @@ export class Comment
     }
 
     private _handleCommentEventFromRpc(args: any) {
-        const log = Logger("pkc-js:comment:_handleCommentEventFromRpc");
+        const log = this._log;
         let parsed: RpcCommentResultType;
         try {
             parsed = parseRpcCommentEventWithPKCErrorIfItFails(args.params.result);
         } catch (e) {
-            log.error("Failed to parse the rpc comment event of", this.cid, e);
+            log.error("_handleCommentEventFromRpc: Failed to parse the rpc comment event of", this.cid, e);
             this.emit("error", <PKCError>e);
             throw e;
         }
-        log(`Received new CommentIpfs (${this.cid}) from RPC`);
+        log(`_handleCommentEventFromRpc: Received new CommentIpfs (${this.cid}) from RPC`);
         this._initIpfsProps(parsed.comment);
         if (parsed.runtimeFields) deepMergeRuntimeFields(this, parsed.runtimeFields);
 
@@ -941,18 +1028,18 @@ export class Comment
     }
 
     private _handleUpdateEventFromRpc(args: any) {
-        const log = Logger("pkc-js:comment:_handleUpdateEventFromRpc");
+        const log = this._log;
         let parsed: RpcCommentUpdateResultType;
         try {
             parsed = parseRpcCommentUpdateEventWithPKCErrorIfItFails(args.params.result) as RpcCommentUpdateResultType;
         } catch (e) {
-            log.error("Failed to parse the rpc update event of", this.cid, e);
+            log.error("_handleUpdateEventFromRpc: Failed to parse the rpc update event of", this.cid, e);
             this.emit("error", <PKCError>e);
             throw e;
         }
         const newUpdate = parsed.commentUpdate;
         if ((this.updatedAt || 0) <= newUpdate.updatedAt) {
-            log(`Received new CommentUpdate (${this.cid}) from RPC`);
+            log(`_handleUpdateEventFromRpc: Received new CommentUpdate (${this.cid}) from RPC`);
             this._initCommentUpdate(newUpdate);
             if (parsed.runtimeFields) {
                 this.raw.runtimeFieldsFromRpc = parsed.runtimeFields;
@@ -988,13 +1075,19 @@ export class Comment
     }
 
     private async _handleErrorEventFromRpc(args: any) {
-        const log = Logger("pkc-js:comment:update:_handleErrorEventFromRpc");
+        const log = this._log;
         const err = <CommentRpcErrorToTransmit>args.params.result;
-        log("Received 'error' event from RPC", err);
+        log("_handleErrorEventFromRpc: Received 'error' event from RPC", err);
         // Never set err.details.newUpdatingState silently: the server's updatingstatechange notification
         // for that state follows and is dropped as a duplicate, so the event would be lost (#364)
         if (!this._isRetriableLoadingError(err)) {
-            log.error("The RPC transmitted a non retriable error", "for comment", this.cid, "will clean up the subscription", err);
+            log.error(
+                "_handleErrorEventFromRpc: The RPC transmitted a non retriable error",
+                "for comment",
+                this.cid,
+                "will clean up the subscription",
+                err
+            );
             this._changeCommentStateEmitEventEmitStateChangeEvent({
                 newUpdatingState: "failed",
                 newState: "stopped",
@@ -1009,31 +1102,48 @@ export class Comment
     }
 
     private async _updateViaRpc() {
-        const log = Logger("pkc-js:comment:update:_updateViaRpc");
+        const log = this._log;
 
         const rpcUrl = this._pkc.pkcRpcClientsOptions![0];
         if (!rpcUrl) throw Error("Failed to get rpc url");
         if (!this.cid) throw Error("Can't start updating comment without defining this.cid");
+        const updateAttempt = this._updateAttempt;
+        let subscriptionId: number;
         try {
-            const { subscriptionId } = await this._pkc._pkcRpcClient!.commentUpdateSubscribe({
+            ({ subscriptionId } = await this._pkc._pkcRpcClient!.commentUpdateSubscribe({
                 cid: this.cid,
                 ...(this.raw.comment || this.raw.commentUpdate ? { raw: this.raw } : undefined),
                 communityName: this.communityName,
                 communityPublicKey: this.communityPublicKey,
                 parentCid: this.parentCid,
                 postCid: this.postCid
-            });
-            this._updateRpcSubscriptionId = subscriptionId;
+            }));
         } catch (e) {
-            log.error("Failed to receive commentUpdate from RPC due to error", e);
+            if (updateAttempt !== this._updateAttempt) {
+                // stop() already settled the states, and a newer update() may be running: this failure is not theirs
+                log.error("_updateViaRpc: A commentUpdate subscribe that stop() made stale failed", e);
+                return;
+            }
+            log.error("_updateViaRpc: Failed to receive commentUpdate from RPC due to error", e);
             await this._stopUpdateLoop();
             this._setStateWithEmission("stopped");
             this._setUpdatingStateWithEmissionIfNewState("failed");
             throw e;
         }
+        if (updateAttempt !== this._updateAttempt) {
+            // stop() ran while subscribing: it had no subscription id to unsubscribe and already untracked this
+            // instance, so keeping the subscription would leave an untracked, live update loop until pkc.destroy().
+            // A newer update() has its own subscription or mirror
+            try {
+                await this._pkc._pkcRpcClient!.unsubscribe(subscriptionId);
+            } catch (e) {
+                log.error("_updateViaRpc: Failed to unsubscribe from a commentUpdate subscription stopped while subscribing", e);
+            }
+            return;
+        }
+        this._updateRpcSubscriptionId = subscriptionId;
         this._setStateWithEmission("updating");
 
-        const subscriptionId = this._updateRpcSubscriptionId;
         // Deferred so a listener attached synchronously after `await update()` resolves still
         // receives events the server emitted at subscribe time (#314); see
         // attachSubscriptionHandlersDeferred for the mechanism
@@ -1202,9 +1312,14 @@ export class Comment
 
     async _setUpNewUpdatingCommentInstance() {
         // create a new pkc._updatingComments[this.cid]
-        const log = Logger("pkc-js:comment:update:_setUpNewUpdatingCommentInstance");
+        const log = this._log;
 
+        const updateAttempt = this._updateAttempt;
         const updatingCommentInstance = await this._pkc.createComment(this);
+        // stop() during the await above found no mirror to detach, so tracking, mirroring and starting the shared
+        // instance now would leave a stopped comment with a live update loop that nothing ever stops. After a stop() and
+        // a new update(), it would orphan one of two shared instances, and the other update() would fail to mirror
+        if (updateAttempt !== this._updateAttempt) return;
 
         trackUpdatingComment(this._pkc, updatingCommentInstance);
 
@@ -1216,16 +1331,20 @@ export class Comment
         } else {
             updatingCommentInstance
                 .loadCommentIpfsAndStartCommentUpdateSubscription()
-                .catch((e) => log.error("Failed to update comment", e));
+                .catch((e) => log.error("_setUpNewUpdatingCommentInstance: Failed to update comment", e));
         }
     }
 
     async update() {
-        const log = Logger("pkc-js:comment:update");
+        const log = this._log;
         if (this.state === "updating") return; // Do nothing if it's already updating
 
         if (!this.cid) throw Error("Can't call comment.update() without defining cid");
+        const updateAttempt = ++this._updateAttempt;
         this._setStateWithEmission("updating");
+        // A statechange listener called stop() for "updating". The start-up below reads the attempt after this point, so it
+        // would take the stop()'s attempt for its own and track, mirror and start an instance for the stopped comment
+        if (updateAttempt !== this._updateAttempt) return;
 
         const existingUpdatingComment = findUpdatingComment(this._pkc, { cid: this.cid });
         if (existingUpdatingComment) {
@@ -1234,13 +1353,13 @@ export class Comment
                 if (this._pkc._pkcRpcClient) {
                     await this._updateViaRpc();
                 } else {
-                    this.loadCommentIpfsAndStartCommentUpdateSubscription().catch((e) => log.error("Failed to update comment", e));
+                    this.loadCommentIpfsAndStartCommentUpdateSubscription().catch((e) => log.error("update: Failed to update comment", e));
                 }
             } else {
                 // Logged because a mirror emits nothing of its own, so a mirror of a stalled entry used
                 // to leave no trace at all (issue #253).
                 log(
-                    "Comment",
+                    "update: Comment",
                     this.cid,
                     "will mirror the existing pkc._updatingComments entry, its state is",
                     existingUpdatingComment.state,
@@ -1257,9 +1376,10 @@ export class Comment
     }
 
     private async _stopUpdateLoop() {
-        const log = Logger("pkc-js:comment:update:_stopUpdateLoop");
+        const log = this._log;
         if (!this.cid) return;
         this._commentIpfsloadingOperation?.stop();
+        this._clientsManager._cancelTransientFetchRetry();
         if (this._updateRpcSubscriptionId) {
             // Clear the id synchronously, before the awaited unsubscribe round trip, so the
             // deferred attach-and-replay timer from _updateViaRpc (#314) sees the stop immediately
@@ -1269,7 +1389,7 @@ export class Comment
             try {
                 await this._pkc._pkcRpcClient!.unsubscribe(subscriptionId);
             } catch (e) {
-                log.error("Failed to unsubscribe from commentUpdate", e);
+                log.error("_stopUpdateLoop: Failed to unsubscribe from commentUpdate", e);
             }
             this._setRpcClientState("stopped");
             untrackUpdatingComment(this._pkc, this);
@@ -1323,7 +1443,7 @@ export class Comment
                 this._updatingCommentInstance.comment._numOfListenersForUpdatingInstance === 0 &&
                 this._updatingCommentInstance.comment.state !== "stopped"
             ) {
-                log("Cleaning up pkc._updatingComments", this.cid, "There are no comments using it for updates");
+                log("_stopUpdateLoop: Cleaning up pkc._updatingComments", this.cid, "There are no comments using it for updates");
                 await this._updatingCommentInstance.comment.stop();
             } else if (
                 this._updatingCommentInstance.comment._numOfListenersForUpdatingInstance === 0 &&
@@ -1339,12 +1459,25 @@ export class Comment
     }
 
     override async stop() {
+        const updateAttempt = ++this._updateAttempt; // an update() start-up still awaiting sees it is stale and leaves this comment alone
         this._abortStopOperations(
             `Aborting comment operations for ${this.cid || this.author?.address || "comment"} because comment.stop() was called`
         );
-        if (this.state === "publishing") await super.stop();
-        else await this._cancelBackgroundCommunityRefresh();
-        this._setStateWithEmission("stopped");
+        const isPublishing = () => this.state === "publishing"; // read again after an await, where the state can have changed
+        if (isPublishing()) {
+            await super.stop();
+            // A verdict recorded before this stop() still lands while the teardown above is awaited, and its listener may
+            // have called update(). That update() came after this stop(), so the rest of this stop() must not undo it
+            if (updateAttempt !== this._updateAttempt) return;
+            this._setStateWithEmission("stopped");
+        } else {
+            // The state is written after the await, not before it: until the update loop is stopped below, this is still
+            // an updating comment, and an update() called meanwhile has to see that and do nothing
+            await this._cancelBackgroundCommunityRefresh();
+            // A publish() called right after a stop() that was not awaited set "publishing", which this stop() has no
+            // business undoing
+            if (!isPublishing()) this._setStateWithEmission("stopped");
+        }
         await this._stopUpdateLoop();
         this.replies._stop();
         this._setUpdatingStateWithEmissionIfNewState("stopped");

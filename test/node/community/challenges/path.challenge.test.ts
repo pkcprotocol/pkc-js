@@ -65,11 +65,11 @@ describeSkipIfRpc.concurrent(`community.settings.challenges with path`, async ()
             communityAddress: community.address,
             pkc: pkc,
             postProps: {
-                challengeRequest: { challengeAnswers: ["4"] }
+                challengeRequest: { challengeAnswers: { "0": "4" } }
             }
         });
 
-        expect(mockPost.challengeRequest!.challengeAnswers).to.deep.equal(["4"]);
+        expect(mockPost.challengeRequest!.challengeAnswers).to.deep.equal({ "0": "4" });
 
         let receivedChallenge = false;
         mockPost.once("challenge", () => {
@@ -78,6 +78,29 @@ describeSkipIfRpc.concurrent(`community.settings.challenges with path`, async ()
 
         await publishWithExpectedResult({ publication: mockPost, expectedChallengeSuccess: true });
         expect(receivedChallenge).to.be.false; // Should not receive challenge since answer is correct
+
+        await community.delete();
+    });
+
+    // The schema accepts an empty name next to a path, and the challenge's logger is named after it (issue #493)
+    it(`A challenge set by path with an empty name still verifies publications`, async () => {
+        const community = (await pkc.createCommunity({})) as LocalCommunity | RpcLocalCommunity;
+        const questionChallengePath = path.resolve(
+            process.cwd(),
+            "dist/node/runtime/node/community/challenges/pkc-js-challenges/question.js"
+        );
+        await community.edit({
+            settings: { challenges: [{ path: questionChallengePath, name: "", options: { question: "What is 2+2?", answer: "4" } }] }
+        });
+        await community.start();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+
+        const mockPost = await generateMockPost({
+            communityAddress: community.address,
+            pkc: pkc,
+            postProps: { challengeRequest: { challengeAnswers: { "0": "4" } } }
+        });
+        await publishWithExpectedResult({ publication: mockPost, expectedChallengeSuccess: true });
 
         await community.delete();
     });
@@ -109,7 +132,7 @@ describeSkipIfRpc.concurrent(`community.settings.challenges with path`, async ()
         mockPost.once("challenge", async (msg: DecryptedChallengeMessageType) => {
             challengeReceived = true;
             challengeData = msg;
-            await mockPost.publishChallengeAnswers({ challengeAnswers: ["London"] });
+            await mockPost.publishChallengeAnswers({ challengeAnswers: { "0": "London" } });
         });
 
         await publishWithExpectedResult({ publication: mockPost, expectedChallengeSuccess: false }); // Should fail due to wrong answer
@@ -156,7 +179,7 @@ describeSkipIfRpc.concurrent(`community.settings.challenges with path`, async ()
             communityAddress: community.address,
             pkc: pkc,
             postProps: {
-                challengeRequest: { challengeAnswers: ["6", "8"] }
+                challengeRequest: { challengeAnswers: { "0": "6", "1": "8" } }
             }
         });
 

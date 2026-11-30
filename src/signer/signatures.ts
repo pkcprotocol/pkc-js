@@ -5,6 +5,7 @@ import {
     getPKCAddressFromPublicKey,
     getPKCAddressFromPublicKeyBuffer
 } from "./util.js";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import * as cborg from "cborg";
 import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
@@ -29,7 +30,6 @@ import type {
     PublicationFromDecryptedChallengeRequest,
     PubsubMessage
 } from "../pubsub-messages/types.js";
-import Logger from "../logger.js";
 import { messages } from "../errors.js";
 import assert from "assert";
 import { BaseClientsManager } from "../clients/base-client-manager.js";
@@ -98,6 +98,7 @@ import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { RemoteCommunity } from "../community/remote-community.js";
 import { getAuthorNameFromWire } from "../publications/publication-author.js";
+import { forbiddenKeysOf } from "../unknown-props.js";
 
 export type ValidationResult = { valid: true } | { valid: false; reason: string };
 
@@ -192,6 +193,20 @@ export const verifyBufferEd25519 = async (bufferToSign: Uint8Array, bufferSignat
         throw Error(
             `verifyBufferEd25519 publicKeyBase64 '${publicKeyBase64}' ed25519 public key length not 32 bytes (${publicKeyBuffer.length} bytes)`
         );
+    // Reject small-order public keys (the identity point 01 00..00 and the seven other low-order
+    // points) — issue #596. Under ZIP-215, which noble applies by default, the forged signature
+    // R=identity, S=0 verifies for ANY message when the public key is small-order, so a record
+    // "signed" by one is accepted though no one holds its private key — a shared key-less identity
+    // anyone can post, vote and edit as. This guard sits before the WebCrypto fast-accept path because WebCrypto may
+    // accept such keys too. A key that does not decode to a curve point is left to the verifiers
+    // below, which reject it, keeping prior reject-on-invalid behavior unchanged.
+    // fromBytes(_, true) decodes with ZIP-215 rules, matching ed25519.verify below. Without it the
+    // strict (canonical) decoder throws on a non-canonical encoding of a small-order point (e.g. the
+    // identity point re-encoded as y = 1 + p), the catch would swallow that, and verify would then
+    // accept the forgery under ZIP-215 — so the guard must decode exactly as verify does.
+    try {
+        if (ed25519.Point.fromBytes(publicKeyBuffer, true).isSmallOrder()) return false;
+    } catch {}
     // WebCrypto (native, off-main-thread, ~13x faster than noble) is a fast-accept path only.
     // Noble's ZIP215 acceptance is a superset of WebCrypto's, so a WebCrypto reject (or any
     // WebCrypto error) must be re-checked by noble to keep verification behavior identical
@@ -288,12 +303,13 @@ export function cleanUpBeforePublishing<T>(msg: T): T {
 
 export async function signComment({
     comment,
-    pkc
+    pkc,
+    log
 }: {
     comment: CommentOptionsToSign;
     pkc: PKC;
+    log: Logger;
 }): Promise<CommentPubsubMessagPublicationSignature> {
-    const log = Logger("pkc-js:signatures:signComment");
     await _validateAuthorAddressBeforeSigning(comment.author, comment.signer, pkc);
     return <CommentPubsubMessagPublicationSignature>(
         await _signJson(<JsonSignature["signedPropertyNames"]>CommentSignedPropertyNames, comment, comment.signer, log)
@@ -302,61 +318,73 @@ export async function signComment({
 
 export async function signCommentUpdate({
     update,
-    signer
+    signer,
+    log
 }: {
     update: Omit<CommentUpdateType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<CommentUpdateSignature> {
-    const log = Logger("pkc-js:signatures:signCommentUpdate");
     // Not sure, should we validate update.authorEdit here?
-    return <CommentUpdateSignature>(
-        await _signJson(<JsonSignature["signedPropertyNames"]>CommentUpdateSignedPropertyNames, update, signer, log)
-    );
+    // Challenge-supplied keys that CommentUpdateSchema does not know (db-handler seeds them into the update from
+    // comments.challengeCommentUpdate) must be signed too, or verifyCommentUpdate rejects the community's own
+    // record and its update cycle stalls (issue #572).
+    return <CommentUpdateSignature>await _signJson(_withExtraKeysSigned(CommentUpdateSignedPropertyNames, update), update, signer, log);
+}
+
+// The base property names plus every other key present on the record (except `signature`), so verification, which
+// reads the keys from signature.signedPropertyNames, covers them. Shared by both CommentUpdate signers so they
+// cannot drift apart again.
+function _withExtraKeysSigned(baseNames: readonly string[], record: Record<string, unknown>): JsonSignature["signedPropertyNames"] {
+    const extraKeys = Object.keys(record).filter((k) => !baseNames.includes(k) && k !== "signature");
+    return <JsonSignature["signedPropertyNames"]>[...baseNames, ...extraKeys];
 }
 
 export async function signCommentUpdateForChallengeVerification({
     update,
-    signer
+    signer,
+    log
 }: {
     update: Omit<DecryptedChallengeVerification["commentUpdate"], "signature"> & Record<string, unknown>;
     signer: SignerType;
+    log: Logger;
 }): Promise<CommentUpdateForChallengeVerificationSignature> {
-    const log = Logger("pkc-js:signatures:signCommentUpdateForChallengeVerification");
     // Dynamic signedPropertyNames so challenge-supplied keys (e.g. `reason`, `countryCode`) land in
     // the signature alongside the base picked fields. Verification on the author side reads keys
     // from signature.signedPropertyNames, so extras are signed-and-verified.
-    const extraKeys = Object.keys(update).filter(
-        (k) => !(CommentUpdateForChallengeVerificationSignedPropertyNames as readonly string[]).includes(k) && k !== "signature"
-    );
-    const signedPropertyNames = [
-        ...CommentUpdateForChallengeVerificationSignedPropertyNames,
-        ...extraKeys
-    ] as JsonSignature["signedPropertyNames"];
+    const signedPropertyNames = _withExtraKeysSigned(CommentUpdateForChallengeVerificationSignedPropertyNames, update);
     return <CommentUpdateForChallengeVerificationSignature>await _signJson(signedPropertyNames, update, signer, log);
 }
 
-export async function signVote({ vote, pkc }: { vote: VoteOptionsToSign; pkc: PKC }): Promise<VoteSignature> {
-    const log = Logger("pkc-js:signatures:signVote");
+export async function signVote({ vote, pkc, log }: { vote: VoteOptionsToSign; pkc: PKC; log: Logger }): Promise<VoteSignature> {
     await _validateAuthorAddressBeforeSigning(vote.author, vote.signer, pkc);
     return <VoteSignature>await _signJson(VoteSignedPropertyNames, vote, vote.signer, log);
 }
 
 export async function signCommunityEdit({
     communityEdit,
-    pkc
+    pkc,
+    log
 }: {
     communityEdit: CommunityEditPublicationOptionsToSign;
     pkc: PKC;
+    log: Logger;
 }): Promise<CommunityEditPublicationSignature> {
-    const log = Logger("pkc-js:signatures:signCommunityEdit");
     await _validateAuthorAddressBeforeSigning(communityEdit.author, communityEdit.signer, pkc);
     return <CommunityEditPublicationSignature>(
         await _signJson(CommunityEditPublicationSignedPropertyNames, communityEdit, communityEdit.signer, log)
     );
 }
 
-export async function signCommentEdit({ edit, pkc }: { edit: CommentEditOptionsToSign; pkc: PKC }): Promise<CommentEditSignature> {
-    const log = Logger("pkc-js:signatures:signCommentEdit");
+export async function signCommentEdit({
+    edit,
+    pkc,
+    log
+}: {
+    edit: CommentEditOptionsToSign;
+    pkc: PKC;
+    log: Logger;
+}): Promise<CommentEditSignature> {
     await _validateAuthorAddressBeforeSigning(edit.author, edit.signer, pkc);
     return <CommentEditSignature>(
         await _signJson(<JsonSignature["signedPropertyNames"]>CommentEditSignedPropertyNames, edit, edit.signer, log)
@@ -365,49 +393,53 @@ export async function signCommentEdit({ edit, pkc }: { edit: CommentEditOptionsT
 
 export async function signCommentModeration({
     commentMod,
-    pkc
+    pkc,
+    log
 }: {
     commentMod: CommentModerationOptionsToSign;
     pkc: PKC;
+    log: Logger;
 }): Promise<CommentModerationSignature> {
-    const log = Logger("pkc-js:signatures:signCommentModeration");
     await _validateAuthorAddressBeforeSigning(commentMod.author, commentMod.signer, pkc);
     return <CommentModerationSignature>await _signJson(CommentModerationSignedPropertyNames, commentMod, commentMod.signer, log);
 }
 
 export async function signCommunity({
     community,
-    signer
+    signer,
+    log
 }: {
     community: Omit<CommunityIpfsType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<CommunitySignature> {
-    const log = Logger("pkc-js:signatures:signCommunity");
     return <CommunitySignature>await _signJson(<JsonSignature["signedPropertyNames"]>CommunitySignedPropertyNames, community, signer, log);
 }
 
 export async function signCommunityList({
     communityList,
     signer,
-    pkc
+    pkc,
+    log
 }: {
     communityList: Omit<CommunityListIpfsType, "signature">;
     signer: SignerType;
     pkc: PKC;
+    log: Logger;
 }): Promise<JsonSignature> {
-    const log = Logger("pkc-js:signatures:signCommunityList");
     await _validateAuthorAddressBeforeSigning(communityList.author, signer, pkc);
     return await _signJson(<JsonSignature["signedPropertyNames"]>CommunityListSignedPropertyNames, communityList, signer, log);
 }
 
 export async function signChallengeRequest({
     request,
-    signer
+    signer,
+    log
 }: {
     request: Omit<ChallengeRequestMessageType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<ChallengeRequestMessageSignature> {
-    const log = Logger("pkc-js:signatures:signChallengeRequest");
     return <ChallengeRequestMessageSignature>await _signPubsubMsg({
         signedPropertyNames: <PubsubSignature["signedPropertyNames"]>ChallengeRequestMessageSignedPropertyNames,
         msg: request,
@@ -418,12 +450,13 @@ export async function signChallengeRequest({
 
 export async function signChallengeMessage({
     challengeMessage,
-    signer
+    signer,
+    log
 }: {
     challengeMessage: Omit<ChallengeMessageType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<ChallengeMessageSignature> {
-    const log = Logger("pkc-js:signatures:signChallengeMessage");
     return <ChallengeMessageSignature>await _signPubsubMsg({
         signedPropertyNames: <PubsubSignature["signedPropertyNames"]>ChallengeMessageSignedPropertyNames,
         msg: challengeMessage,
@@ -434,12 +467,13 @@ export async function signChallengeMessage({
 
 export async function signChallengeAnswer({
     challengeAnswer,
-    signer
+    signer,
+    log
 }: {
     challengeAnswer: Omit<ChallengeAnswerMessageType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<ChallengeAnswerMessageSignature> {
-    const log = Logger("pkc-js:signatures:signChallengeAnswer");
     return <ChallengeAnswerMessageSignature>await _signPubsubMsg({
         signedPropertyNames: <PubsubSignature["signedPropertyNames"]>ChallengeAnswerMessageSignedPropertyNames,
         msg: challengeAnswer,
@@ -450,12 +484,13 @@ export async function signChallengeAnswer({
 
 export async function signChallengeVerification({
     challengeVerification,
-    signer
+    signer,
+    log
 }: {
     challengeVerification: Omit<ChallengeVerificationMessageType, "signature">;
     signer: SignerType;
+    log: Logger;
 }): Promise<ChallengeVerificationMessageSignature> {
-    const log = Logger("pkc-js:signatures:signChallengeVerification");
     return <ChallengeVerificationMessageSignature>await _signPubsubMsg({
         signedPropertyNames: <PubsubSignature["signedPropertyNames"]>ChallengeVerificationMessageSignedPropertyNames,
         msg: challengeVerification,
@@ -466,8 +501,14 @@ export async function signChallengeVerification({
 
 // Verify functions
 
+const SIGNATURE_TYPE_ED25519 = "ed25519";
+
 // DO NOT MODIFY THIS FUNCTION, OTHERWISE YOU RISK BREAKING BACKWARD COMPATIBILITY
 const _verifyJsonSignature = async (publicationToBeVerified: PKCRecordToVerify): Promise<boolean> => {
+    // The only scheme there is. Checked, not assumed: bytes verified as Ed25519 under any `type` would make the field
+    // meaningless, and a second scheme could then never be told apart by it (BSIP-2, issue #614). This does not change
+    // what is signed or how, so it does not touch backward compatibility of existing signatures.
+    if (publicationToBeVerified.signature.type !== SIGNATURE_TYPE_ED25519) return false;
     const propsToSign = {};
     for (const propertyName of publicationToBeVerified.signature.signedPropertyNames) {
         //@ts-expect-error
@@ -489,6 +530,7 @@ const _verifyJsonSignature = async (publicationToBeVerified: PKCRecordToVerify):
 };
 // DO NOT MODIFY THIS FUNCTION, OTHERWISE YOU RISK BREAKING BACKWARD COMPATIBILITY
 const _verifyPubsubSignature = async (msg: PubsubMessage): Promise<boolean> => {
+    if (msg.signature.type !== SIGNATURE_TYPE_ED25519) return false; // see _verifyJsonSignature
     const propsToSign = {};
     for (const propertyName of msg.signature.signedPropertyNames) {
         //@ts-expect-error
@@ -508,6 +550,12 @@ const _verifyPublicationSignatureAndAuthor = async ({
 }: {
     publicationJson: PublicationFromDecryptedChallengeRequest;
 }): Promise<ValidationResult> => {
+    // Unknown props are copied onto the instance and the author object is merged into the runtime author of every
+    // reader, for every publication type
+    if (forbiddenKeysOf(publicationJson).length > 0) return { valid: false, reason: messages.ERR_PUBLICATION_INCLUDES_FORBIDDEN_KEY };
+    if (forbiddenKeysOf((<{ author?: unknown }>publicationJson).author).length > 0)
+        return { valid: false, reason: messages.ERR_PUBLICATION_AUTHOR_INCLUDES_FORBIDDEN_KEY };
+
     const signatureValidity = await _verifyJsonSignature(publicationJson);
     if (!signatureValidity) return { valid: false, reason: messages.ERR_SIGNATURE_IS_INVALID };
 
@@ -615,6 +663,11 @@ async function _verifyCrosspost({
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_INCLUDES_RESERVED_FIELD };
     if (crosspost.comment.author && intersection(Object.keys(crosspost.comment.author), AuthorCommentIpfsReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_AUTHOR_INCLUDES_RESERVED_FIELD };
+    // Every level of a chain descends through here, so this covers each embedded record and author
+    if (forbiddenKeysOf(crosspost.comment).length > 0)
+        return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_INCLUDES_FORBIDDEN_KEY };
+    if (forbiddenKeysOf(crosspost.comment.author).length > 0)
+        return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_AUTHOR_INCLUDES_FORBIDDEN_KEY };
 
     // 3. every signable field the embedded record carries must be signed. Must run before the pick
     // in check 4, which would drop an unsigned field from what gets verified while it remains in
@@ -729,6 +782,11 @@ export async function verifyCommentIpfs(opts: {
     if (opts.comment.author && intersection(Object.keys(opts.comment.author), AuthorCommentIpfsReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD };
 
+    // The author object is merged into comment.author on every reader
+    if (forbiddenKeysOf(opts.comment).length > 0) return { valid: false, reason: messages.ERR_COMMENT_IPFS_INCLUDES_FORBIDDEN_KEY };
+    if (forbiddenKeysOf(opts.comment.author).length > 0)
+        return { valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_FORBIDDEN_KEY };
+
     // Must run on the raw record, before the pick below drops unsigned fields from what gets
     // verified. See _isThereUnsignedSignableFieldInRecord. Issue #249.
     if (_isThereUnsignedSignableFieldInRecord(opts.comment))
@@ -758,6 +816,12 @@ export async function verifyCommunityList({ communityList }: { communityList: Co
     if (communityList.author && intersection(Object.keys(communityList.author), AuthorReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_COMMUNITY_LIST_AUTHOR_INCLUDES_RESERVED_FIELD };
 
+    // The runtime list, its author and its entries are built by spreading these records, so a key named like a member of
+    // an object (or starting with _) would become an own member of them: refused like it is on a comment
+    if (forbiddenKeysOf(communityList).length > 0) return { valid: false, reason: messages.ERR_COMMUNITY_LIST_INCLUDES_FORBIDDEN_KEY };
+    if (forbiddenKeysOf(communityList.author).length > 0)
+        return { valid: false, reason: messages.ERR_COMMUNITY_LIST_AUTHOR_INCLUDES_FORBIDDEN_KEY };
+
     // author.address = name || publicKey, so a non-domain name would display another key's address as
     // the author. Comments are vetted by their community; a list has no such gate, so verification is it
     if (communityList.author?.name !== undefined && !isStringDomain(communityList.author.name))
@@ -766,6 +830,8 @@ export async function verifyCommunityList({ communityList }: { communityList: Co
     for (const entry of communityList.communities)
         if (intersection(Object.keys(entry), CommunityListEntryReservedFields).length > 0)
             return { valid: false, reason: messages.ERR_COMMUNITY_LIST_ENTRY_INCLUDES_RESERVED_FIELD };
+        else if (forbiddenKeysOf(entry).length > 0)
+            return { valid: false, reason: messages.ERR_COMMUNITY_LIST_ENTRY_INCLUDES_FORBIDDEN_KEY };
 
     if (!communityListHasNoDuplicateEntryPublicKeys(communityList))
         return { valid: false, reason: messages.ERR_COMMUNITY_LIST_HAS_DUPLICATE_COMMUNITY_PUBLIC_KEY };
@@ -802,7 +868,8 @@ export async function verifyCommunity({
     clientsManager,
     validatePages,
     cacheIfValid,
-    abortSignal
+    abortSignal,
+    log
 }: {
     community: CommunityIpfsType;
     // The resolved IPNS delegation chain [anchor, ..., terminal], the same shape as
@@ -817,8 +884,8 @@ export async function verifyCommunity({
     validatePages: boolean;
     cacheIfValid?: boolean;
     abortSignal?: AbortSignal;
+    log: Logger;
 }): Promise<ValidationResult> {
-    const log = Logger("pkc-js:signatures:verifyCommunity");
     // A caller bug rather than an invalid record, same as the unusable-page throw below.
     if (!Array.isArray(communityIpnsHops) || communityIpnsHops.length === 0)
         throw Error("verifyCommunity needs a non-empty communityIpnsHops to verify a community record against");
@@ -876,12 +943,13 @@ export async function verifyCommunity({
                 parentComment: { cid: undefined, depth: -1, postCid: undefined },
                 validatePages,
                 validateUpdateSignature: false, // no need because we already verified community signature
-                abortSignal
+                abortSignal,
+                log: log
             });
 
             if (!pageValidity.valid) {
                 log.error(
-                    `Community (${communityAddress}) page (${preloadedPageSortName} - ${community.posts.pageCids?.[preloadedPageSortName]}) has an invalid signature due to reason (${pageValidity.reason})`
+                    `verifyCommunity: Community (${communityAddress}) page (${preloadedPageSortName} - ${community.posts.pageCids?.[preloadedPageSortName]}) has an invalid signature due to reason (${pageValidity.reason})`
                 );
                 return { valid: false, reason: messages.ERR_COMMUNITY_POSTS_INVALID };
             }
@@ -934,7 +1002,8 @@ export async function verifyCommentUpdate({
     comment,
     validatePages,
     validateUpdateSignature,
-    abortSignal
+    abortSignal,
+    log
 }: {
     update: CommentUpdateType | CommentUpdateForChallengeVerification | ModQueuePageIpfs["comments"][0]["commentUpdate"];
     resolveAuthorNames: boolean;
@@ -944,13 +1013,19 @@ export async function verifyCommentUpdate({
     validatePages: boolean;
     validateUpdateSignature: boolean;
     abortSignal?: AbortSignal;
+    log: Logger;
 }): Promise<ValidationResult> {
     if (!_allFieldsOfRecordInSignedPropertyNames(update))
         return { valid: false, reason: messages.ERR_COMMENT_UPDATE_RECORD_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
     if (_isThereReservedFieldInRecord(update, CommentUpdateReservedFields))
         return { valid: false, reason: messages.ERR_COMMENT_UPDATE_RECORD_INCLUDES_RESERVED_FIELD };
+    if (forbiddenKeysOf(update).length > 0) return { valid: false, reason: messages.ERR_COMMENT_UPDATE_INCLUDES_FORBIDDEN_KEY };
+    if (forbiddenKeysOf(update.author).length > 0)
+        return { valid: false, reason: messages.ERR_COMMENT_UPDATE_AUTHOR_INCLUDES_FORBIDDEN_KEY };
 
-    const log = Logger("pkc-js:signatures:verifyCommentUpdate");
+    // Checked on its own: a page verifies its updates with validateUpdateSignature: false, and the type would
+    // otherwise only be looked at together with the signature bytes
+    if (update.signature.type !== SIGNATURE_TYPE_ED25519) return { valid: false, reason: messages.ERR_SIGNATURE_IS_INVALID };
 
     if (validateUpdateSignature) {
         const jsonValidation = await _validateSignatureOfPKCRecord(update);
@@ -1019,7 +1094,8 @@ export async function verifyCommentUpdate({
                 // (a page is one level), so its own signature cannot verify. The signature of `update`, which covers the
                 // page byte for byte, is what vouches for it, the way a fetched page's cid does (issue #477).
                 validateUpdateSignature: validateUpdateSignature && !isFlatRepliesPage,
-                abortSignal
+                abortSignal,
+                log: log
             });
             if (!validity.valid) return validity;
         }
@@ -1165,7 +1241,8 @@ export async function verifyPageComment({
     clientsManager,
     validatePages,
     validateUpdateSignature,
-    abortSignal
+    abortSignal,
+    log
 }: {
     pageComment: (PageIpfs | ModQueuePageIpfs)["comments"][0];
     community: CommunityForVerifyingPages;
@@ -1175,6 +1252,7 @@ export async function verifyPageComment({
     validatePages: boolean;
     validateUpdateSignature: boolean;
     abortSignal?: AbortSignal;
+    log: Logger;
 }): Promise<ValidationResult> {
     // we need to account for multiple cases:
     // when we're verifying a page from a community.posts, that means there's no parent comment cid or any of its props
@@ -1249,7 +1327,8 @@ export async function verifyPageComment({
         },
         validatePages,
         validateUpdateSignature,
-        abortSignal
+        abortSignal,
+        log: log
     });
     if (!commentUpdateSignatureValidity.valid) return commentUpdateSignatureValidity;
 
@@ -1267,7 +1346,8 @@ export async function verifyPage({
     validatePages,
 
     validateUpdateSignature,
-    abortSignal
+    abortSignal,
+    log
 }: {
     pageCid: string | undefined;
     pageSortName: string | undefined;
@@ -1279,6 +1359,7 @@ export async function verifyPage({
     validatePages: boolean;
     validateUpdateSignature: boolean;
     abortSignal?: AbortSignal;
+    log: Logger;
 }): Promise<ValidationResult> {
     const cacheKey =
         pageCid &&
@@ -1294,7 +1375,8 @@ export async function verifyPage({
             parentComment,
             validatePages,
             validateUpdateSignature,
-            abortSignal
+            abortSignal,
+            log: log
         });
         if (!verifyRes.valid) return verifyRes;
     }
@@ -1313,7 +1395,8 @@ export async function verifyModQueuePage({
     validatePages,
 
     validateUpdateSignature,
-    abortSignal
+    abortSignal,
+    log
 }: {
     pageCid: string | undefined;
     page: ModQueuePageIpfs;
@@ -1323,6 +1406,7 @@ export async function verifyModQueuePage({
     validatePages: boolean;
     validateUpdateSignature: boolean;
     abortSignal?: AbortSignal;
+    log: Logger;
 }): Promise<ValidationResult> {
     const cacheKey = pageCid && sha256(pageCid + community.publicKey + community.name + validatePages + validateUpdateSignature);
     if (cacheKey) if (clientsManager._pkc._memCaches.pageVerificationCache.get(cacheKey)) return { valid: true };
@@ -1336,7 +1420,8 @@ export async function verifyModQueuePage({
             parentComment: undefined,
             validatePages,
             validateUpdateSignature,
-            abortSignal
+            abortSignal,
+            log: log
         });
         if (!verifyRes.valid) return verifyRes;
     }

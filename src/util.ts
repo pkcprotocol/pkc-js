@@ -1,4 +1,5 @@
 import { messages } from "./errors.js";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import { PKCError } from "./pkc-error.js";
 import type { CommunityIpfsType } from "./community/types.js";
 //@ts-expect-error
@@ -18,7 +19,6 @@ import type {
     FilesRmOptions,
     FilesStatOptions,
     FilesStatResult,
-    FilesWriteOptions,
     RoutingProvideOptions
 } from "kubo-rpc-client";
 import type {
@@ -40,11 +40,10 @@ import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 import { sha256 } from "js-sha256";
 import { base32 } from "multiformats/bases/base32";
 import { PKC } from "./pkc/pkc.js";
-import Logger from "./logger.js";
 import retry from "retry";
 import { peerIdFromString } from "@libp2p/peer-id";
-// ipns / ipns/validator / blockstore-core / ipfs-unixfs-importer are dynamic-imported inside the async
-// functions that use them (IPNS-record read/validate + CID-size helpers) so these externals stay off
+// ipns / ipns/validator are dynamic-imported inside the async
+// functions that use them (IPNS-record read/validate) so these externals stay off
 // the eager import path — an RPC-only consumer never resolves them at import time.
 import type { IPNSRecord } from "ipns";
 import { findUpdatingCommunity } from "./pkc/tracked-instance-registry-util.js";
@@ -583,6 +582,11 @@ export function deepMergeRuntimeFields(target: any, source: any): void {
     if (!source || typeof source !== "object") return;
     if (!target || typeof target !== "object") return;
     for (const key of Object.keys(source)) {
+        // runtimeFields come from the RPC server: a key that reaches the prototype machinery (an own "__proto__" from
+        // JSON.parse) would recurse into Object.prototype or a class prototype and overwrite members of every instance
+        if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+        // a runtime field is data: it never names an underscore member, and never replaces a method (own or inherited)
+        if (key.startsWith("_") || typeof target[key] === "function") continue;
         if (Array.isArray(source[key]) && Array.isArray(target?.[key])) {
             for (let i = 0; i < source[key].length; i++) {
                 if (i < target[key].length) deepMergeRuntimeFields(target[key][i], source[key][i]);
@@ -1072,81 +1076,6 @@ export async function retryKuboIpfsAdd({
     });
 }
 
-type KuboFilesWriteParameters = Parameters<PKC["clients"]["kuboRpcClients"][string]["_client"]["files"]["write"]>;
-
-// The error kubo returns for a flush:false MFS operation once its global unflushed-operation counter
-// (Internal.MFSNoFlushLimit, 256 by default) is full: "reached limit of N unflushed MFS operations"
-export function isMfsUnflushedLimitError(error: unknown): boolean {
-    return error instanceof Error && error.message.includes("unflushed MFS operations");
-}
-
-export async function writeKuboFilesWithTimeout({
-    ipfsClient: kuboRpcClient,
-    log,
-    path,
-    content,
-    inputNumOfRetries,
-    options,
-    timeoutMs
-}: {
-    ipfsClient: Pick<PKC["clients"]["kuboRpcClients"][string]["_client"], "files">;
-    log: Logger;
-    path: KuboFilesWriteParameters[0];
-    content: KuboFilesWriteParameters[1];
-    inputNumOfRetries?: number;
-    options?: FilesWriteOptions;
-    timeoutMs?: number;
-}): Promise<void> {
-    const numOfRetries = inputNumOfRetries ?? 3;
-    // 60s, not the 15s this used to be. Since kubo 0.43.0 a repo GC and in-flight MFS writes hold
-    // each other off, so a write can legitimately pause for the length of a GC and then succeed —
-    // the changelog calls this out explicitly. A 15s budget turns that ordinary contention into a
-    // failed sync.
-    const timeoutMilliseconds = timeoutMs ?? 60_000;
-
-    // kubo 0.43.0 honors `timeout` on files.write, so hand the daemon the same budget: it aborts the
-    // op server-side and releases the MFS lock, where a bare client-side abort would leave the write
-    // running under the lock. pTimeout stays as the backstop for a daemon that never answers at all,
-    // with enough slack that the server's own (more informative) error normally wins the race.
-    let writeOptions: FilesWriteOptions = { timeout: timeoutMilliseconds, ...options };
-    const write = () =>
-        pTimeout(kuboRpcClient.files.write(path, content, writeOptions), {
-            milliseconds: timeoutMilliseconds + 5_000,
-            message: `Timed out writing to MFS path ${path} after ${timeoutMilliseconds + 5_000}ms`
-        });
-
-    return new Promise((resolve, reject) => {
-        const operation = retry.operation({
-            retries: numOfRetries,
-            factor: 2,
-            minTimeout: 2000
-        });
-
-        operation.attempt(async (currentAttempt) => {
-            try {
-                try {
-                    await write();
-                } catch (error) {
-                    // Kubo counts flush:false operations globally (Internal.MFSNoFlushLimit) and refuses
-                    // the next one past the limit instead of flushing. Any flushing operation resets the
-                    // counter, so the write the daemon just refused goes through as a self-flushing one.
-                    if (writeOptions.flush !== false || !isMfsUnflushedLimitError(error)) throw error;
-                    log(`Kubo reached its unflushed MFS operation limit, writing ${path} with flush:true instead`);
-                    writeOptions = { ...writeOptions, flush: true };
-                    await write();
-                }
-                resolve();
-            } catch (error) {
-                log.error(`Failed attempt ${currentAttempt}/${numOfRetries + 1} to write content to MFS path ${path}:`, error);
-
-                if (operation.retry(error as Error)) return;
-
-                reject(operation.mainError() || error);
-            }
-        });
-    });
-}
-
 export async function removeBlocksFromKuboNode({
     ipfsClient: kuboRpcClient,
     log,
@@ -1197,11 +1126,10 @@ export async function removeMfsFilesSafely({
 }: {
     kuboRpcClient: PKC["clients"]["kuboRpcClients"][string];
     paths: string[];
-    log?: Logger;
+    log: Logger;
     inputNumOfRetries?: number;
     rmOptions?: FilesRmOptions;
 }) {
-    const logger = log ?? Logger("pkc-js:util:removeMfsFilesSafely");
     const numOfRetries = inputNumOfRetries ?? 3;
 
     return new Promise<void>((resolve, reject) => {
@@ -1231,7 +1159,10 @@ export async function removeMfsFilesSafely({
 
                 resolve();
             } catch (error) {
-                logger.error(`Failed attempt ${currentAttempt}/${numOfRetries + 1} to remove MFS paths ${paths.join(", ")}:`, error);
+                log.error(
+                    `removeMfsFilesSafely: Failed attempt ${currentAttempt}/${numOfRetries + 1} to remove MFS paths ${paths.join(", ")}:`,
+                    error
+                );
 
                 if (operation.retry(error as Error)) return;
 
@@ -1256,10 +1187,9 @@ export async function statMfsPathSafely({
     kuboRpcClient: PKC["clients"]["kuboRpcClients"][string];
     path: string;
     statOptions?: FilesStatOptions;
-    log?: Logger;
+    log: Logger;
     inputNumOfRetries?: number;
 }): Promise<FilesStatResult> {
-    const logger = log ?? Logger("pkc-js:util:statMfsPathSafely");
     const numOfRetries = inputNumOfRetries ?? 3;
 
     return new Promise<FilesStatResult>((resolve, reject) => {
@@ -1278,7 +1208,7 @@ export async function statMfsPathSafely({
                     reject(error);
                     return;
                 }
-                logger.error(`Failed attempt ${currentAttempt}/${numOfRetries + 1} to stat MFS path ${path}:`, error);
+                log.error(`statMfsPathSafely: Failed attempt ${currentAttempt}/${numOfRetries + 1} to stat MFS path ${path}:`, error);
                 if (operation.retry(error as Error)) return;
                 reject(operation.mainError() || error);
             }
@@ -1442,6 +1372,9 @@ export async function fetchAndValidateIpnsRecordFromGateway(
         // Don't remap aborts: a cancelled fetch is not a chain-validation failure, and remapping it
         // would misclassify parent-driven aborts and break their abort logic.
         if (isAbortError(e)) throw e;
+        // An abort with a reason string makes fetch reject with that string itself, which is no AbortError.
+        // The gateway fetchers abort that way, so the signal is what tells an abort from a failed fetch
+        throwIfAbortSignalAborted(opts?.abortSignal);
         if (e instanceof PKCError) throw e;
         throw new PKCError("ERR_GATEWAY_IPNS_RECORD_CHAIN_INVALID", {
             reason: "Failed to fetch the raw IPNS record from the gateway",
@@ -1491,92 +1424,13 @@ export async function fetchAndValidateIpnsRecordFromGateway(
     }
 }
 
-const textEncoder = new TextEncoder();
-
-// What `ipfs add` reports as the size of a file of `byteLength` bytes under pkc-js's add options (CIDv0, no raw
-// leaves, 256 KiB fixed chunks, balanced layout, 174 links per node): the cumulative DAG size, which depends only on
-// the length. Computed from the dag-pb and UnixFS protobuf encodings instead of importing and hashing, so the page
-// generator can size every comment and page synchronously (issue #351). Pinned to the importer by
-// test/node/util/unixfs-dag-size.test.ts across every encoding boundary.
-const UNIXFS_CHUNK_BYTES = 262144;
-const UNIXFS_MAX_LINKS_PER_NODE = 174;
-const CIDV0_MULTIHASH_BYTES = 34; // sha2-256 multihash: 2 header bytes + 32 digest bytes
-const UNIXFS_TYPE_FILE_FIELD_BYTES = 2; // field 1 varint, value 2 (File)
-
-function protobufVarintBytes(value: number): number {
-    let bytes = 1;
-    while (value >= 0x80) {
-        value = Math.floor(value / 0x80);
-        bytes++;
-    }
-    return bytes;
-}
-
-// A length-delimited field: 1 tag byte + the length varint + the payload
-const protobufBytesFieldBytes = (payloadLength: number): number => 1 + protobufVarintBytes(payloadLength) + payloadLength;
-// A varint field: 1 tag byte + the varint
-const protobufVarintFieldBytes = (value: number): number => 1 + protobufVarintBytes(value);
-
-// A leaf holding one chunk: dag-pb { Data: UnixFS { Type: File, Data: chunk, filesize } }; an empty file skips Data
-function unixFsLeafBytes(chunkLength: number): number {
-    const unixfs =
-        UNIXFS_TYPE_FILE_FIELD_BYTES + (chunkLength > 0 ? protobufBytesFieldBytes(chunkLength) : 0) + protobufVarintFieldBytes(chunkLength);
-    return protobufBytesFieldBytes(unixfs);
-}
-
-type UnixFsDagNode = { dagBytes: number; fileBytes: number };
-
-// A parent over up to 174 children: one dag-pb Link per child (CIDv0 hash, empty name, Tsize = the child's DAG size)
-// plus UnixFS { Type: File, filesize, blocksizes[] } (blocksizes are not packed)
-function unixFsParentNode(children: UnixFsDagNode[]): UnixFsDagNode {
-    let links = 0;
-    let unixfs = UNIXFS_TYPE_FILE_FIELD_BYTES;
-    let fileBytes = 0;
-    let childrenDagBytes = 0;
-    for (const child of children) {
-        const link = protobufBytesFieldBytes(CIDV0_MULTIHASH_BYTES) + protobufBytesFieldBytes(0) + protobufVarintFieldBytes(child.dagBytes);
-        links += protobufBytesFieldBytes(link);
-        unixfs += protobufVarintFieldBytes(child.fileBytes);
-        fileBytes += child.fileBytes;
-        childrenDagBytes += child.dagBytes;
-    }
-    unixfs += protobufVarintFieldBytes(fileBytes);
-    return { dagBytes: links + protobufBytesFieldBytes(unixfs) + childrenDagBytes, fileBytes };
-}
-
-export function calculateUnixFsDagSizeCidV0(byteLength: number): number {
-    if (!Number.isInteger(byteLength) || byteLength < 0) throw new Error(`Invalid byte length ${byteLength}`);
-    const chunkCount = Math.max(1, Math.ceil(byteLength / UNIXFS_CHUNK_BYTES));
-    if (chunkCount === 1) return unixFsLeafBytes(byteLength); // a single chunk is the file itself (reduceSingleLeafToSelf)
-    let level: UnixFsDagNode[] = new Array(chunkCount);
-    for (let i = 0; i < chunkCount; i++) {
-        const chunkLength = i < chunkCount - 1 ? UNIXFS_CHUNK_BYTES : byteLength - UNIXFS_CHUNK_BYTES * (chunkCount - 1);
-        level[i] = { dagBytes: unixFsLeafBytes(chunkLength), fileBytes: chunkLength };
-    }
-    while (level.length > 1) {
-        const parents: UnixFsDagNode[] = [];
-        for (let i = 0; i < level.length; i += UNIXFS_MAX_LINKS_PER_NODE)
-            parents.push(unixFsParentNode(level.slice(i, i + UNIXFS_MAX_LINKS_PER_NODE)));
-        level = parents;
-    }
-    return level[0].dagBytes;
-}
-
-// Sync twin of calculateStringSizeSameAsIpfsAddCidV0: the same number, from the UTF-8 byte length alone
-export function calculateStringSizeSameAsIpfsAddCidV0Sync(content: string): number {
-    return calculateUnixFsDagSizeCidV0(Buffer.byteLength(content, "utf8"));
-}
-
-export async function calculateStringSizeSameAsIpfsAddCidV0(content: string): Promise<number> {
-    const { MemoryBlockstore } = await import("blockstore-core");
-    const { importFile } = await import("ipfs-unixfs-importer");
-    const blockstore = new MemoryBlockstore();
-    const entry = await importFile({ path: "content.json", content: textEncoder.encode(content) }, blockstore, {
-        cidVersion: 0,
-        rawLeaves: false,
-        wrapWithDirectory: false
-    });
-    return Number(entry.size);
+// The size of a record as every size limit in the protocol counts it: its UTF-8 bytes, which is what a reader
+// downloads and what every loader caps (`cat({ length })`, a gateway body). Not the UnixFS DAG size `ipfs add`
+// reports, which adds the chunking overhead and which only this implementation could compute (issue #485).
+const utf8Encoder = new TextEncoder();
+export function utf8ByteLength(content: string): number {
+    // Buffer does not exist in a browser, where this runs for CommunityList records
+    return typeof Buffer !== "undefined" ? Buffer.byteLength(content, "utf8") : utf8Encoder.encode(content).length;
 }
 
 export type NetworkErrorDetails = {

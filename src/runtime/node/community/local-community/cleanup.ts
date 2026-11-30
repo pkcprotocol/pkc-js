@@ -1,11 +1,12 @@
 import pLimit from "p-limit";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 import retry from "retry";
-import Logger from "../../../../logger.js";
 import { genToArray, removeMfsFilesSafely, statMfsPathSafely } from "../../../../util.js";
 import type { DbRepliesSortEntry } from "../../../../publications/comment/types.js";
 import type { PurgedCommentTableRows } from "../db-handler-types.js";
 import type { LocalCommunity } from "../local-community.js";
 import { calculateLocalMfsPathForCommentUpdate } from "./comment-updates.js";
+import { noteUnconfirmedRemovalsFromBuckets, rememberPostUpdatesBucketsOfPaths, statBucketsOfPaths } from "./post-updates-bucket.js";
 
 // pin.ls probe with the same retry policy as statMfsPathSafely (3 retries, 1s/2s/4s backoff). It
 // does not distinguish transient errors (`fetch failed`, ECONNRESET, ETIMEDOUT...) from deterministic
@@ -50,7 +51,7 @@ async function _pinLsWithRetries({
 const REPIN_COMMENTS_BATCH_SIZE = 1000;
 
 export async function repinCommentsIPFSIfNeeded(community: LocalCommunity) {
-    const log = Logger("pkc-js:local-community:start:_repinCommentsIPFSIfNeeded");
+    const log = community._log;
     const latestCommentCid = community._dbHandler.queryLatestCommentCid(); // latest comment ordered by id
     if (!latestCommentCid) return;
     const kuboRpcOrHelia = community._clientsManager.getDefaultKuboRpcClient();
@@ -63,14 +64,17 @@ export async function repinCommentsIPFSIfNeeded(community: LocalCommunity) {
         if (!(<Error>e).message.includes("is not pinned")) throw e;
     }
 
-    log("The latest comment is not pinned in the ipfs node, pkc-js will repin all existing comment ipfs for community", community.address);
+    log(
+        "_repinCommentsIPFSIfNeeded: The latest comment is not pinned in the ipfs node, pkc-js will repin all existing comment ipfs for community",
+        community.address
+    );
 
     // Ascending rowid, a batch at a time, each one pinned and dropped before the next is read (we assume all
     // comments are unpinned if the latest comment is not pinned). The order matters as much as the batching:
     // the latest comment is the last row of the last batch, and the pin.ls probe above takes it as standing
     // for the whole board, so a walk that fails partway must leave it unpinned or the next start would read
     // the board as pinned and never retry. A failure here rejects before the batch holding it is even read.
-    const addLog = Logger("pkc-js:local-community:start:_repinCommentsIPFSIfNeeded:_addCommentRowToIPFS");
+    const addLog = community._log;
     const limit = pLimit(50);
     let commentsWalked = 0;
     let commentsPinned = 0;
@@ -126,7 +130,7 @@ export async function unpinStaleCids(
     // which conservatively keeps the flag armed for the next publish cycle.
     options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number } = {}
 ) {
-    const log = Logger("pkc-js:local-community:sync:unpinStaleCids");
+    const log = community._log;
 
     if (community._cidsToUnPin.size > 0) {
         const sizeBefore = community._cidsToUnPin.size;
@@ -154,7 +158,7 @@ export async function unpinStaleCids(
         );
         if (cidsToUnpinNow.length === 0) {
             log.trace(
-                `All ${sizeBefore} stale cids of community (${community.address}) are within their unpin grace period, keeping them pinned for now`
+                `unpinStaleCids: All ${sizeBefore} stale cids of community (${community.address}) are within their unpin grace period, keeping them pinned for now`
             );
             return;
         }
@@ -177,7 +181,7 @@ export async function unpinStaleCids(
                             community._cidsToUnPin.delete(cid);
                             firstSeenAtMs.delete(cid);
                         } else {
-                            log.trace("Failed to unpin cid", cid, "on community", community.address, "due to error", error);
+                            log.trace("unpinStaleCids: Failed to unpin cid", cid, "on community", community.address, "due to error", error);
                         }
                     }
                 })
@@ -197,16 +201,20 @@ export async function unpinStaleCids(
             if (cycleObservedPurge) communitiesWithPendingPurgeFlush.delete(community);
         }
 
-        log.trace(`unpinned ${sizeBefore - community._cidsToUnPin.size} stale cids from ipfs node for community (${community.address})`);
+        log.trace(
+            `unpinStaleCids: unpinned ${sizeBefore - community._cidsToUnPin.size} stale cids from ipfs node for community (${community.address})`
+        );
     }
 }
 
 export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { numOfRetries?: number }): Promise<string[]> {
-    const log = Logger("pkc-js:local-community:sync:_rmUnneededMfsPaths");
+    const log = community._log;
 
     if (community._mfsPathsToRemove.size > 0) {
         const toDeleteMfsPaths = Array.from(community._mfsPathsToRemove.values());
         const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+        for (const watcher of community._mfsPathRemovalWatchers) for (const path of toDeleteMfsPaths) watcher.add(path);
+        const bucketsBefore = await statBucketsOfPaths({ community, mfsPaths: toDeleteMfsPaths });
         try {
             await removeMfsFilesSafely({
                 kuboRpcClient: kuboRpc,
@@ -215,6 +223,7 @@ export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { num
                 inputNumOfRetries: opts?.numOfRetries
             });
             toDeleteMfsPaths.forEach((path) => community._mfsPathsToRemove.delete(path));
+            await rememberPostUpdatesBucketsOfPaths({ community, mfsPaths: toDeleteMfsPaths, before: bucketsBefore });
             return toDeleteMfsPaths;
         } catch (e) {
             const error = <Error>e;
@@ -222,9 +231,12 @@ export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { num
                 // An absent path is already removed, so dequeue it like a successful rm. Left queued, the
                 // publish cycle's per-pass drain would retry it forever (issue #420)
                 toDeleteMfsPaths.forEach((path) => community._mfsPathsToRemove.delete(path));
+                await rememberPostUpdatesBucketsOfPaths({ community, mfsPaths: toDeleteMfsPaths, before: bucketsBefore });
                 return toDeleteMfsPaths;
             } else {
-                log.error("Failed to remove paths from MFS", toDeleteMfsPaths, e);
+                log.error("_rmUnneededMfsPaths: Failed to remove paths from MFS", toDeleteMfsPaths, e);
+                // The daemon may have applied what the client reports as failed
+                noteUnconfirmedRemovalsFromBuckets({ community, mfsPaths: toDeleteMfsPaths });
                 throw error;
             }
         }
@@ -232,7 +244,7 @@ export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { num
 }
 
 export async function repinCommentUpdateIfNeeded(community: LocalCommunity) {
-    const log = Logger("pkc-js:start:_repinCommentUpdateIfNeeded");
+    const log = community._log;
 
     // iterating on all comment updates is not efficient, we should figure out a better way
     // Most of the time we run this function, the comment updates are already written to ipfs rpeo
@@ -248,7 +260,7 @@ export async function repinCommentUpdateIfNeeded(community: LocalCommunity) {
     // community has no comment updates, we can return
     if (!community.lastCommentCid) return;
 
-    log(`CommentUpdate directory`, community.address, "will republish all comment updates");
+    log(`_repinCommentUpdateIfNeeded: CommentUpdate directory`, community.address, "will republish all comment updates");
 
     community._dbHandler.forceUpdateOnAllComments(); // pkc-js will recalculate and publish all comment updates
 }
@@ -270,21 +282,86 @@ const MIN_MS_BETWEEN_GC = 60 * 60 * 1000;
 
 // repo.gc and repo.stat are whole-daemon operations, but cleanUpIpfsRepoIfDue runs once per community
 // sync — a node hosting dozens of communities calls it dozens of times per interval against a single
-// shared daemon. Both pieces of state are therefore keyed by Kubo RPC URL, not by community: the
-// timestamp so the interval floor is per-daemon, and the in-flight promise so concurrent callers join
-// one GC run instead of each starting their own.
-const lastGcFinishedAtByKuboUrl = new Map<string, number>();
+// shared daemon. The state is therefore keyed by Kubo RPC URL, not by community: the timestamp so the
+// interval floor is per-daemon, and the in-flight promise so concurrent callers join one GC run
+// instead of each starting their own.
+//
+// The timestamp is when the current interval started: the last sweep, or the first time this data
+// path met the daemon. It lives in the PKC's storage (<dataPath>/storage.db), so the schedule belongs
+// to the data path and not to the process. Kept in memory only, every new process swept in its first
+// sync: a daemon restarted more often than hourly swept on every start, and each test file (its own
+// process) swept the shared test daemon two seconds in, about 180 sweeps per suite run, one of which
+// deleted another test's block every time the two files happened to start together. The first meeting
+// starts an interval instead of sweeping, which also keeps a PKC without a data path (storage in
+// memory) from sweeping on every start. The in-memory copy only saves the storage read while it is
+// fresh.
+const intervalStartedAtByKuboUrl = new Map<string, number>();
 const inFlightGcByKuboUrl = new Map<string, Promise<void>>();
 
+const gcIntervalStorageKey = (kuboUrl: string) => `repoGcIntervalStartedAt:${kuboUrl}`;
+
 // Exported for tests: module state outlives a single community, so a suite that asserts on the
-// interval floor has to be able to clear it between cases.
+// interval floor has to be able to clear it between cases. Clears what a new process would start
+// without, not what is stored.
 export function _resetRepoGcSchedulingState() {
-    lastGcFinishedAtByKuboUrl.clear();
+    intervalStartedAtByKuboUrl.clear();
     inFlightGcByKuboUrl.clear();
 }
 
+// The schedule must not take the publish loop down with it: a storage failure costs the sharing
+// between processes, and this process goes on with what it has in memory.
+async function _readStoredGcIntervalStart({
+    community,
+    kuboUrl,
+    log
+}: {
+    community: LocalCommunity;
+    kuboUrl: string;
+    log: Logger;
+}): Promise<number | undefined> {
+    try {
+        const stored: unknown = await community._pkc._storage.getItem(gcIntervalStorageKey(kuboUrl));
+        return typeof stored === "number" ? stored : undefined;
+    } catch (e) {
+        log.error("_readStoredGcIntervalStart: Failed to read when the GC interval of the kubo node", kuboUrl, "started", e);
+        return undefined;
+    }
+}
+
+async function _startGcInterval({ community, kuboUrl, log }: { community: LocalCommunity; kuboUrl: string; log: Logger }): Promise<void> {
+    const now = Date.now();
+    intervalStartedAtByKuboUrl.set(kuboUrl, now);
+    try {
+        await community._pkc._storage.setItem(gcIntervalStorageKey(kuboUrl), now);
+    } catch (e) {
+        log.error("_startGcInterval: Failed to store when the GC interval of the kubo node", kuboUrl, "started", e);
+    }
+}
+
+// Whether a sweep is due. Starts the interval when there is none (or when it starts in the future, a
+// clock that was set back), which is not due.
+async function _isRepoGcDue({ community, kuboUrl, log }: { community: LocalCommunity; kuboUrl: string; log: Logger }): Promise<boolean> {
+    const isRunning = (startedAt: number | undefined): startedAt is number =>
+        typeof startedAt === "number" && startedAt <= Date.now() && Date.now() - startedAt < MIN_MS_BETWEEN_GC;
+
+    const inMemory = intervalStartedAtByKuboUrl.get(kuboUrl);
+    if (isRunning(inMemory)) return false;
+
+    // another process on this data path may have swept since
+    const stored = await _readStoredGcIntervalStart({ community, kuboUrl, log });
+    const startedAt = typeof stored === "number" && typeof inMemory === "number" ? Math.max(stored, inMemory) : stored ?? inMemory;
+    if (isRunning(startedAt)) {
+        intervalStartedAtByKuboUrl.set(kuboUrl, startedAt);
+        return false;
+    }
+    if (typeof startedAt === "number" && startedAt <= Date.now()) return true;
+
+    await _startGcInterval({ community, kuboUrl, log });
+    return false;
+}
+
 export async function cleanUpIpfsRepoIfDue(community: LocalCommunity, force = false): Promise<void> {
-    const log = Logger("pkc-js:local-community:syncIpnsWithDb:_cleanUpIpfsRepoIfDue");
+    const log = community._log;
     const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
     const kuboUrl = String(kuboRpc.url);
 
@@ -314,7 +391,7 @@ async function _readRepoSizeSafely({
     try {
         return (await kuboRpc._client.repo.stat({ searchParams: new URLSearchParams({ "size-only": "true" }) })).repoSize;
     } catch (e) {
-        log.trace("Failed to read repo size from the kubo node", kuboUrl, e);
+        log.trace("_cleanUpIpfsRepoIfDue: Failed to read repo size from the kubo node", kuboUrl, e);
         return undefined;
     }
 }
@@ -354,10 +431,7 @@ async function _runRepoGcIfDue({
 }): Promise<void> {
     const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
 
-    if (!force) {
-        const lastGcFinishedAt = lastGcFinishedAtByKuboUrl.get(kuboUrl);
-        if (typeof lastGcFinishedAt === "number" && Date.now() - lastGcFinishedAt < MIN_MS_BETWEEN_GC) return;
-    }
+    if (!force && !(await _isRepoGcDue({ community, kuboUrl, log }))) return;
 
     // Read purely for the before/after line at the end, so a failure here must not skip the sweep.
     const repoSizeBefore = await _readRepoSizeSafely({ kuboRpc, kuboUrl, log });
@@ -366,15 +440,15 @@ async function _runRepoGcIfDue({
     try {
         for await (const res of kuboRpc._client.repo.gc({ quiet: true })) {
             if (res.cid) gcCids++;
-            else log.error("Failed to GC ipfs repo due to error", res.err);
+            else log.error("_cleanUpIpfsRepoIfDue: Failed to GC ipfs repo due to error", res.err);
         }
     } catch (e) {
-        log.error("Failed to GC ipfs repo due to error", e);
+        log.error("_cleanUpIpfsRepoIfDue: Failed to GC ipfs repo due to error", e);
         return;
     } finally {
         // Stamped on failure too: a daemon that can't GC is a daemon we should back off from, not
         // one to retry against every 20s sync for the rest of its life.
-        lastGcFinishedAtByKuboUrl.set(kuboUrl, Date.now());
+        await _startGcInterval({ community, kuboUrl, log });
     }
 
     // How much a GC actually reclaims is the open question on pkc-js#225: the affected node had
@@ -382,7 +456,7 @@ async function _runRepoGcIfDue({
     const repoSizeAfter = await _readRepoSizeSafely({ kuboRpc, kuboUrl, log });
 
     log(
-        "GC cleaned",
+        "_cleanUpIpfsRepoIfDue: GC cleaned",
         gcCids,
         "cids out of the IPFS node",
         kuboUrl,
@@ -427,12 +501,16 @@ export function addAllCidsUnderPurgedCommentToBeRemoved(
 export async function purgeDisapprovedCommentsOlderThan(community: LocalCommunity) {
     if (typeof community.settings?.purgeDisapprovedCommentsOlderThan !== "number") return;
 
-    const log = Logger("pkc-js:local-community:_purgeDisapprovedCommentsOlderThan");
+    const log = community._log;
     const purgedComments = community._dbHandler.purgeDisapprovedCommentsOlderThan(community.settings.purgeDisapprovedCommentsOlderThan);
 
     if (!purgedComments || purgedComments.length === 0) return;
 
-    log("Purged disapproved comments", purgedComments, "because retention time has passed and it's time to purge them from DB and pages");
+    log(
+        "_purgeDisapprovedCommentsOlderThan: Purged disapproved comments",
+        purgedComments,
+        "because retention time has passed and it's time to purge them from DB and pages"
+    );
 
     // need to clear out any commentUpdate.postUpdatesBucket
     // need to clear out any comment.cid
