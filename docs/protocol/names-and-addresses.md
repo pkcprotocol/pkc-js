@@ -187,17 +187,16 @@ If an RPC server has no resolvers configured, any request with a domain name wil
 
 Every publication carries the community it was signed for: `communityPublicKey` (required; publish validation rejects
 any other key) and `communityName` (required when the community has a name, `ERR_PUBLICATION_MISSING_COMMUNITY_NAME`;
-it must equal the community's address, exactly: publish validation does not accept a `.eth`/`.bso` alias). Both fields
-are signed, so they never change once a comment is stored, even when the owner later changes the community's name. The
-page rule below is looser than publish validation on purpose: it also accepts the alias, because a stored comment may
-have been signed under it.
+it must equal the community's address, exactly). Both fields are signed, so they never change once a comment is
+stored, even when the owner later changes the community's name. The page rule below compares the name the same way,
+as an exact string.
 
 A name is part of the community's identity. Which stored comments a community still publishes is decided by the
 **community identity rule** (issue [#401](https://github.com/pkcprotocol/pkc-js/issues/401)), which is exactly what
 client page verification (`verifyPageComment`) accepts, so a community never publishes a comment clients reject and never
 hides one they accept:
 
--   **The community has a name `C`:** a comment whose `communityName` is set must carry `C` or its `.eth`/`.bso` alias.
+-   **The community has a name `C`:** a comment whose `communityName` is set must carry exactly `C`.
     A comment without a name passes, and its key is not checked (clients tolerate a rotated key on a named community).
 -   **The community has no name:** a comment whose `communityPublicKey` is set must carry the community's key. A
     comment without a key passes (migrated pre-v37 domain rows have none). The name is not checked.
@@ -212,7 +211,7 @@ What happens to comments published before an address change:
 | Address change                    | Comments signed before it  | Published after it                                                                                          |
 | --------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | key only → `C` (a name added)     | key, no name               | yes: they claim no name, and clients accept them ([#413](https://github.com/pkcprotocol/pkc-js/issues/413)) |
-| `a.eth` → `a.bso`                 | named `a.eth`              | yes, the alias matches                                                                                      |
+| `a.eth` → `a.bso`                 | named `a.eth`              | **no**, `a.eth` is a different name ([#636](https://github.com/pkcprotocol/pkc-js/issues/636)); see below    |
 | `N` → `M` (a different name)      | named `N`                  | **no**, they belong to the identity `N`                                                                     |
 | `N` → `M`                         | key, no name               | yes                                                                                                         |
 | `N` → key only (the name dropped) | named `N`                  | yes: a community without a name does not check names, so clients still accept them                          |
@@ -277,7 +276,7 @@ happens to a newer record that drops or changes the name depends on what the loa
 
 The error is retriable (`details.retriableError: true`) because the record is genuine, only not the community the
 caller asked for. Its details carry `requestedName`, `recordName`, `communityPublicKey` and `recordUpdatedAt`. A name
-and its `.eth`/`.bso` alias count as the same name. A publication addressed to a name whose community record no longer
+is the same name only as the same string: `x.eth` is not `x.bso`. A publication addressed to a name whose community record no longer
 claims it fails `publish()` with the same error.
 
 Loaders by key and by name share one internal updating instance, matched by public key or name. That instance only
@@ -287,25 +286,43 @@ record signed by a different key than the one resolved is still the fatal
 `ERR_THE_COMMUNITY_IPNS_RECORD_POINTS_TO_DIFFERENT_ADDRESS_THAN_WE_EXPECTED` for everyone. Over RPC the server's
 instance for the subscription does the check, so only that subscription receives the error.
 
-## Equivalent names in identity lists
+## Names are exact strings
 
-The community owner types names into `exclude.names`, `roles` keys and the whitelist/blacklist challenge
-`addresses`. An author's published `author.name` matches such an entry when the two are the same name according to
-`areEquivalentNames` (`src/domain-util.ts`), not only when the strings are equal (issue
-[#424](https://github.com/pkcprotocol/pkc-js/issues/424)):
+Two names are the same name only when they are the same string. pkc-js knows no TLD and folds no letter case (issue
+[#636](https://github.com/pkcprotocol/pkc-js/issues/636)). That holds everywhere a name is compared: identity lists,
+the community identity rule for pages, a loader's check of the name a record claims, the tracking of updating and
+started communities, name proofs, and the lookup of a local community.
 
--   **`.eth` and `.bso` names** are compared after lowercasing both and turning `.bso` into `.eth`. `.bso` is the
-    protocol's spelling of an ENS `.eth` name, and ENS names are case-insensitive, so `bot.eth`, `bot.bso`, `Bot.bso` and
-    `bot.BSO` are all one name.
--   **Any other name** must match exactly, letter case included. We do not know that its resolver ignores case.
+-   **`x.bso` and `x.eth` are different names.** `.bso` was once the protocol's spelling of the ENS name `x.eth` and the
+    two were treated as one (issue [#424](https://github.com/pkcprotocol/pkc-js/issues/424)). `.bso` names now live in
+    their own registry ([BSIP-13](https://bsips.bitsocial.net/bsip-13)), so the two can have different owners.
+-   **No case folding is needed**, because a name with an uppercase letter never reaches a comparison: see "Domain
+    names are lowercase" under [Invariants](#invariants).
 
-This only widens which entry counts as naming the author. The match still requires that the name the author
-**published** resolves, fresh (`cache: { maxAge: 0 }`), to the key that signed the publication; the spelling in the
-list is never resolved. So an impostor claiming `bot.bso` gains nothing from a `bot.eth` entry. Stored settings are
-not rewritten: the owner's spelling is kept as typed. If two `roles` keys are spellings of one name, the author holds
-both roles.
+### Identity lists
 
-`areEquivalentCommunityAddresses` (`src/util.ts`) applies the same rule to community addresses.
+The community owner types names into `exclude.names`, `roles` keys and the whitelist/blacklist challenge `addresses`.
+An author's published `author.name` matches such an entry when it is that exact string **and** the published name
+resolves, fresh (`cache: { maxAge: 0 }`), to the key that signed the publication. The entry itself is never resolved.
+So whoever holds `bot.bso` gains nothing from a `bot.eth` entry.
+
+An entry that is a domain with an uppercase letter could never match, so it is rejected when the owner saves it:
+`ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER`, `ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER` and
+`ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER` (`parseRolesToEdit` and `parseChallengesToEdit` in
+`src/runtime/node/community/local-community/editing.ts`). Only the list in the edit is checked. An entry stored before
+this rule is left as it is, matches nobody, and never stops a community from starting. Stored settings are not
+rewritten: an owner who listed `mod.eth` for an author who now publishes as `mod.bso` has to respell the entry.
+
+### Comments signed for the `.eth` spelling of a `.bso` community
+
+While `.bso` was an alias, a community named `x.bso` accepted and kept publishing comments signed for `x.eth`. Under
+the exact rule such a comment is not a member of `x.bso`, a client rejects every page that carries one, and only its
+author could sign it again. The upgrade to DB version 50 therefore deletes them, once
+(`_purgeCommentsAndEditsSignedForAnEthName` in `db-handler.ts`): every comment whose signed community name ends in
+`.eth` and is not the community's own name, everything under it, and the comment edits signed that way. This is the
+one place pkc-js names a TLD. A comment signed for any other former name is not deleted: the community identity rule
+hides it, and renaming back shows it again. A client on this version rejects the pages of a community that has not
+upgraded yet and still publishes such comments, so communities upgrade before their readers do.
 
 ## Invariants
 
@@ -322,7 +339,6 @@ both roles.
 | ---------------------------------- | ---------------------------------------- | --------------------------------------- |
 | `getPKCAddressFromPublicKeySync()` | `src/signer/util.ts`                     | Ed25519 public key → IPNS address       |
 | `isStringDomain()`                 | `src/domain-util.ts`                      | Check if a string is a domain name      |
-| `areEquivalentNames()`             | `src/domain-util.ts`                     | Same name? `.eth`/`.bso` alias and case |
 | `getAuthorNameFromWire()`          | `src/publications/publication-author.ts` | Extract name from wire author           |
 | `getCommunityDomainFromWire()`     | `src/community/community-wire.ts`        | Extract domain from wire community      |
 | `buildRuntimeAuthor()`             | `src/publications/publication-author.ts` | Compute `address` from wire + signature |
