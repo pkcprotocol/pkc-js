@@ -3,7 +3,14 @@
 // This asserts the behavior a user depends on, not just that the field survived.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mockRemotePKC, generateMockPost } from "../../../../dist/node/test/test-util.js";
-import { stopOutcome, HOSTILE_VALUE, hostileNamesFor, recordWith, valueFor, objectPrototypeIsClean } from "../../../helpers/hostile-props.js";
+import {
+    stopOutcome,
+    HOSTILE_VALUE,
+    hostileNamesFor,
+    recordWith,
+    valueFor,
+    objectPrototypeIsClean
+} from "../../../helpers/hostile-props.js";
 import validCommentUpdateFixture from "../../../fixtures/signatures/comment/commentUpdate/valid_comment_update.json" with { type: "json" };
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";

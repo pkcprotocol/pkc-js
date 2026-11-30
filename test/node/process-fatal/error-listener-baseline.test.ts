@@ -11,7 +11,9 @@ const CID = "QmUDRXeoTt4kCZSwEK78UyduLcQcvhzfeEmUXTzuvVFRmu";
 
 async function fatalsOfDetachedErrorEmit(
     listener: "none" | "pkc" | "instance",
-    pick: (pkc: Awaited<ReturnType<typeof PKC>>) => Promise<{ emit: (event: "error", error: Error) => boolean; on: (event: "error", fn: () => void) => unknown }>
+    pick: (
+        pkc: Awaited<ReturnType<typeof PKC>>
+    ) => Promise<{ emit: (event: "error", error: Error) => boolean; on: (event: "error", fn: () => void) => unknown }>
 ): Promise<string[]> {
     const pkc = await PKC({ dataPath: undefined, httpRoutersOptions: [], ipfsGatewayUrls: ["http://127.0.0.1:1"] });
     const instance = await pick(pkc);

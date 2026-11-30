@@ -3,9 +3,20 @@
 // reader that loads one of its comments, including comments it did not receive from the attacker.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mockRemotePKC, generateMockPost } from "../../../../dist/node/test/test-util.js";
-import { stopOutcome, HOSTILE_VALUE, hostileNamesFor, recordWith, valueFor, objectPrototypeIsClean } from "../../../helpers/hostile-props.js";
+import {
+    stopOutcome,
+    HOSTILE_VALUE,
+    hostileNamesFor,
+    recordWith,
+    valueFor,
+    objectPrototypeIsClean
+} from "../../../helpers/hostile-props.js";
 import validCommentUpdateFixture from "../../../fixtures/signatures/comment/commentUpdate/valid_comment_update.json" with { type: "json" };
-import { CommentIpfsSchema, CommentUpdateSchema, CommentUpdateForChallengeVerificationSchema } from "../../../../dist/node/publications/comment/schema.js";
+import {
+    CommentIpfsSchema,
+    CommentUpdateSchema,
+    CommentUpdateForChallengeVerificationSchema
+} from "../../../../dist/node/publications/comment/schema.js";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import type { CommentIpfsType } from "../../../../dist/node/publications/comment/types.js";
@@ -31,7 +42,10 @@ describe("CommentUpdate unknown props that collide with a member of the Comment 
     let hostileNames: string[];
     beforeAll(async () => {
         ({ pkc, record } = await setup());
-        hostileNames = hostileNamesFor({ instance: await pkc.createComment({ cid: CID }), knownKeys: [...Object.keys(validCommentUpdateFixture), ...Object.keys(CommentUpdateSchema.shape)] });
+        hostileNames = hostileNamesFor({
+            instance: await pkc.createComment({ cid: CID }),
+            knownKeys: [...Object.keys(validCommentUpdateFixture), ...Object.keys(CommentUpdateSchema.shape)]
+        });
     });
     afterAll(async () => {
         await pkc.destroy();

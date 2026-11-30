@@ -44,7 +44,12 @@ describe("fields that hold a key address take only the base58btc form", () => {
 
     it("the fixtures parse as they are", () => {
         expect(CommunityIpfsSchema.safeParse(baseCommunity).success).to.equal(true);
-        expect(CommunityIpfsSchema.safeParse({ ...baseCommunity, roles: { [keyAddress]: { role: "moderator" }, "mod.bso": { role: "admin" } } }).success).to.equal(true);
+        expect(
+            CommunityIpfsSchema.safeParse({
+                ...baseCommunity,
+                roles: { [keyAddress]: { role: "moderator" }, "mod.bso": { role: "admin" } }
+            }).success
+        ).to.equal(true);
         expect(CommunityAnchorSchema.safeParse({ publicKey: keyAddress }).success).to.equal(true);
         expect(ChallengeExcludeSchema.safeParse({ publicKeys: [keyAddress] }).success).to.equal(true);
         expect(CommunityListEntrySchema.safeParse({ publicKey: keyAddress }).success).to.equal(true);

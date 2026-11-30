@@ -10,7 +10,7 @@ describe("RPC client survives a non-JSON frame, no-listener", () => {
         const server = await startFrameSendingServer("this is not json");
         const capture = captureProcessFatalErrors();
         const pkc = await PKC({ pkcRpcClientsOptions: [server.url], dataPath: undefined, httpRoutersOptions: [] });
-        
+
         await letDetachedWorkSettle(800);
         capture.stop();
         await pkc.destroy();

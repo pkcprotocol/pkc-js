@@ -15,7 +15,7 @@ export function classifyDbFault(error: unknown): DbFaultKind {
     const code = (error as { code?: unknown } | undefined)?.code;
     const message = (error as { message?: unknown } | undefined)?.message;
     // better-sqlite3 sets `code`; a plain Error whose message starts with the code is treated the same
-    const name = typeof code === "string" ? code : typeof message === "string" ? (message.match(/^SQLITE_[A-Z_]+/)?.[0] ?? "") : "";
+    const name = typeof code === "string" ? code : typeof message === "string" ? message.match(/^SQLITE_[A-Z_]+/)?.[0] ?? "" : "";
     if (name.startsWith("SQLITE_BUSY") || name.startsWith("SQLITE_LOCKED")) return "busy";
     if (name.startsWith("SQLITE_IOERR")) return "maybe-transient";
     return "final";

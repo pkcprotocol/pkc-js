@@ -210,10 +210,11 @@ describe("_guardDetachedHandler: the contract", () => {
     it("a verdict whose comment does not verify still fails the publication when the teardown throws", async () => {
         const post = await freshPost();
         const g = <Guarded & { _handleRpcChallengeVerification: (v: unknown) => Promise<void> }>(<unknown>withRejectingTeardown(post));
-        (<{ _verifyDecryptedChallengeVerificationAndUpdateCommentProps: () => Promise<void> }>(<unknown>post))._verifyDecryptedChallengeVerificationAndUpdateCommentProps =
-            async () => {
-                throw new Error("the comment does not verify");
-            };
+        (<{ _verifyDecryptedChallengeVerificationAndUpdateCommentProps: () => Promise<void> }>(
+            (<unknown>post)
+        ))._verifyDecryptedChallengeVerificationAndUpdateCommentProps = async () => {
+            throw new Error("the comment does not verify");
+        };
         const errors = errorsOf(post);
         await g._guardDetachedHandler("rpc-verdict", () =>
             g._handleRpcChallengeVerification({

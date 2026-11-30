@@ -10,7 +10,11 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mockRemotePKC, generateMockPost } from "../../../../dist/node/test/test-util.js";
 import { HOSTILE_VALUE, hostileNamesFor, recordWith, valueFor, objectPrototypeIsClean } from "../../../helpers/hostile-props.js";
 import validCommentUpdateFixture from "../../../fixtures/signatures/comment/commentUpdate/valid_comment_update.json" with { type: "json" };
-import { CommentIpfsSchema, CommentUpdateSchema, CommentUpdateForChallengeVerificationSchema } from "../../../../dist/node/publications/comment/schema.js";
+import {
+    CommentIpfsSchema,
+    CommentUpdateSchema,
+    CommentUpdateForChallengeVerificationSchema
+} from "../../../../dist/node/publications/comment/schema.js";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import type { CommentIpfsType } from "../../../../dist/node/publications/comment/types.js";
@@ -37,7 +41,10 @@ describe("CommentIpfs unknown props that collide with a member of the Comment in
 
     beforeAll(async () => {
         ({ pkc, record } = await setup());
-        hostileNames = hostileNamesFor({ instance: await pkc.createComment({ cid: CID }), knownKeys: [...Object.keys(record), ...Object.keys(CommentIpfsSchema.shape)] });
+        hostileNames = hostileNamesFor({
+            instance: await pkc.createComment({ cid: CID }),
+            knownKeys: [...Object.keys(record), ...Object.keys(CommentIpfsSchema.shape)]
+        });
     });
     afterAll(async () => {
         await pkc.destroy();

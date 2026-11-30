@@ -115,11 +115,15 @@ describe("unknown props on records other than Comment", () => {
 
     it("CommunityList: a record that reaches the instance unverified does not put forbidden keys on its author or entries", async () => {
         const target = await pkc.createCommunityList({ cid: CID });
-        const record = <CommunityListIpfsType>(<unknown>JSON.parse(
-            `{"title":"t","timestamp":1,"protocolVersion":"1.0.0","author":{"toString":"x","_y":1,"displayName":"kept"},` +
-                `"signature":{"type":"ed25519","publicKey":"ojU0zK7ZudZomVjSQPir7/ZT1u0G7J0IvlqbSx7s1S0","signature":"y","signedPropertyNames":[]},` +
-                `"communities":[{"publicKey":"${COMMUNITY}","constructor":"x","_z":1}]}`
-        ));
+        const record = <CommunityListIpfsType>(
+            (<unknown>(
+                JSON.parse(
+                    `{"title":"t","timestamp":1,"protocolVersion":"1.0.0","author":{"toString":"x","_y":1,"displayName":"kept"},` +
+                        `"signature":{"type":"ed25519","publicKey":"ojU0zK7ZudZomVjSQPir7/ZT1u0G7J0IvlqbSx7s1S0","signature":"y","signedPropertyNames":[]},` +
+                        `"communities":[{"publicKey":"${COMMUNITY}","constructor":"x","_z":1}]}`
+                )
+            ))
+        );
         target._initFromWireRecord(record, CID);
         expect(Object.keys(target.author ?? {})).not.toContain("toString");
         expect(Object.keys(target.author ?? {})).not.toContain("_y");

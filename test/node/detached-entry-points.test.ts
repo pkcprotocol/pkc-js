@@ -22,9 +22,10 @@ describe("detached entry points in src/", () => {
 
     it("lists no site in the baseline that no longer exists, so the baseline only shrinks", () => {
         const foundKeys = new Set(found.map((site) => site.key));
-        expect(Object.keys(baseline.sites).filter((key) => !foundKeys.has(key)), "Remove these from config/detached-entry-points-baseline.json").toEqual(
-            []
-        );
+        expect(
+            Object.keys(baseline.sites).filter((key) => !foundKeys.has(key)),
+            "Remove these from config/detached-entry-points-baseline.json"
+        ).toEqual([]);
     });
 
     it("gives every baseline entry a status and a reason", () => {

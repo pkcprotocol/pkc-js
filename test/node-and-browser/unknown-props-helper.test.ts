@@ -236,8 +236,10 @@ describe("the forbidden key list is frozen", () => {
 
     it("forbids exactly the frozen names plus anything starting with an underscore", () => {
         for (const name of frozenNames) expect(isForbiddenRecordKey(name), name).to.equal(true);
-        for (const name of ["_", "_private", "__defineGetter__", "__lookupSetter__"]) expect(isForbiddenRecordKey(name), name).to.equal(true);
-        for (const name of ["tip", "title", "toJSON", "then", "length", "name", "hasOwn"]) expect(isForbiddenRecordKey(name), name).to.equal(false);
+        for (const name of ["_", "_private", "__defineGetter__", "__lookupSetter__"])
+            expect(isForbiddenRecordKey(name), name).to.equal(true);
+        for (const name of ["tip", "title", "toJSON", "then", "length", "name", "hasOwn"])
+            expect(isForbiddenRecordKey(name), name).to.equal(false);
     });
 
     it("covers every name Object.prototype has on this engine", () => {

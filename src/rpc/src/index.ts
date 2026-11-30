@@ -213,8 +213,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     private _settingsSenders = new Map<string, (args: { newPKC: PKC }) => Promise<void>>();
 
     private _startedCommunities: { [address: string]: "pending" | LocalCommunity } = {};
+    // stopCommunity and deleteCommunity calls still running, which setSettings waits for before it moves communities
+    private _stopsAndDeletesInProgress = new Set<Promise<unknown>>(); // and editCommunity calls, see _runStopOrDelete
     // The server's own update listener on each started community, which keeps it filed under its current address
     private _addressChangeListeners = new WeakMap<LocalCommunity, () => void>();
+    // The startCommunity subscriptions listening to each started community (subscription id -> connection id), so
+    // setSettings can move them to the instance that replaces it
+    private _startSubscriptions = new WeakMap<LocalCommunity, Map<number, string>>();
     private _autoStartOnBoot: boolean = false;
     private _autoStartConcurrency: number;
     private _rpcStateDb: BetterSqlite3Database | undefined;
@@ -404,11 +409,20 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
     async getStartedCommunity(address: string): Promise<LocalCommunity> {
         if (!(address in this._startedCommunities)) throw Error("Can't call getStartedCommunity when the community hasn't been started");
-        // if pending, wait until no longer pendng
+        const community = await this._waitForStartedCommunity({ address });
+        // The start this call waited for failed and removed the entry
+        if (!community) throw Error(`Can't call getStartedCommunity, the start of community ${address} failed`);
+        return community;
+    }
+
+    // Waits out a start in progress. Undefined when the community is not started, including when the start it waited
+    // for failed, so a caller with a path for a community that is not started can take it
+    private async _waitForStartedCommunity({ address }: { address: string }): Promise<LocalCommunity | undefined> {
         while (this._startedCommunities[address] === "pending") {
             await new Promise((r) => setTimeout(r, 20));
         }
-        return <LocalCommunity>this._startedCommunities[address];
+        const entry = this._startedCommunities[address];
+        return entry instanceof LocalCommunity ? entry : undefined;
     }
 
     private _findCommunityAddress(identifier: { name?: string; publicKey?: string }): string | undefined {
@@ -606,8 +620,16 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     }
 
     private async _internalStartCommunity(address: string): Promise<LocalCommunity> {
-        const pkc = await this._getPKCInstance();
-
+        // A client may have started it while it waited in the auto-start queue or a retry backoff. Overwriting that
+        // entry would fail this start with ERR_COMMUNITY_ALREADY_STARTED and then drop the running community from
+        // the map, where stopCommunity could no longer find it. If that start fails, this one goes ahead. The pkc is
+        // fetched after the wait, which can outlast a setSettings, so the community is not started on a retired pkc
+        let pkc = await this._getPKCInstance();
+        while (address in this._startedCommunities) {
+            const startedCommunity = await this._waitForStartedCommunity({ address });
+            if (startedCommunity) return startedCommunity;
+            pkc = await this._getPKCInstance();
+        }
         this._startedCommunities[address] = "pending";
         try {
             const community = <LocalCommunity>await pkc.createCommunity({ address });
@@ -749,9 +771,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         // Use started community to fetch the page if possible, to expedite the process
         const community =
-            communityAddress in this._startedCommunities
-                ? await this.getStartedCommunity(communityAddress)
-                : <RemoteCommunity | LocalCommunity>await pkc.createCommunity({ name: communityName, publicKey: communityPublicKey });
+            (await this._waitForStartedCommunity({ address: communityAddress })) ??
+            <RemoteCommunity | LocalCommunity>await pkc.createCommunity({ name: communityName, publicKey: communityPublicKey });
         const { page } =
             type === "posts"
                 ? await community.posts._fetchAndVerifyPage({ pageCid, pageMaxSize })
@@ -811,6 +832,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     _setupStartedEvents(community: LocalCommunity, connectionId: string, subscriptionId: number, opts?: { sendSnapshot?: boolean }) {
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({ method: "startCommunity", subscription: subscriptionId, event, result, connectionId });
+
+        let startSubscriptions = this._startSubscriptions.get(community);
+        if (!startSubscriptions) {
+            startSubscriptions = new Map();
+            this._startSubscriptions.set(community, startSubscriptions);
+        }
+        startSubscriptions.set(subscriptionId, connectionId);
 
         const getUpdateJson = () =>
             typeof community.updatedAt === "number"
@@ -882,8 +910,75 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             this._untrackCommunityListener(community, "challengeverification", challengeVerificationListener);
             community.removeListener("error", errorListener);
             this._untrackCommunityListener(community, "error", errorListener);
+            this._startSubscriptions.get(community)?.delete(subscriptionId);
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
         };
+    }
+
+    // For a setSettings handler that binds a subscription again: false once an unsubscribe or a disconnection took the
+    // subscription away while the handler waited for `cleanup`. Both remove the entry before they wait for the cleanup
+    // themselves, so binding again here would set up listeners and a cleanup that nothing ever runs
+    private _isStillSubscribed({
+        connectionId,
+        subscriptionId,
+        cleanup
+    }: {
+        connectionId: string;
+        subscriptionId: number;
+        cleanup: () => Promise<void>;
+    }): boolean {
+        return this.subscriptionCleanups[connectionId]?.[subscriptionId] === cleanup;
+    }
+
+    // For the setSettings handler of a subscription that is bound again on the new pkc: runs the subscription's cleanup,
+    // then `bind`, which sets it up again and returns its new cleanup. The client can end the subscription at any point
+    // in between, by unsubscribing or disconnecting, and it must then stay ended:
+    //  - while the old cleanup runs: the entry is gone afterwards, so nothing is bound (_isStillSubscribed)
+    //  - while `bind` runs, before it has registered the new cleanup: the entry is the marker below in that time, so
+    //    the unsubscribe finds something to run, and what `bind` set up is taken down again once it returns
+    private async _bindAgainAfterSettingsChange({
+        connectionId,
+        subscriptionId,
+        bind
+    }: {
+        connectionId: string;
+        subscriptionId: number;
+        bind: () => Promise<() => Promise<void>>;
+    }) {
+        const cleanup = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+        if (!cleanup) return; // unsubscribed already
+        await cleanup();
+        if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup })) return;
+
+        let endedWhileBinding = false;
+        const endWhileBinding = async () => {
+            endedWhileBinding = true;
+        };
+        this.subscriptionCleanups[connectionId][subscriptionId] = endWhileBinding;
+        let boundCleanup: (() => Promise<void>) | undefined;
+        try {
+            boundCleanup = await bind();
+        } finally {
+            const connectionCleanups = this.subscriptionCleanups[connectionId];
+            if (endedWhileBinding) {
+                if (boundCleanup) {
+                    if (connectionCleanups?.[subscriptionId] === boundCleanup) delete connectionCleanups[subscriptionId];
+                    await boundCleanup();
+                }
+            } else if (connectionCleanups?.[subscriptionId] === endWhileBinding) delete connectionCleanups[subscriptionId]; // bind failed early
+        }
+    }
+
+    // Moves every startCommunity subscription of a community to the instance that replaces it. The listeners read the
+    // instance they were set up for, so each is set up again rather than re-attached
+    private async _moveStartSubscriptions({ from, to }: { from: LocalCommunity; to: LocalCommunity }) {
+        for (const [subscriptionId, connectionId] of [...(this._startSubscriptions.get(from) ?? [])]) {
+            const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+            if (!detachFromReplacedCommunity) continue; // unsubscribed already
+            await detachFromReplacedCommunity();
+            if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: detachFromReplacedCommunity })) continue;
+            this._setupStartedEvents(to, connectionId, subscriptionId);
+        }
     }
 
     async startCommunity(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
@@ -922,25 +1017,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             }
         };
 
-        this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
-            // the community may have been renamed since it was started, so look up where it is filed now (#430)
-            const filedAddress = this._findCommunityAddress({ name, publicKey }) ?? address;
-            const current = this._startedCommunities[filedAddress];
-            if (!current || current === "pending") return;
-            const community = await this.getStartedCommunity(filedAddress);
-            // mark as pending so other consumers wait while we restart with the new pkc instance
-            this._startedCommunities[filedAddress] = "pending";
-            try {
-                await community.stop();
-                community._pkc = newPKC;
-                await community.start();
-                this._startedCommunities[filedAddress] = community;
-            } catch (error) {
-                delete this._startedCommunities[filedAddress];
-                throw error;
-            }
-        };
-
+        // No settings-change handler here: setSettings moves every started community to the new pkc itself
+        // (_moveStartedCommunitiesToPKC), whether or not a subscription to it is still open
         await startCommunityImpl();
 
         return { subscriptionId };
@@ -976,14 +1054,35 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const isCommunityStarted = address in this._startedCommunities;
         if (!isCommunityStarted)
             throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_STOP_COMMUNITY_THAT_IS_NOT_RUNNING", { communityAddress: address });
-        const startedCommunity = await this.getStartedCommunity(address);
-        await startedCommunity.stop();
-        // emit last updates so subscribed instances can set their state to stopped
-        await this._postStoppingOrDeleting(startedCommunity);
-        delete this._startedCommunities[address];
-        this._updateCommunityState(address, { wasExplicitlyStopped: true });
+        return this._runStopOrDelete({
+            run: async () => {
+                // The start this call waited for may have failed, which leaves the community not running
+                const startedCommunity = await this._waitForStartedCommunity({ address });
+                if (!startedCommunity)
+                    throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_STOP_COMMUNITY_THAT_IS_NOT_RUNNING", { communityAddress: address });
+                await startedCommunity.stop();
+                // emit last updates so subscribed instances can set their state to stopped
+                await this._postStoppingOrDeleting(startedCommunity);
+                delete this._startedCommunities[address];
+                this._updateCommunityState(address, { wasExplicitlyStopped: true });
 
-        return { success: true };
+                return { success: true };
+            }
+        });
+    }
+
+    // Keeps a stopCommunity, deleteCommunity or editCommunity in _stopsAndDeletesInProgress until it settles. setSettings
+    // waits for them before it replaces the started communities on the new pkc: a replacement would start again a
+    // community the call stops, and would open the database of a community an edit is renaming, leaving the edit unable
+    // to start the instance it stopped for the rename
+    private async _runStopOrDelete<Result>({ run }: { run: () => Promise<Result> }): Promise<Result> {
+        const call = run();
+        this._stopsAndDeletesInProgress.add(call);
+        try {
+            return await call;
+        } finally {
+            this._stopsAndDeletesInProgress.delete(call);
+        }
     }
 
     private async _postStoppingOrDeleting(community: LocalCommunity) {
@@ -1014,9 +1113,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         const address = this._findCommunityAddress({ name, publicKey });
         if (!address) throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_EDIT_REMOTE_COMMUNITY", { communityAddress: name || publicKey });
+        return this._runStopOrDelete({ run: () => this._editLocalCommunity({ address, editCommunityOptions, pkc }) });
+    }
+
+    private async _editLocalCommunity({
+        address,
+        editCommunityOptions,
+        pkc
+    }: {
+        address: string;
+        editCommunityOptions: ReturnType<typeof parseCommunityEditOptionsSchemaWithPKCErrorIfItFails>;
+        pkc: PKC;
+    }): Promise<RpcLocalCommunityUpdateResultType> {
         // A start still pending is awaited, so the edit applies to the started community instead of moving the DB out
-        // from under it
-        const startedCommunity = address in this._startedCommunities ? await this.getStartedCommunity(address) : undefined;
+        // from under it. If that start fails, the edit goes to the stored community
+        const startedCommunity = await this._waitForStartedCommunity({ address });
         let community: LocalCommunity;
         if (startedCommunity instanceof LocalCommunity) community = startedCommunity;
         else {
@@ -1074,20 +1185,22 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const address = this._findCommunityAddress({ name, publicKey });
         if (!address) throw new PKCError("ERR_RPC_CLIENT_TRYING_TO_DELETE_REMOTE_COMMUNITY", { communityAddress: name || publicKey });
 
-        const isCommunityStarted = address in this._startedCommunities;
-        const community = isCommunityStarted
-            ? await this.getStartedCommunity(address)
-            : <LocalCommunity>await pkc.createCommunity({ address });
-        await community.delete();
-        await this._postStoppingOrDeleting(community);
-        delete this._startedCommunities[address];
-        this._removeCommunityState(address);
+        return this._runStopOrDelete({
+            run: async () => {
+                // A start still pending is awaited; if it fails, the stored community is deleted
+                const community =
+                    (await this._waitForStartedCommunity({ address })) ?? <LocalCommunity>await pkc.createCommunity({ address });
+                await community.delete();
+                await this._postStoppingOrDeleting(community);
+                delete this._startedCommunities[address];
+                this._removeCommunityState(address);
 
-        return { success: true };
+                return { success: true };
+            }
+        });
     }
 
     async communitiesSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
-        // TODO need to implement _onSettingsChange here
         const subscriptionId = generateSubscriptionId();
         const sendEvent = (event: string, result: any) => {
             this.jsonRpcSendNotification({
@@ -1102,11 +1215,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const pkcSubscribeEvent = ({ communities }: { communities: PKCCommunitiesEntry[] }) =>
             sendEvent("communitieschange", { communities: communities.map(toCommunitiesWireEntry) });
 
-        const pkc = await this._getPKCInstance();
+        let pkc = await this._getPKCInstance();
         pkc.on("communitieschange", pkcSubscribeEvent);
 
         this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             pkc.removeListener("communitieschange", pkcSubscribeEvent);
+            if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
+        };
+
+        // The list comes from the pkc's watcher on its data directory, which stops when setSettings retires the old
+        // pkc, so follow the new one and send its list, which differs when the settings moved the dataPath
+        this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
+            pkc.removeListener("communitieschange", pkcSubscribeEvent);
+            pkc = newPKC;
+            pkc.on("communitieschange", pkcSubscribeEvent);
+            sendEvent("communitieschange", { communities: pkc.communities.map(toCommunitiesWireEntry) });
         };
 
         sendEvent("communitieschange", { communities: pkc.communities.map(toCommunitiesWireEntry) });
@@ -1256,10 +1379,94 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         }
     }
 
+    // Restarts every started community on the new pkc, once each, whoever started it. A community auto-started on boot,
+    // or one whose starter unsubscribed or disconnected, has no subscription left to move it, and the old pkc's
+    // destroy() a minute later would stop it while it stays listed here as started. Restarts run with the auto-start
+    // concurrency, since every RPC call waits for setSettings to finish
+    private async _moveStartedCommunitiesToPKC({ newPKC }: { newPKC: PKC }) {
+        // A stopCommunity or deleteCommunity in progress finishes first, or restarting its community would undo it: the
+        // client would be told it succeeded while the community ran again. A start still in progress runs on the old pkc,
+        // so it is moved once it finishes; one that fails removes its entry. A stop can itself wait for a start, so this
+        // loops until neither is left. No new one can begin, since those calls wait for setSettings to finish
+        while (true) {
+            if (this._stopsAndDeletesInProgress.size > 0) {
+                await Promise.allSettled([...this._stopsAndDeletesInProgress]);
+                continue;
+            }
+            const pendingAddresses = keys(this._startedCommunities).filter((address) => this._startedCommunities[address] === "pending");
+            if (pendingAddresses.length === 0) break;
+            await Promise.all(pendingAddresses.map((address) => this._waitForStartedCommunity({ address })));
+        }
+        const communitiesToMove = Object.values(this._startedCommunities).filter(
+            (entry): entry is LocalCommunity => entry instanceof LocalCommunity && entry._pkc !== newPKC
+        );
+        const limit = pLimit(this._autoStartConcurrency);
+        await Promise.all(
+            communitiesToMove.map((community) =>
+                limit(async () => {
+                    // Looked up when its turn comes: while earlier restarts ran, a rename may have re-filed it under a new
+                    // address
+                    const filedAddress = keys(this._startedCommunities).find((address) => this._startedCommunities[address] === community);
+                    if (filedAddress === undefined) return;
+                    // mark as pending so other consumers wait while the community is replaced on the new pkc
+                    this._startedCommunities[filedAddress] = "pending";
+                    // A new instance, created on the new pkc the way a boot auto-start creates one. Swapping _pkc on the
+                    // running instance left its clients manager, page clients and name-resolution cache on the old pkc:
+                    // once that pkc was destroyed the community still published its record, but every pubsub publish
+                    // failed on the closed storage, so it answered no publication (#537)
+                    let replacement: LocalCommunity | undefined;
+                    try {
+                        await community.stop();
+                        const created = await newPKC.createCommunity({ address: filedAddress });
+                        // new settings with another dataPath: the community is not one of the new pkc's
+                        if (!(created instanceof LocalCommunity))
+                            throw new Error(`Community ${filedAddress} is not a local community of the new pkc`);
+                        replacement = created;
+                        await this._moveStartSubscriptions({ from: community, to: replacement });
+                        await replacement.start();
+                        this._startedCommunities[filedAddress] = replacement;
+                        // Exports of a started community run on the started instance, which holds the database
+                        // connection, when the server took it for exports after the start. That instance is stopped
+                        // now. The replacement loaded the exports from the database when it started. An instance the
+                        // server created for exports before the community was started is left as it is (#632)
+                        if (this._exportCommunityInstances.get(filedAddress) === community)
+                            this._exportCommunityInstances.set(filedAddress, replacement);
+                        this._followAddressChanges(replacement);
+                        this._fileStartedCommunityUnderItsAddress(replacement);
+                    } catch (error) {
+                        delete this._startedCommunities[filedAddress];
+                        // the next export creates an instance of its own, as for any community that is not started
+                        if (this._exportCommunityInstances.get(filedAddress) === community)
+                            this._exportCommunityInstances.delete(filedAddress);
+                        this._log.error(`Failed to restart community ${filedAddress} on the new pkc after setSettings`, error);
+                        // tells the subscribers that their community is not started any more, and detaches them. It must
+                        // not throw: setSettings has installed the new pkc by now and has to finish
+                        try {
+                            await this._postStoppingOrDeleting(replacement ?? community);
+                        } catch (notifyError) {
+                            this._log.error(
+                                `Failed to tell the subscribers of ${filedAddress} that it is not started any more`,
+                                notifyError
+                            );
+                        }
+                    } finally {
+                        const addressChangeListener = this._addressChangeListeners.get(community);
+                        if (addressChangeListener) community.removeListener("update", addressChangeListener);
+                    }
+                })
+            )
+        );
+    }
+
     async setSettings(params: any): Promise<RpcSuccessResult> {
         const runSetSettings = async () => {
             const settings = parseSetNewSettingsPKCWsServerSchemaWithPKCErrorIfItFails(params[0]);
             const currentSettings = this._serializeSettingsFromPKC(this.pkc);
+            // The data path stays the server's own, whatever the client sent. The started communities, their keys and
+            // this server's state live under it, so a client moving it would strand all of them, and it would let a
+            // client point the server at any directory. Applied before the comparison, so a call that differs only in
+            // dataPath is the no-op it should be
+            settings.pkcOptions = { ...settings.pkcOptions, dataPath: currentSettings.pkcOptions.dataPath };
             if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentSettings.pkcOptions)) {
                 this._log("setSettings: RPC client called setSettings with the same settings as the current one, aborting");
                 return;
@@ -1277,6 +1484,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 logger: { instance: this.pkc.logger }
             } as InputPKCOptions);
             this._initPKC(newPKC); // swap to new instance first so new RPC calls don't hit a destroyed pkc
+
+            // Before the subscription handlers, so one re-subscribing to a started community finds it on the new pkc
+            await this._moveStartedCommunitiesToPKC({ newPKC });
 
             // send a settingsNotification to all subscribers
             for (const connectionId of keys(this._onSettingsChange)) {
@@ -1319,9 +1529,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     }
 
     async commentUpdateSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
-        const logUpdate = this._log;
         const parsedCommentUpdateArgs = parseRpcCidParam(params[0]);
         const subscriptionId = generateSubscriptionId();
+        await this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId);
+        return { subscriptionId };
+    }
+
+    // pkcOfSettingsChange: only for the settings handler below, which runs inside setSettings and so cannot wait for
+    // it through _getPKCInstance()
+    private async _bindCommentUpdateSubscription(
+        parsedCommentUpdateArgs: ReturnType<typeof parseRpcCidParam>,
+        connectionId: string,
+        subscriptionId: number,
+        pkcOfSettingsChange?: PKC
+    ) {
+        const logUpdate = this._log;
 
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
@@ -1334,7 +1556,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
         let sentCommentIpfsUpdateEvent = false;
         let lastSentNameResolved: boolean | undefined = undefined;
-        const pkc = await this._getPKCInstance();
+        const pkc = pkcOfSettingsChange ?? (await this._getPKCInstance());
         const comment = await pkc.createComment(parsedCommentUpdateArgs);
         const sendUpdate = () => {
             if (!sentCommentIpfsUpdateEvent && comment.raw.comment) {
@@ -1401,7 +1623,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         comment.on("error", errorListener);
 
         // cleanup function
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             logUpdate("commentUpdateSubscribe: Cleaning up commentUpdate subscription", { subscriptionId, connectionId, cid: comment.cid });
             comment.removeListener("update", updateListener);
             comment.removeListener("updatingstatechange", updatingStateListener);
@@ -1409,13 +1631,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             comment.removeListener("error", errorListener);
             await comment.stop();
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
-        };
+        });
 
-        this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
-            // TODO need to clean up and remove old comment here, and create a new comment
-            comment._pkc = newPKC;
-            await comment.update();
-        };
+        this._onSettingsChange[connectionId][subscriptionId] = ({ newPKC }: { newPKC: PKC }) =>
+            // A new comment on the new pkc. Assigning comment._pkc left the comment tracked by the old pkc, whose
+            // destroy() stops it a minute later, and left its clients manager on that pkc: the subscription went
+            // silent with the comment "stopped"
+            this._bindAgainAfterSettingsChange({
+                connectionId,
+                subscriptionId,
+                bind: () => this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId, newPKC)
+            });
 
         // if fail, cleanup
         try {
@@ -1432,8 +1658,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             if (cleanup) await cleanup();
             throw e;
         }
-
-        return { subscriptionId };
+        return subscriptionCleanup;
     }
 
     async communityUpdateSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
@@ -1445,7 +1670,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         return { subscriptionId };
     }
 
-    private async _bindCommunityUpdateSubscription(parsedArgs: CommunityIdentifierRpcParam, connectionId: string, subscriptionId: number) {
+    // pkcOfSettingsChange: only for the settings handler below, which runs inside setSettings and so cannot wait for
+    // it through _getPKCInstance()
+    private async _bindCommunityUpdateSubscription(
+        parsedArgs: CommunityIdentifierRpcParam,
+        connectionId: string,
+        subscriptionId: number,
+        pkcOfSettingsChange?: PKC
+    ) {
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
                 method: "communityUpdateNotification",
@@ -1455,7 +1687,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 connectionId
             });
 
-        const pkc = await this._getPKCInstance();
+        const pkc = pkcOfSettingsChange ?? (await this._getPKCInstance());
         const startedCommunity = findStartedCommunity(pkc, parsedArgs);
         const isStartedCommunity = Boolean(startedCommunity);
         const community = startedCommunity || <LocalCommunity | RemoteCommunity>await pkc.createCommunity(parsedArgs);
@@ -1542,7 +1774,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         community.on("statechange", recoverIfStrandedListener);
 
         // cleanup function
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             log("Cleaning up community", community.address, "client subscription");
             // Remove the recovery listener FIRST so the stop() below (an intentional teardown) does
             // not trigger a resurrection
@@ -1556,9 +1788,23 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // We don't wanna stop the local community if it's running already, this function is just for fetching updates
             // if we comment this out remove test passes
             if (!isStartedCommunity && community.state !== "stopped") await community.stop();
-        };
+        });
 
         this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
+            if (isStartedCommunity) {
+                // setSettings replaced the started community with a new instance on the new pkc before it ran this
+                // handler, and these listeners are on the instance it stopped. Bind again: to the replacement, or to
+                // an updating instance if the restart failed
+                // By its key, not by the identifier the subscription was made with: the community may have been renamed
+                // since, and a subscription made by the former name would no longer find it
+                const byKey: CommunityIdentifierRpcParam = community.publicKey ? { publicKey: community.publicKey } : parsedArgs;
+                await this._bindAgainAfterSettingsChange({
+                    connectionId,
+                    subscriptionId,
+                    bind: () => this._bindCommunityUpdateSubscription(byKey, connectionId, subscriptionId, newPKC)
+                });
+                return;
+            }
             // TODO this may need changing
             if (!isStartedCommunity) {
                 intentionalStopInFlight = true;
@@ -1584,6 +1830,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             if (cleanup) await cleanup();
             throw e;
         }
+        return subscriptionCleanup;
     }
 
     private async _createCommentInstanceFromPublishCommentParams(params: CommentChallengeRequestToEncryptType) {
@@ -2078,7 +2325,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     async exportsSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
         const parsedArgs = parseRpcCommunityIdentifierParam(params[0]);
         const subscriptionId = generateSubscriptionId();
-        const community = await this._resolveLocalCommunityForExport(parsedArgs);
+        let community = await this._resolveLocalCommunityForExport(parsedArgs);
 
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
@@ -2093,8 +2340,28 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             sendEvent("exportschange", { records: records.map((r) => this._toWireExportRecord(r)) });
         community.on("exportschange", exportschangeListener);
 
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             community.removeListener("exportschange", exportschangeListener);
+            if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
+        });
+
+        // setSettings replaces a started community with a new instance, and its exports then run on that one. Nothing
+        // is awaited between taking the listener off and putting it on, so an unsubscribe cannot land in between
+        this._onSettingsChange[connectionId][subscriptionId] = async () => {
+            const address = this._findCommunityAddress(parsedArgs);
+            let current = address ? this._exportCommunityInstances.get(address) : undefined;
+            if (!current) {
+                // The restart failed and the stopped instance was dropped from the cache. The next export creates a new
+                // one, which this subscription has to listen to, so create it now
+                current = await this._resolveLocalCommunityForExport(parsedArgs);
+                // the client may have ended the subscription while that was created
+                if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: subscriptionCleanup })) return;
+            }
+            if (current === community) return;
+            community.removeListener("exportschange", exportschangeListener);
+            community = current;
+            community.on("exportschange", exportschangeListener);
+            sendEvent("exportschange", { records: community.exports.map((r) => this._toWireExportRecord(r)) });
         };
 
         // Initial notification carries the current exports array. Per spec, tearing down this
@@ -2267,8 +2534,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const connectionCleanups = this.subscriptionCleanups[connectionId];
         if (!connectionCleanups || !connectionCleanups[subscriptionId]) return { success: true };
 
-        await connectionCleanups[subscriptionId](); // commenting this out fixes the timeout with remove.test.js
+        // Removed before the cleanup is awaited: a setSettings handler binding this subscription again in the meantime
+        // has to see that it is gone (_isStillSubscribed)
+        const cleanup = connectionCleanups[subscriptionId];
         delete connectionCleanups[subscriptionId];
+        await cleanup(); // commenting this out fixes the timeout with remove.test.js
         return { success: true };
     }
 
@@ -2282,9 +2552,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             this._log("Disconnected from RPC client (no subscriptions to clean)", connectionId);
             return;
         }
-        for (const subscriptionId in subscriptionCleanups) {
-            await subscriptionCleanups[subscriptionId]();
+        for (const subscriptionId of keys(subscriptionCleanups)) {
+            // removed before the cleanup is awaited, as in unsubscribe()
+            const cleanup = subscriptionCleanups[subscriptionId];
             delete subscriptionCleanups[subscriptionId];
+            if (cleanup) await cleanup();
         }
         delete this.subscriptionCleanups[connectionId];
         delete this.connections[connectionId];
