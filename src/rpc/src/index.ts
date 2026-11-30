@@ -930,6 +930,45 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         return this.subscriptionCleanups[connectionId]?.[subscriptionId] === cleanup;
     }
 
+    // For the setSettings handler of a subscription that is bound again on the new pkc: runs the subscription's cleanup,
+    // then `bind`, which sets it up again and returns its new cleanup. The client can end the subscription at any point
+    // in between, by unsubscribing or disconnecting, and it must then stay ended:
+    //  - while the old cleanup runs: the entry is gone afterwards, so nothing is bound (_isStillSubscribed)
+    //  - while `bind` runs, before it has registered the new cleanup: the entry is the marker below in that time, so
+    //    the unsubscribe finds something to run, and what `bind` set up is taken down again once it returns
+    private async _bindAgainAfterSettingsChange({
+        connectionId,
+        subscriptionId,
+        bind
+    }: {
+        connectionId: string;
+        subscriptionId: number;
+        bind: () => Promise<() => Promise<void>>;
+    }) {
+        const cleanup = this.subscriptionCleanups[connectionId]?.[subscriptionId];
+        if (!cleanup) return; // unsubscribed already
+        await cleanup();
+        if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup })) return;
+
+        let endedWhileBinding = false;
+        const endWhileBinding = async () => {
+            endedWhileBinding = true;
+        };
+        this.subscriptionCleanups[connectionId][subscriptionId] = endWhileBinding;
+        let boundCleanup: (() => Promise<void>) | undefined;
+        try {
+            boundCleanup = await bind();
+        } finally {
+            const connectionCleanups = this.subscriptionCleanups[connectionId];
+            if (endedWhileBinding) {
+                if (boundCleanup) {
+                    if (connectionCleanups?.[subscriptionId] === boundCleanup) delete connectionCleanups[subscriptionId];
+                    await boundCleanup();
+                }
+            } else if (connectionCleanups?.[subscriptionId] === endWhileBinding) delete connectionCleanups[subscriptionId]; // bind failed early
+        }
+    }
+
     // Moves every startCommunity subscription of a community to the instance that replaces it. The listeners read the
     // instance they were set up for, so each is set up again rather than re-attached
     private async _moveStartSubscriptions({ from, to }: { from: LocalCommunity; to: LocalCommunity }) {
@@ -1561,7 +1600,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         comment.on("error", errorListener);
 
         // cleanup function
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             logUpdate("commentUpdateSubscribe: Cleaning up commentUpdate subscription", { subscriptionId, connectionId, cid: comment.cid });
             comment.removeListener("update", updateListener);
             comment.removeListener("updatingstatechange", updatingStateListener);
@@ -1569,18 +1608,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             comment.removeListener("error", errorListener);
             await comment.stop();
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
-        };
+        });
 
-        this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
+        this._onSettingsChange[connectionId][subscriptionId] = ({ newPKC }: { newPKC: PKC }) =>
             // A new comment on the new pkc. Assigning comment._pkc left the comment tracked by the old pkc, whose
             // destroy() stops it a minute later, and left its clients manager on that pkc: the subscription went
             // silent with the comment "stopped"
-            const stopAndDetachReplacedComment = this.subscriptionCleanups[connectionId]?.[subscriptionId];
-            if (!stopAndDetachReplacedComment) return; // unsubscribed already
-            await stopAndDetachReplacedComment();
-            if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: stopAndDetachReplacedComment })) return;
-            await this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId, newPKC);
-        };
+            this._bindAgainAfterSettingsChange({
+                connectionId,
+                subscriptionId,
+                bind: () => this._bindCommentUpdateSubscription(parsedCommentUpdateArgs, connectionId, subscriptionId, newPKC)
+            });
 
         // if fail, cleanup
         try {
@@ -1597,6 +1635,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             if (cleanup) await cleanup();
             throw e;
         }
+        return subscriptionCleanup;
     }
 
     async communityUpdateSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
@@ -1712,7 +1751,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         community.on("statechange", recoverIfStrandedListener);
 
         // cleanup function
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             log("Cleaning up community", community.address, "client subscription");
             // Remove the recovery listener FIRST so the stop() below (an intentional teardown) does
             // not trigger a resurrection
@@ -1726,18 +1765,21 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // We don't wanna stop the local community if it's running already, this function is just for fetching updates
             // if we comment this out remove test passes
             if (!isStartedCommunity && community.state !== "stopped") await community.stop();
-        };
+        });
 
         this._onSettingsChange[connectionId][subscriptionId] = async ({ newPKC }: { newPKC: PKC }) => {
             if (isStartedCommunity) {
                 // setSettings replaced the started community with a new instance on the new pkc before it ran this
                 // handler, and these listeners are on the instance it stopped. Bind again: to the replacement, or to
                 // an updating instance if the restart failed
-                const detachFromReplacedCommunity = this.subscriptionCleanups[connectionId]?.[subscriptionId];
-                if (!detachFromReplacedCommunity) return; // unsubscribed already
-                await detachFromReplacedCommunity();
-                if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: detachFromReplacedCommunity })) return;
-                await this._bindCommunityUpdateSubscription(parsedArgs, connectionId, subscriptionId, newPKC);
+                // By its key, not by the identifier the subscription was made with: the community may have been renamed
+                // since, and a subscription made by the former name would no longer find it
+                const byKey: CommunityIdentifierRpcParam = community.publicKey ? { publicKey: community.publicKey } : parsedArgs;
+                await this._bindAgainAfterSettingsChange({
+                    connectionId,
+                    subscriptionId,
+                    bind: () => this._bindCommunityUpdateSubscription(byKey, connectionId, subscriptionId, newPKC)
+                });
                 return;
             }
             // TODO this may need changing
@@ -1765,6 +1807,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             if (cleanup) await cleanup();
             throw e;
         }
+        return subscriptionCleanup;
     }
 
     private async _createCommentInstanceFromPublishCommentParams(params: CommentChallengeRequestToEncryptType) {

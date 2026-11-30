@@ -331,6 +331,57 @@ describe("setSettings moves started communities to the new pkc", () => {
         expect(leftoverCleanups.length, `cleanups left: ${leftoverCleanups.join(", ")}`).to.be.lessThanOrEqual(2); // communities + settings
     }, 300_000);
 
+    it("a comment subscription the client ends while setSettings is creating its new comment stays ended", async () => {
+        const { server, client, community, remote, rpcUrl } = await setup({ startedBy: "auto-start" });
+        const post = await publishRandomPost({ communityAddress: community.address, pkc: remote });
+        const subscribed = await client.createComment({ cid: post.cid! });
+        await subscribed.update();
+        await resolveWhenConditionIsTrue({ toUpdate: subscribed, predicate: async () => typeof subscribed.updatedAt === "number" });
+
+        // Holds the createComment of the pkc setSettings switches to: the re-bind has run the old cleanup by then and has
+        // not registered the new one yet
+        const oldPKC = server.pkc;
+        const serverPkcClass = Object.getPrototypeOf(oldPKC) as { createComment: PKCType["createComment"] };
+        const createComment = serverPkcClass.createComment;
+        let heldCreates = 0;
+        let releaseCreate!: () => void;
+        const createReleased = new Promise<void>((resolve) => (releaseCreate = resolve));
+        vi.spyOn(serverPkcClass, "createComment").mockImplementation(async function (this: PKCType, options) {
+            const cid = (options as { cid?: string } | undefined)?.cid;
+            if (this !== oldPKC && this !== client && this !== remote && cid === post.cid) {
+                heldCreates++;
+                await createReleased;
+            }
+            return createComment.call(this, options);
+        });
+
+        const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+        const current = rpcClient.settings!.pkcOptions;
+        const settingsCall = rpcClient.setSettings({
+            pkcOptions: {
+                resolveAuthorNames: current.resolveAuthorNames,
+                validatePages: current.validatePages,
+                publishInterval: current.publishInterval,
+                updateInterval: current.updateInterval,
+                noData: current.noData,
+                httpRoutersOptions: current.httpRoutersOptions,
+                userAgent: "unsubscribe-during-bind"
+            }
+        });
+        await pollUntil(() => heldCreates === 1, { timeoutMs: 20_000, message: "setSettings must reach the creation of the new comment" });
+        await subscribed.stop(); // the unsubscribe is answered while the server is still binding
+        releaseCreate();
+        await settingsCall;
+
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        expect(
+            findUpdatingComment(server.pkc, { cid: post.cid! }),
+            "no comment may keep updating on the server for a subscription the client ended"
+        ).to.equal(undefined);
+        const leftoverCleanups = Object.values(server.subscriptionCleanups).flatMap((cleanups) => Object.keys(cleanups));
+        expect(leftoverCleanups.length, `cleanups left: ${leftoverCleanups.join(", ")}`).to.be.lessThanOrEqual(2); // communities + settings
+    }, 300_000);
+
     it("a community can still be exported after the swap", async () => {
         const { community, swapPkcAndRetireOldOne } = await setup({ startedBy: "client" });
         const exportDone = async (exportId: string) =>

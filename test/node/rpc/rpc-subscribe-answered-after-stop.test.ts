@@ -158,7 +158,12 @@ describe("RPC subscriptions answered after the community instance was stopped", 
 
         const subscriptionId = server.release("communityUpdateSubscribe");
         await updatePromise;
-        await pollUntil(() => server.unsubscribed.includes(subscriptionId), { timeoutMs: 2_000, intervalMs: 10 });
+        // the client lets go of the subscription when the server's answer to the unsubscribe arrives, which is after the
+        // server recorded the call
+        await pollUntil(() => server.unsubscribed.includes(subscriptionId) && !rpcClient().subscriptionActive(subscriptionId), {
+            timeoutMs: 2_000,
+            intervalMs: 10
+        }).catch(() => {});
 
         // Checked before pkc.destroy(), which unsubscribes whatever is left
         expect(server.unsubscribed, "the server must not keep a subscription nobody owns").to.include(subscriptionId);
@@ -248,7 +253,12 @@ describe("RPC subscriptions answered after the community instance was stopped", 
         expect(getCommunityError, "getCommunity must reject once aborted").to.exist;
 
         const subscriptionId = server.release("communityUpdateSubscribe");
-        await pollUntil(() => server.unsubscribed.includes(subscriptionId), { timeoutMs: 2_000, intervalMs: 10 });
+        // the client lets go of the subscription when the server's answer to the unsubscribe arrives, which is after the
+        // server recorded the call
+        await pollUntil(() => server.unsubscribed.includes(subscriptionId) && !rpcClient().subscriptionActive(subscriptionId), {
+            timeoutMs: 2_000,
+            intervalMs: 10
+        }).catch(() => {});
 
         expect(server.unsubscribed, "the server must not keep a subscription nobody owns").to.include(subscriptionId);
         expect(rpcClient().subscriptionActive(subscriptionId), "nor may the client keep or re-issue it").to.be.false;
