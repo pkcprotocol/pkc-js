@@ -15,6 +15,7 @@ import type { LocalCommunity } from "../../../dist/node/runtime/node/community/l
 import type { CommentsTableRowInsert } from "../../../dist/node/publications/comment/types.js";
 import type { CommentEditsTableRowInsert } from "../../../dist/node/publications/comment-edit/types.js";
 import type { VotesTableRowInsert } from "../../../dist/node/publications/vote/types.js";
+import type { CommentModerationsTableRowInsert } from "../../../dist/node/publications/comment-moderation/types.js";
 import type { JsonSignature, SignerType } from "../../../dist/node/signer/types.js";
 import type Database from "better-sqlite3";
 import Logger from "@pkcprotocol/pkc-logger";
@@ -26,7 +27,8 @@ const testLog = Logger({ namespace: "pkc-js:test:v49-to-v50" });
 // publishing the comments its authors had signed for `x.eth`. The two are different names now: a comment signed for
 // `x.eth` does not belong to `x.bso`, a client rejects any page that carries it, and nothing can re-sign it. So this
 // one migration deletes them, once: every comment whose signed community name ends in `.eth` and is not the
-// community's own name, with everything under it, and the comment edits signed that way.
+// community's own name, with everything under it, and the comment edits and comment moderations signed that way.
+// Deleting the moderations ends the author bans they carried, which no other purge does.
 //
 // The rows are shaped like the ones found in real `.bso` community databases: the old comments carry the legacy
 // `subplebbitAddress` wire field (kept in extraProps so the cid reproduces, see
@@ -172,7 +174,32 @@ const createMigratedDb = async ({
             })]);
     };
 
-    await fill({ comment, edit, vote });
+    // A moderation of the comment. Stored as a moderator's publication is; the migration does not verify its signature
+    const moderate: Store["moderate"] = (commentLabel, signedFor, commentModeration) => {
+        const row = dbHandler.queryComment(cids[commentLabel]);
+        if (!row) throw Error(`the comment ${commentLabel} is not stored`);
+        dbHandler.insertCommentModerations([<CommentModerationsTableRowInsert>(<unknown>{
+                commentCid: row.cid,
+                author: { address: "12D3KooWModerator" },
+                signature: {
+                    type: "ed25519",
+                    signature: `mod-sig-${counter}`,
+                    publicKey: "mod-pk",
+                    signedPropertyNames: ["commentModeration"]
+                },
+                modSignerAddress: "12D3KooWModerator",
+                protocolVersion: env.PROTOCOL_VERSION,
+                communityPublicKey: "legacyAddress" in signedFor ? undefined : signedFor.key,
+                communityName: "legacyAddress" in signedFor ? signedFor.legacyAddress : signedFor.name,
+                timestamp: Math.floor(Date.now() / 1000),
+                commentModeration,
+                insertedAt: Math.floor(Date.now() / 1000) + counter++,
+                targetAuthorSignerAddress: row.authorSignerAddress,
+                ...("legacyAddress" in signedFor ? { extraProps: { subplebbitAddress: signedFor.legacyAddress } } : {})
+            })]);
+    };
+
+    await fill({ comment, edit, vote, moderate });
 
     const priv = <DbHandlerPrivate>(<unknown>dbHandler);
     const migrate = async (version: number) => {
@@ -191,6 +218,7 @@ const createMigratedDb = async ({
         exists: (label: string) => dbHandler.queryComment(cids[label]) !== undefined,
         editsOf: (label: string) => count("commentEdits", "commentCid = ?", cids[label]),
         votesOf: (label: string) => count("votes", "commentCid = ?", cids[label]),
+        moderationsOf: (label: string) => count("commentModerations", "commentCid = ?", cids[label]),
         count,
         version: () => <number>priv._db.pragma("user_version", { simple: true })
     };
@@ -200,6 +228,7 @@ type Store = {
     comment: (label: string, signedFor: SignedFor, parentLabel?: string) => Promise<void>;
     edit: (commentLabel: string, signedFor: SignedFor) => Promise<void>;
     vote: (commentLabel: string) => void;
+    moderate: (commentLabel: string, signedFor: SignedFor, commentModeration: Record<string, unknown>) => void;
 };
 type MigratedDb = Awaited<ReturnType<typeof createMigratedDb>>;
 
@@ -240,7 +269,7 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             db = await open({
                 address: "board.bso",
                 fromVersion: 49,
-                fill: async ({ comment, edit, vote }) => {
+                fill: async ({ comment, edit, vote, moderate }) => {
                     // What stays
                     await comment("bso-legacy-post", { legacyAddress: "board.bso" });
                     await comment("bso-keyed-post", { name: "board.bso", key: COMMUNITY_KEY });
@@ -272,6 +301,16 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
                     vote("bso-keyed-post");
                     vote("eth-legacy-post");
                     vote("bso-reply-under-eth");
+
+                    const farFuture = Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 60 * 60;
+                    // signed for .bso: stay, the ban with them
+                    moderate("bso-keyed-post", { name: "board.bso", key: COMMUNITY_KEY }, { pinned: true });
+                    moderate("bso-legacy-post", { legacyAddress: "board.bso" }, { author: { banExpiresAt: farFuture } });
+                    // signed for .eth: go, whatever they carry and whether or not their comment stays
+                    moderate("bso-keyed-post", { legacyAddress: "board.eth" }, { removed: true });
+                    moderate("key-only-post", { legacyAddress: "board.eth" }, { author: { banExpiresAt: farFuture } });
+                    moderate("eth-legacy-post", { legacyAddress: "board.eth" }, { author: { banExpiresAt: farFuture } });
+                    moderate("eth-named-post", { name: "board.eth" }, { removed: true });
                 }
             });
         }, 300_000);
@@ -310,6 +349,25 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
             expect(db.votesOf("bso-keyed-post")).toBe(1);
         });
 
+        it("deletes every moderation signed for .eth, a ban included, and keeps the ones signed for the community's name", () => {
+            expect(db.count("commentModerations", "lower(communityName) LIKE '%.eth'")).toBe(0);
+            expect(db.count("commentModerations")).toBe(2);
+            expect(db.moderationsOf("bso-keyed-post")).toBe(1);
+            expect(db.moderationsOf("bso-legacy-post")).toBe(1);
+            expect(db.moderationsOf("key-only-post")).toBe(0);
+            // the removal signed for .eth is gone, so the post is no longer removed; the pin signed for .bso stays
+            expect(db.dbHandler.queryCommentFlagsSetByMod(db.cids["bso-keyed-post"])).toEqual({ pinned: true });
+        });
+
+        it("ends the ban issued through a moderation signed for .eth and keeps the one signed for the community's name", () => {
+            const banOf = (label: string) => {
+                const row = db.dbHandler.queryComment(db.cids[label])!;
+                return db.dbHandler.queryCalculatedCommentUpdate({ comment: row }).author?.community?.banExpiresAt;
+            };
+            expect(banOf("key-only-post")).toBeUndefined();
+            expect(banOf("bso-legacy-post")).toBeGreaterThan(Math.floor(Date.now() / 1000));
+        });
+
         it("leaves the post that stays with only the reply that stays", () => {
             // replyCount and childCount are counted from these rows on the next update
             expect(db.count("comments", "parentCid = ?", db.cids["bso-keyed-post"])).toBe(1);
@@ -317,9 +375,15 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
         });
 
         it("purges nothing when the migration runs again", async () => {
-            const before = { comments: db.count("comments"), edits: db.count("commentEdits"), votes: db.count("votes") };
+            const counts = () => ({
+                comments: db.count("comments"),
+                edits: db.count("commentEdits"),
+                votes: db.count("votes"),
+                moderations: db.count("commentModerations")
+            });
+            const before = counts();
             await db.migrate(49);
-            expect({ comments: db.count("comments"), edits: db.count("commentEdits"), votes: db.count("votes") }).toEqual(before);
+            expect(counts()).toEqual(before);
         });
     });
 
@@ -327,17 +391,19 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
         const db = await open({
             address: "board.eth",
             fromVersion: 49,
-            fill: async ({ comment, edit }) => {
+            fill: async ({ comment, edit, moderate }) => {
                 await comment("own-legacy-post", { legacyAddress: "board.eth" });
                 await comment("own-named-post", { name: "board.eth", key: COMMUNITY_KEY });
                 await comment("own-reply", { legacyAddress: "board.eth" }, "own-legacy-post");
                 await edit("own-legacy-post", { legacyAddress: "board.eth" });
+                moderate("own-legacy-post", { legacyAddress: "board.eth" }, { pinned: true });
             }
         });
         expect(db.exists("own-legacy-post")).toBe(true);
         expect(db.exists("own-named-post")).toBe(true);
         expect(db.exists("own-reply")).toBe(true);
         expect(db.editsOf("own-legacy-post")).toBe(1);
+        expect(db.moderationsOf("own-legacy-post")).toBe(1);
     }, 300_000);
 
     it("purges the .eth comments of a community that has no name", async () => {
@@ -359,13 +425,15 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
         const db = await open({
             address: "board.bso",
             fromVersion: 50,
-            fill: async ({ comment, edit }) => {
+            fill: async ({ comment, edit, moderate }) => {
                 await comment("eth-legacy-post", { legacyAddress: "board.eth" });
                 await comment("bso-keyed-post", { name: "board.bso", key: COMMUNITY_KEY });
                 await edit("bso-keyed-post", { name: "board.eth" });
+                moderate("bso-keyed-post", { legacyAddress: "board.eth" }, { pinned: true });
             }
         });
         expect(db.exists("eth-legacy-post")).toBe(true);
         expect(db.editsOf("bso-keyed-post")).toBe(1);
+        expect(db.moderationsOf("bso-keyed-post")).toBe(1);
     }, 300_000);
 });

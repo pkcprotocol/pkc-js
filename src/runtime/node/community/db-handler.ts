@@ -717,7 +717,7 @@ export class DbHandler {
 
         if (needToMigrate) {
             // v50, before the sweeps below so they do not verify rows that are about to go
-            if (currentDbVersion < 50) this._purgeCommentsAndEditsSignedForAnEthName();
+            if (currentDbVersion < 50) this._purgePublicationsSignedForAnEthName();
             await this._purgeCommentsWithInvalidSchemaOrSignature();
             await this._purgeCommentEditsWithInvalidSchemaOrSignature();
             await this._purgePublicationTablesWithDuplicateSignatures();
@@ -1113,10 +1113,12 @@ export class DbHandler {
     // took the `.bso` spelling. The two are different names now, in different registries: such a comment does not
     // belong to this community, a client rejects every page that carries one, and nobody but its author could sign it
     // again. They are deleted here, once, on the upgrade to v50, together with everything under them (a reply cannot
-    // be reached without its parent) and with the comment edits signed that way. A community that is itself named
-    // with `.eth` keeps its own. A comment signed for any other name than the community's (one it had before a
-    // rename) is not touched: the community identity rule hides it, and renaming back shows it again.
-    private _purgeCommentsAndEditsSignedForAnEthName() {
+    // be reached without its parent) and with the comment edits and comment moderations signed that way. The
+    // moderations go too, unlike in any other purge, which keeps them so that a ban outlives the comment it was issued
+    // on: an author ban issued through a moderation signed for the `.eth` name ends with this migration. A community
+    // that is itself named with `.eth` keeps its own. A comment signed for any other name than the community's (one
+    // it had before a rename) is not touched: the community identity rule hides it, and renaming back shows it again.
+    private _purgePublicationsSignedForAnEthName() {
         const log = this._log;
         const ownAddress = this._community.address;
         const signedForAnEthName = `lower(communityName) LIKE '%.eth' AND communityName != ?`;
@@ -1140,10 +1142,24 @@ export class DbHandler {
             }[]
         ).map((row) => row.commentCid);
         const deletedEdits = this._db.prepare(`DELETE FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).run(ownAddress).changes;
-        if (cidsOfEditedComments.length > 0) this.forceUpdateOnAllCommentsWithCid(cidsOfEditedComments);
-        if (alreadyPurgedCids.size > 0 || deletedEdits > 0)
+        // A moderation changes its comment's flags, and a ban is carried by every comment of the banned author
+        const moderated = this._db
+            .prepare(`SELECT DISTINCT commentCid, targetAuthorSignerAddress FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
+            .all(ownAddress) as { commentCid: string; targetAuthorSignerAddress: string | null }[];
+        const deletedModerations = this._db
+            .prepare(`DELETE FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
+            .run(ownAddress).changes;
+        const cidsToUpdate = new Set([...cidsOfEditedComments, ...moderated.map((row) => row.commentCid)]);
+        const authorsNoLongerModerated = [
+            ...new Set(moderated.map((row) => row.targetAuthorSignerAddress).filter((a): a is string => !!a))
+        ];
+        const cidsOfAuthor = this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE authorSignerAddress = ?`);
+        for (const author of authorsNoLongerModerated)
+            for (const { cid } of cidsOfAuthor.all(author) as { cid: string }[]) cidsToUpdate.add(cid);
+        if (cidsToUpdate.size > 0) this.forceUpdateOnAllCommentsWithCid([...cidsToUpdate]);
+        if (alreadyPurgedCids.size > 0 || deletedEdits > 0 || deletedModerations > 0)
             log(
-                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, and ${deletedEdits} comment edits signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
+                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, ${deletedEdits} comment edits and ${deletedModerations} comment moderations signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
             );
     }
 
