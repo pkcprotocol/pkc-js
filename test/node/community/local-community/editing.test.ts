@@ -99,6 +99,74 @@ describe("editing: parseChallengesToEdit", () => {
     });
 });
 
+// Issue #636. Names are compared as exact strings, and a publication whose author.name has an uppercase letter is
+// rejected (issue #447), so an entry spelled with one can never match anybody: a blacklist entry `Spammer.bso` would
+// silently let `spammer.bso` through. The owner is told when saving the list instead. Only the list being edited is
+// checked: entries stored before this rule are left alone and never stop a community from starting.
+describe("editing: a name with an uppercase letter is rejected in the lists an owner types (#636)", () => {
+    const communityWithResolver = () => {
+        const resolveAuthorNameIfNeeded = vi.fn().mockResolvedValue({ resolvedAuthorName: "12D3KoooResolved" });
+        const community = {
+            _log: testLog,
+            address: "board.bso",
+            _clientsManager: { resolveAuthorNameIfNeeded },
+            _pkc: { plugins: undefined, _timeouts: { "resolve-author-name": 1000 } }
+        } as unknown as LocalCommunity;
+        return { community, resolveAuthorNameIfNeeded };
+    };
+
+    for (const roleName of ["Mod.bso", "mod.BSO", "Mod.eth", "Mod.sol"])
+        it(`parseRolesToEdit rejects the role key ${roleName} before resolving it`, async () => {
+            const { community, resolveAuthorNameIfNeeded } = communityWithResolver();
+            const roles = { [roleName]: { role: "moderator" } } as unknown as NonNullable<CommunityEditOptions["roles"]>;
+
+            await expect(parseRolesToEdit(community, roles)).rejects.toMatchObject({ code: "ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER" });
+            expect(resolveAuthorNameIfNeeded).not.toHaveBeenCalled();
+        });
+
+    it("parseRolesToEdit accepts a lowercase name, a key with uppercase letters, and the removal of a capitalized entry", async () => {
+        const { community } = communityWithResolver();
+        const roles = {
+            "mod.bso": { role: "moderator" },
+            "12D3KooWSignerKeyWithUppercase": { role: "admin" },
+            // how an owner deletes an entry stored before this rule
+            "Old.eth": null
+        } as unknown as NonNullable<CommunityEditOptions["roles"]>;
+
+        expect(await parseRolesToEdit(community, roles)).to.deep.equal({
+            "mod.bso": { role: "moderator" },
+            "12D3KooWSignerKeyWithUppercase": { role: "admin" }
+        });
+    });
+
+    it("parseChallengesToEdit rejects an exclude name with an uppercase letter", async () => {
+        const { community } = communityWithResolver();
+
+        await expect(
+            parseChallengesToEdit(community, [{ name: "text-math", options: {}, exclude: [{ names: ["friend.bso", "Friend.bso"] }] }])
+        ).rejects.toMatchObject({ code: "ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER" });
+    });
+
+    for (const challengeName of ["blacklist", "whitelist"])
+        it(`parseChallengesToEdit rejects a ${challengeName} address that is a name with an uppercase letter`, async () => {
+            const { community } = communityWithResolver();
+
+            await expect(
+                parseChallengesToEdit(community, [{ name: challengeName, options: { addresses: "ok.bso, Spammer.bso" } }])
+            ).rejects.toMatchObject({ code: "ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER" });
+        });
+
+    it("parseChallengesToEdit accepts lowercase names and keys with uppercase letters", async () => {
+        const { community } = communityWithResolver();
+
+        const result = await parseChallengesToEdit(community, [
+            { name: "blacklist", options: { addresses: "spammer.bso,12D3KooWSignerKeyWithUppercase" } },
+            { name: "text-math", options: {}, exclude: [{ names: ["friend.bso"] }] }
+        ]);
+        expect(result.challenges).to.have.length(2);
+    });
+});
+
 describe("editing: validateNewAddressBeforeEditing", () => {
     it("rejects domain addresses that contain capital letters", async () => {
         const log = Logger({ namespace: "pkc-js-test:editing" });
