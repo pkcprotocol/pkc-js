@@ -6,7 +6,7 @@ import type { RpcRemoteCommunity } from "../community/rpc-remote-community.js";
 import type { PKC } from "./pkc.js";
 import type { TrackedInstanceRegistry } from "./tracked-instance-registry.js";
 import { PKCError } from "../pkc-error.js";
-import { areEquivalentNames, isStringDomain } from "../domain-util.js";
+import { isStringDomain } from "../domain-util.js";
 
 type TrackedCommunity = RemoteCommunity | RpcRemoteCommunity | RpcLocalCommunity | LocalCommunity;
 type StartedCommunity = LocalCommunity | RpcLocalCommunity;
@@ -40,18 +40,6 @@ const trackedAliasHistorySymbol = Symbol("trackedAliasHistory");
 type TrackedAliasHistoryHolder = object & {
     [trackedAliasHistorySymbol]?: WeakMap<object, Set<string>>;
 };
-
-function isEthAliasDomain(address: string): boolean {
-    const lower = address.toLowerCase();
-    return lower.endsWith(".eth") || lower.endsWith(".bso");
-}
-
-function getEquivalentCommunityAliases(address: string): string[] {
-    const lower = address.toLowerCase();
-    if (lower.endsWith(".bso")) return [address, `${address.slice(0, -4)}.eth`];
-    if (lower.endsWith(".eth")) return [address, `${address.slice(0, -4)}.bso`];
-    return [address];
-}
 
 function dedupeAliases(aliases: (string | undefined)[]): string[] {
     return [...new Set(aliases.filter((alias): alias is string => typeof alias === "string" && alias.length > 0))];
@@ -107,15 +95,7 @@ export function getCommunityRegistryAliases(community: CommunityWithAliases, dat
     const aliases = dedupeAliases([community.name, community.publicKey, community.signer?.address]);
     if (aliases.length === 0) throw new PKCError("ERR_COMMUNITY_REGISTRY_LOOKUP_HAS_NO_ALIASES", { community });
 
-    return scopeAliasesToDataPath(
-        dedupeAliases(
-            aliases.flatMap((alias) => {
-                if (isEthAliasDomain(alias)) return getEquivalentCommunityAliases(alias);
-                return [alias];
-            })
-        ),
-        dataPath
-    );
+    return scopeAliasesToDataPath(aliases, dataPath);
 }
 
 export function getCommentRegistryAliases(comment: CommentLookup): string[] {
@@ -171,13 +151,13 @@ export function listRegistryValues<T extends object>(registry: TrackedInstanceRe
 function withOnlyProvenUpdatingName(community: TrackedCommunity): CommunityWithAliases {
     if (!community.name) return community;
     const loadedByDomain = isStringDomain(community.address) ? community.address : undefined;
-    const nameIsProven = loadedByDomain ? areEquivalentNames(community.name, loadedByDomain) : community.nameResolved === true;
+    const nameIsProven = loadedByDomain ? community.name === loadedByDomain : community.nameResolved === true;
     if (nameIsProven) return community;
     return { name: undefined, publicKey: community.publicKey, signer: community.signer };
 }
 
 function forgetUpdatingCommunityAliasesOfName(pkc: PKC, community: TrackedCommunity, name: string): void {
-    const staleAliases = isEthAliasDomain(name) ? getEquivalentCommunityAliases(name) : [name];
+    const staleAliases = [name];
     const currentAliases = new Set(getCommunityRegistryAliases(withOnlyProvenUpdatingName(community)));
     const aliasesToForget = staleAliases.filter((alias) => !currentAliases.has(alias));
     const aliasHistory = getTrackedAliasHistory(community, pkc._updatingCommunities);

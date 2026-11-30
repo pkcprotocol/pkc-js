@@ -1,12 +1,5 @@
 import { forbiddenKeysOf } from "../../../unknown-props.js";
-import {
-    getEquivalentCommunityAddresses,
-    hideClassPrivateProps,
-    isStringDomain,
-    removeNullUndefinedValues,
-    timestamp,
-    withSortedKeys
-} from "../../../util.js";
+import { hideClassPrivateProps, isStringDomain, removeNullUndefinedValues, timestamp, withSortedKeys } from "../../../util.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { PKCError } from "../../../pkc-error.js";
 import path from "path";
@@ -723,6 +716,8 @@ export class DbHandler {
         this._createAuthorIndexes();
 
         if (needToMigrate) {
+            // v50, before the sweeps below so they do not verify rows that are about to go
+            if (currentDbVersion < 50) this._purgeCommentsAndEditsSignedForAnEthName();
             await this._purgeCommentsWithInvalidSchemaOrSignature();
             await this._purgeCommentEditsWithInvalidSchemaOrSignature();
             await this._purgePublicationTablesWithDuplicateSignatures();
@@ -1111,6 +1106,45 @@ export class DbHandler {
             }
         }
         log(`copyTable: copied table ${srcTable} to table ${dstTable}`);
+    }
+
+    // v50 (issue #636), the one place pkc-js names a TLD. `x.bso` used to be an alias of the ENS name `x.eth`, so a
+    // community named `x.bso` holds comments its authors signed for `x.eth`, most of them from before the community
+    // took the `.bso` spelling. The two are different names now, in different registries: such a comment does not
+    // belong to this community, a client rejects every page that carries one, and nobody but its author could sign it
+    // again. They are deleted here, once, on the upgrade to v50, together with everything under them (a reply cannot
+    // be reached without its parent) and with the comment edits signed that way. A community that is itself named
+    // with `.eth` keeps its own. A comment signed for any other name than the community's (one it had before a
+    // rename) is not touched: the community identity rule hides it, and renaming back shows it again.
+    private _purgeCommentsAndEditsSignedForAnEthName() {
+        const log = this._log;
+        const ownAddress = this._community.address;
+        const signedForAnEthName = `lower(communityName) LIKE '%.eth' AND communityName != ?`;
+        const cids = (
+            this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE ${signedForAnEthName} ORDER BY rowid ASC`).all(ownAddress) as {
+                cid: string;
+            }[]
+        ).map((row) => row.cid);
+        const alreadyPurgedCids = new Set<string>();
+        for (const cid of cids) {
+            if (alreadyPurgedCids.has(cid)) continue; // went with an ancestor
+            for (const purged of this.purgeComment(cid)) {
+                alreadyPurgedCids.add(purged.commentTableRow.cid);
+                addAllCidsUnderPurgedCommentToBeRemoved(this._community, purged);
+            }
+        }
+        // The comments that stay and lose an edit get a new CommentUpdate
+        const cidsOfEditedComments = (
+            this._db.prepare(`SELECT DISTINCT commentCid FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).all(ownAddress) as {
+                commentCid: string;
+            }[]
+        ).map((row) => row.commentCid);
+        const deletedEdits = this._db.prepare(`DELETE FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).run(ownAddress).changes;
+        if (cidsOfEditedComments.length > 0) this.forceUpdateOnAllCommentsWithCid(cidsOfEditedComments);
+        if (alreadyPurgedCids.size > 0 || deletedEdits > 0)
+            log(
+                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, and ${deletedEdits} comment edits signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
+            );
     }
 
     private async _purgePublicationTablesWithDuplicateSignatures() {
@@ -1511,30 +1545,22 @@ export class DbHandler {
     // The community identity rule (issue #401), the SQL twin of createCommunityIdentityRowFilter: the rows that belong in
     // this community's pages, counts and stats, by the community fields the comment's author signed. It is the rule client
     // page verification applies, so the community never hides a row a client would accept. A community with a name admits
-    // rows whose communityName is NULL or is that name or its .eth/.bso alias. A community without a name admits rows whose
+    // rows whose communityName is NULL or is exactly that name (issue #636). A community without a name admits rows whose
     // communityPublicKey is NULL (pre-v37 domain rows) or is its key, which is its address. Always on, for every query.
     private _communityIdentityClause(alias: string): { clause: string; params: string[] } {
         const address = this._community.address;
-        if (isStringDomain(address)) {
-            const names = getEquivalentCommunityAddresses(address);
-            return {
-                clause: `(${alias}.communityName IS NULL OR ${alias}.communityName IN (${names.map(() => "?").join(", ")}))`,
-                params: names
-            };
-        }
+        if (isStringDomain(address)) return { clause: `(${alias}.communityName IS NULL OR ${alias}.communityName = ?)`, params: [address] };
         return { clause: `(${alias}.communityPublicKey IS NULL OR ${alias}.communityPublicKey = ?)`, params: [address] };
     }
 
     private _communityIdentityClauseNamed(alias: string, paramPrefix: string): { clause: string; params: Record<string, string> } {
         const address = this._community.address;
         if (isStringDomain(address)) {
-            const params: Record<string, string> = {};
-            const placeholders = getEquivalentCommunityAddresses(address).map((name, i) => {
-                const paramName = `${paramPrefix}CommunityName${i}`;
-                params[paramName] = name;
-                return `:${paramName}`;
-            });
-            return { clause: `(${alias}.communityName IS NULL OR ${alias}.communityName IN (${placeholders.join(", ")}))`, params };
+            const paramName = `${paramPrefix}CommunityName`;
+            return {
+                clause: `(${alias}.communityName IS NULL OR ${alias}.communityName = :${paramName})`,
+                params: { [paramName]: address }
+            };
         }
         const paramName = `${paramPrefix}CommunityKey`;
         return {

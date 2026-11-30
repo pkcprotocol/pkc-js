@@ -1,7 +1,7 @@
 import { isEmpty, omit } from "remeda";
 import type { CommunityIpfsType } from "./types.js";
 import { getPKCAddressFromPublicKeySync } from "../signer/util.js";
-import { areEquivalentCommunityAddresses, isStringDomain } from "../util.js";
+import { isStringDomain } from "../util.js";
 import { PKCError } from "../pkc-error.js";
 
 const runtimeOnlyCommunityFields = ["address", "publicKey", "shortAddress", "nameResolved"] as const;
@@ -47,7 +47,7 @@ export function findCommunityRecordNameMismatch(opts: {
 }): PKCError | undefined {
     if (!opts.requestedName) return undefined;
     const recordName = getCommunityNameFromWire(opts.record as LooseCommunityIpfs);
-    if (recordName && areEquivalentCommunityAddresses(recordName, opts.requestedName)) return undefined;
+    if (recordName && recordName === opts.requestedName) return undefined;
     return new PKCError("ERR_COMMUNITY_RECORD_NAME_DOES_NOT_MATCH_REQUESTED_NAME", {
         requestedName: opts.requestedName,
         recordName,

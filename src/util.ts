@@ -34,7 +34,6 @@ import { DecryptedChallengeRequestPublicationSchema } from "./pubsub-messages/sc
 import EventEmitter from "events";
 import { RemoteCommunity } from "./community/remote-community.js";
 import pTimeout from "p-timeout";
-import { areEquivalentNames } from "./domain-util.js";
 import { of as calculateIpfsCidV0Lib } from "typestub-ipfs-only-hash";
 import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 import { sha256 } from "js-sha256";
@@ -508,20 +507,9 @@ export async function genToArray<T>(gen: AsyncIterable<T>): Promise<T[]> {
     return out;
 }
 
-// Re-exported from the dependency-free leaf module so schema files can import them without
+// Re-exported from the dependency-free leaf module so schema files can import it without
 // pulling in this module (see src/domain-util.ts).
-export { isStringDomain, isEthAliasDomain, normalizeEthAliasDomain, areEquivalentNames } from "./domain-util.js";
-
-export function areEquivalentCommunityAddresses(addressA: string, addressB: string): boolean {
-    return areEquivalentNames(addressA, addressB);
-}
-
-export function getEquivalentCommunityAddresses(address: string): string[] {
-    const lower = address.toLowerCase();
-    if (lower.endsWith(".bso")) return [address, address.slice(0, -4) + ".eth"];
-    if (lower.endsWith(".eth")) return [address, address.slice(0, -4) + ".bso"];
-    return [address];
-}
+export { isStringDomain } from "./domain-util.js";
 
 export function isIpns(x: string) {
     // This function will test if a string is of IPNS address (12D)

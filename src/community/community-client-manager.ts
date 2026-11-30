@@ -18,7 +18,6 @@ import { getCommunityNameFromWire } from "./community-wire.js";
 import { getPKCAddressFromPublicKeySync } from "../signer/util.js";
 
 import {
-    areEquivalentCommunityAddresses,
     fetchAndValidateIpnsRecordFromGateway,
     hideClassPrivateProps,
     ipnsNameToIpnsOverPubsubTopic,
@@ -226,10 +225,6 @@ export class CommunityClientsManager extends PKCClientsManager {
 
     protected _getCommunityAddressFromInstance(): string {
         return this._community.address;
-    }
-
-    private _areEquivalentCommunityAddresses(addressA: string, addressB: string): boolean {
-        return areEquivalentCommunityAddresses(addressA, addressB);
     }
 
     private _deriveAddressFromWireRecord(communityJson: CommunityIpfsType): string {
@@ -850,7 +845,7 @@ export class CommunityClientsManager extends PKCClientsManager {
         // by nothing yet. A dropped name may now point at another community, which is not a key migration of this one.
         const nameStillIdentifiesCommunity = () => {
             const identifyingName = isStringDomain(this._community.address) ? this._community.address : this._community.name;
-            return Boolean(identifyingName && areEquivalentCommunityAddresses(identifyingName, name));
+            return Boolean(identifyingName && identifyingName === name);
         };
         this._nameResolveInFlight = true;
         this._resolveCommunityNameWithoutUpdatingState({
@@ -1091,10 +1086,7 @@ export class CommunityClientsManager extends PKCClientsManager {
                 const previousForKey = this._pkc._memCaches.communityForPublishing.get(identityPublicKey, { allowStale: true });
                 // A record that dropped or changed the name the key was cached under: the entry under the old name
                 // must not answer a publication addressed to it, which has to fetch and be refused instead
-                if (
-                    previousForKey?.name &&
-                    (!communityForPublishing.name || !areEquivalentCommunityAddresses(previousForKey.name, communityForPublishing.name))
-                )
+                if (previousForKey?.name && (!communityForPublishing.name || previousForKey.name !== communityForPublishing.name))
                     this._pkc._memCaches.communityForPublishing.delete(previousForKey.name);
                 // The entry under the name answers publications addressed to the name, so it is written only
                 // for a name that leads to this key: the one this community was asked for by, or the one its
@@ -1104,12 +1096,10 @@ export class CommunityClientsManager extends PKCClientsManager {
                 const nameLeadsToThisKey =
                     !recordName ||
                     (isStringDomain(this._community.address)
-                        ? areEquivalentCommunityAddresses(this._community.address, recordName)
+                        ? this._community.address === recordName
                         : // The verdict describes the name of the record applied so far, which this record may
                           // have just changed: it vouches only for that name
-                          this._community.nameResolved === true &&
-                          Boolean(this._community.name) &&
-                          areEquivalentCommunityAddresses(this._community.name!, recordName));
+                          this._community.nameResolved === true && Boolean(this._community.name) && this._community.name! === recordName);
                 if (nameLeadsToThisKey) this._pkc._memCaches.communityForPublishing.set(anchorIdentityAddress, communityForPublishing);
                 else if (
                     recordName &&
@@ -1338,7 +1328,7 @@ export class CommunityClientsManager extends PKCClientsManager {
                 let terminalIpnsName = ipnsName;
                 let ipnsHops: string[] = [ipnsName];
                 const recordSignatureAddress = getPKCAddressFromPublicKeySync(communityIpfs.signature.publicKey);
-                if (!this._areEquivalentCommunityAddresses(recordSignatureAddress, ipnsName)) {
+                if (recordSignatureAddress !== ipnsName) {
                     const chain = await this._resolveIpnsChainViaGateway(gatewayUrl, ipnsName, abortController.signal);
                     if (chain.terminalCidV0 !== calculatedCommunityCidFromBody)
                         throw new PKCError("ERR_GATEWAY_IPNS_RECORD_CHAIN_INVALID", {
@@ -1352,7 +1342,7 @@ export class CommunityClientsManager extends PKCClientsManager {
                     ipnsHops = chain.ipnsHops;
                     terminalIpnsName = chain.ipnsHops[chain.ipnsHops.length - 1];
                     // The content must be signed by the terminal key the chain ends at.
-                    if (!this._areEquivalentCommunityAddresses(recordSignatureAddress, terminalIpnsName))
+                    if (recordSignatureAddress !== terminalIpnsName)
                         throw new PKCError("ERR_GATEWAY_IPNS_RECORD_CHAIN_INVALID", {
                             reason: "Community record signature key does not match the terminal IPNS name of the chain",
                             recordSignatureAddress,
@@ -1741,11 +1731,11 @@ export class CommunityClientsManager extends PKCClientsManager {
         const claimedAnchor = communityJson.anchor?.publicKey;
         if (!claimedAnchor) return ipnsHops; // not a delegated record
         const loadedName = ipnsHops[0];
-        if (this._areEquivalentCommunityAddresses(claimedAnchor, loadedName)) return ipnsHops; // claims the name it was loaded from
+        if (claimedAnchor === loadedName) return ipnsHops; // claims the name it was loaded from
 
         const provenHops = await resolveChainOfClaimedAnchor(claimedAnchor);
         const anchorDelegatesTo = provenHops[provenHops.length - 1];
-        if (!this._areEquivalentCommunityAddresses(anchorDelegatesTo, loadedName))
+        if (anchorDelegatesTo !== loadedName)
             throw new PKCError("ERR_COMMUNITY_RECORD_ANCHOR_CLAIM_IS_NOT_ENDORSED", {
                 claimedAnchor,
                 // The key that signed the record and whose IPNS record we loaded it from, i.e. the key
@@ -1779,12 +1769,10 @@ export class CommunityClientsManager extends PKCClientsManager {
         const terminalIpnsName = communityIpnsHops[communityIpnsHops.length - 1];
         const communityInstanceAddress = this._getCommunityAddressFromInstance();
         const recordAddress = this._deriveAddressFromWireRecord(communityJson);
-        const addressMatchesInstance = this._areEquivalentCommunityAddresses(recordAddress, communityInstanceAddress);
+        const addressMatchesInstance = recordAddress === communityInstanceAddress;
         // When address is a domain but we loaded via publicKey fallback, the record's derived address
         // might be the publicKey (if the record has no name field) — also accept that as a match
-        const addressMatchesPublicKey = this._community.publicKey
-            ? this._areEquivalentCommunityAddresses(recordAddress, this._community.publicKey)
-            : false;
+        const addressMatchesPublicKey = this._community.publicKey ? recordAddress === this._community.publicKey : false;
         // Accept when user loaded by raw IPNS key and the record's signature key matches the
         // TERMINAL name of the resolved chain. For a non-delegated community terminal === anchor,
         // so this is the original behaviour. For a delegated community the content is signed by the
@@ -1795,10 +1783,7 @@ export class CommunityClientsManager extends PKCClientsManager {
         // by is checked by each loader against the name IT asked for (findCommunityRecordNameMismatch),
         // because loaders by name and by key share this updating instance and a record that dropped
         // or changed its name is valid for a loader by key. This check is only about the key.
-        const signatureKeyMatchesTerminal = this._areEquivalentCommunityAddresses(
-            getPKCAddressFromPublicKeySync(communityJson.signature.publicKey),
-            terminalIpnsName
-        );
+        const signatureKeyMatchesTerminal = getPKCAddressFromPublicKeySync(communityJson.signature.publicKey) === terminalIpnsName;
         if (!addressMatchesInstance && !addressMatchesPublicKey && !signatureKeyMatchesTerminal) {
             // Did the gateway supply us with a different community's ipns
 

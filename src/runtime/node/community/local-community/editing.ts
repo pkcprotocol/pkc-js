@@ -47,6 +47,11 @@ export async function parseRolesToEdit(
 ): Promise<NonNullable<InternalCommunityRecordAfterFirstUpdateType["roles"]>> {
     for (const [roleAddress, roleValue] of Object.entries(newRawRoles)) {
         if (roleValue === undefined || roleValue === null) continue; // skip removals
+        // A role is matched to an author by the exact name the author published, and a published name is never
+        // spelled with an uppercase letter (ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER), so this entry could not match
+        // anybody. Before the resolve, which costs a network round trip. Issue #636.
+        if (isStringDomain(roleAddress) && doesDomainAddressHaveCapitalLetter(roleAddress))
+            throw new PKCError("ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER", { roleAddress });
         // Use community._clientsManager (not community._pkc) so nameResolver state changes emit on the community's clients
         if (isStringDomain(roleAddress)) {
             let resolved: string | null;
@@ -71,10 +76,38 @@ export async function parseRolesToEdit(
     return <NonNullable<CommunityIpfsType["roles"]>>omitBy(newRawRoles, (val, key) => val === undefined || val === null);
 }
 
+// The author names an owner types into challenge settings: `exclude[].names`, and the `addresses` option of the
+// built-in whitelist and blacklist. They are matched to an author by the exact name the author published, which never
+// has an uppercase letter, so an entry spelled with one matches nobody: a blacklist entry `Spammer.bso` would let
+// `spammer.bso` through without a word. Checked here, when the owner saves the settings, and not in the challenges'
+// validateChallengeSettings hooks: those also run when a community starts, and settings stored before this rule must
+// not stop a community from starting. Issue #636.
+const CHALLENGES_WITH_ADDRESS_LIST = ["whitelist", "blacklist"];
+function throwIfChallengeSettingsListANameWithCapitalLetter(
+    challengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
+): void {
+    for (const [challengeIndex, setting] of challengeSettings.entries()) {
+        for (const [excludeIndex, exclude] of (setting.exclude ?? []).entries())
+            for (const name of exclude.names ?? [])
+                if (doesDomainAddressHaveCapitalLetter(name))
+                    throw new PKCError("ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER", { name, challengeIndex, excludeIndex });
+        const addresses = setting.name && CHALLENGES_WITH_ADDRESS_LIST.includes(setting.name) ? setting.options?.addresses : undefined;
+        if (typeof addresses !== "string") continue;
+        for (const address of addresses.split(",").map((entry) => entry.trim()))
+            if (isStringDomain(address) && doesDomainAddressHaveCapitalLetter(address))
+                throw new PKCError("ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER", {
+                    address,
+                    challengeIndex,
+                    challengeName: setting.name
+                });
+    }
+}
+
 export async function parseChallengesToEdit(
     community: LocalCommunity,
     newChallengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
 ): Promise<NonNullable<Pick<InternalCommunityRecordAfterFirstUpdateType, "challenges" | "_usingDefaultChallenge">>> {
+    throwIfChallengeSettingsListANameWithCapitalLetter(newChallengeSettings);
     // A dedicated pass first, before anything below is derived or persisted, so an invalid edit is rejected
     // whole. Failures are aggregated across every challenge rather than thrown one at a time.
     await throwIfChallengeSettingsAreInvalid({
@@ -152,7 +185,7 @@ export async function validateNewAddressBeforeEditing(community: LocalCommunity,
         });
     if (doesDomainAddressHaveCapitalLetter(newAddress))
         throw new PKCError("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER", { communityAddress: newAddress });
-    // Check if any other community already has the new address as its name (exact or .eth/.bso alias) or its key. This
+    // Check if any other community already has the new address as its name or its key. This
     // community's own entry is skipped by its key, which unlike its address does not change with the edit. Not
     // community.publicKey: that is undefined on a domain-addressed community that has not published a record yet
     const existingEquivalent = findCommunitiesEntry(
