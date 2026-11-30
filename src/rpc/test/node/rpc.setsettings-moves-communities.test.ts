@@ -386,6 +386,45 @@ describe("setSettings moves started communities to the new pkc", () => {
         expect(startedCommunity().exports.length, "the running community must hold both exports").to.equal(2);
     }, 300_000);
 
+    it("an exports subscription still reports exports after a restart that failed in setSettings", async () => {
+        const { server, privateServer, client, community, rpcUrl, startedCommunity } = await setup({ startedBy: "client" });
+        const lateClient = await mockPKC({ pkcRpcClientsOptions: [rpcUrl], dataPath: undefined });
+        pkcsToDestroy.push(lateClient);
+        // as in the test above: the exports instance is the started community itself
+        privateServer._exportCommunityInstances.clear();
+        const opened = (await lateClient.createCommunity({ address: community.address })) as RpcLocalCommunity;
+        expect(privateServer._exportCommunityInstances.get(community.address)).to.equal(startedCommunity());
+        // a listener keeps the client's exports subscription open across the settings change; without one the client
+        // subscribes again for each export() and would not notice
+        opened.on("exportschange", () => {});
+        await pollUntil(() => Object.values(server.subscriptionCleanups).flatMap((cleanups) => Object.keys(cleanups)).length >= 4, {
+            timeoutMs: 10_000,
+            message: "the exports subscription must be open on the server"
+        });
+
+        const rpcClient = client.clients.pkcRpcClients[rpcUrl];
+        const current = rpcClient.settings!.pkcOptions;
+        vi.spyOn(LocalCommunity.prototype, "start").mockRejectedValueOnce(new Error("restart on the new pkc failed"));
+        await rpcClient.setSettings({
+            pkcOptions: {
+                resolveAuthorNames: current.resolveAuthorNames,
+                validatePages: current.validatePages,
+                publishInterval: current.publishInterval,
+                updateInterval: current.updateInterval,
+                noData: current.noData,
+                httpRoutersOptions: current.httpRoutersOptions,
+                userAgent: "exports-after-failed-restart"
+            }
+        });
+        expect(community.address in privateServer._startedCommunities, "the restart must have failed").to.equal(false);
+
+        const { exportId } = await opened.export();
+        await pollUntil(() => opened.exports.some((record) => record.exportId === exportId && record.progress === 1), {
+            timeoutMs: 30_000,
+            message: `the subscriber must see the export complete: ${JSON.stringify(opened.exports)}`
+        });
+    }, 300_000);
+
     it("a comment subscription the client ends while setSettings is re-binding it stays ended", async () => {
         const { server, client, community, remote, rpcUrl } = await setup({ startedBy: "auto-start" });
         const post = await publishRandomPost({ communityAddress: community.address, pkc: remote });

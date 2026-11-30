@@ -2340,17 +2340,24 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             sendEvent("exportschange", { records: records.map((r) => this._toWireExportRecord(r)) });
         community.on("exportschange", exportschangeListener);
 
-        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             community.removeListener("exportschange", exportschangeListener);
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
-        };
+        });
 
         // setSettings replaces a started community with a new instance, and its exports then run on that one. Nothing
         // is awaited between taking the listener off and putting it on, so an unsubscribe cannot land in between
         this._onSettingsChange[connectionId][subscriptionId] = async () => {
             const address = this._findCommunityAddress(parsedArgs);
-            const current = address ? this._exportCommunityInstances.get(address) : undefined;
-            if (!current || current === community) return;
+            let current = address ? this._exportCommunityInstances.get(address) : undefined;
+            if (!current) {
+                // The restart failed and the stopped instance was dropped from the cache. The next export creates a new
+                // one, which this subscription has to listen to, so create it now
+                current = await this._resolveLocalCommunityForExport(parsedArgs);
+                // the client may have ended the subscription while that was created
+                if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: subscriptionCleanup })) return;
+            }
+            if (current === community) return;
             community.removeListener("exportschange", exportschangeListener);
             community = current;
             community.on("exportschange", exportschangeListener);
