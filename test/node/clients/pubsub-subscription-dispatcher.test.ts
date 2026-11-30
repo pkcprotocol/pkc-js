@@ -9,7 +9,8 @@ import * as polyfill from "../../../dist/node/runtime/node/polyfill.js";
 // Issue #607. A kubo pubsub subscription is a request whose response never ends, so it keeps one connection busy for
 // as long as the topic is subscribed. With every request to kubo in one undici pool, a node with N subscribed
 // communities had N busy clients in it, and the pool walks them all to find a free one: each request to kubo cost
-// time in proportion to the number of started communities. Subscriptions now have a dispatcher of their own.
+// time in proportion to the number of started communities. Each subscription now has a connection of its own, outside
+// any pool.
 describe("pubsub subscriptions do not share the HTTP connection pool of other requests", () => {
     const SUBSCRIPTIONS = 20;
     let server: http.Server;
@@ -37,11 +38,10 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
         await new Promise((resolve) => server.close(resolve));
     });
 
+    // undefined on a build that sends everything through the one global agent
+    const dispatchers = (polyfill as { httpDispatchers?: { ordinary: Agent; openPubsubSubscriptions: () => number } }).httpDispatchers;
     // the dispatcher that requests other than a subscription go through
-    const dispatcherOfOrdinaryRequests = () => {
-        const dispatchers = polyfill as { httpDispatchers?: { ordinary: Agent; pubsubSubscriptions: Agent } };
-        return dispatchers.httpDispatchers?.ordinary ?? (getGlobalDispatcher() as Agent);
-    };
+    const dispatcherOfOrdinaryRequests = () => dispatchers?.ordinary ?? (getGlobalDispatcher() as Agent);
 
     it("open subscriptions hold no connection of the pool that other requests to the same kubo use", async () => {
         for (let i = 0; i < SUBSCRIPTIONS; i++) {
@@ -61,8 +61,7 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
         // at most one connection per ordinary request made, none per subscription
         expect(ordinaryPool.connected, "connections in the pool of ordinary requests").to.be.at.most(5);
 
-        const dispatchers = polyfill as { httpDispatchers?: { ordinary: Agent; pubsubSubscriptions: Agent } };
-        expect(dispatchers.httpDispatchers?.pubsubSubscriptions.stats[origin]?.running).to.equal(SUBSCRIPTIONS);
+        expect(dispatchers?.openPubsubSubscriptions()).to.equal(SUBSCRIPTIONS);
     });
 
     it("a path that only looks like a subscription is an ordinary request", async () => {
@@ -71,11 +70,24 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
             await response.text();
             expect(response.status).to.equal(200);
         }
-        // none of them was sent to the subscriptions' dispatcher, which still has the subscriptions and nothing else
-        const dispatchers = polyfill as { httpDispatchers?: { ordinary: Agent; pubsubSubscriptions: Agent } };
-        const subscriptionsPool = dispatchers.httpDispatchers?.pubsubSubscriptions.stats[origin];
-        expect(subscriptionsPool?.running).to.equal(SUBSCRIPTIONS);
-        expect(subscriptionsPool?.connected).to.equal(SUBSCRIPTIONS);
+        // none of them was taken for a subscription
+        expect(dispatchers?.openPubsubSubscriptions()).to.equal(SUBSCRIPTIONS);
         expect(dispatcherOfOrdinaryRequests().stats[origin].running).to.equal(0);
+    });
+
+    it("a subscription that fails to connect leaves nothing behind", async () => {
+        const before = dispatchers?.openPubsubSubscriptions();
+        // nothing listens on port 9 of this machine
+        await expect(fetch("http://127.0.0.1:9/api/v0/pubsub/sub?arg=topic", { method: "POST" })).rejects.toThrow();
+        await expect.poll(() => dispatchers?.openPubsubSubscriptions()).to.equal(before);
+    });
+
+    it("the connection of a subscription is closed when the subscription ends", async () => {
+        const connectionsOnServer = () => new Promise<number>((resolve) => server.getConnections((_error, count) => resolve(count)));
+        expect(await connectionsOnServer()).to.be.at.least(SUBSCRIPTIONS);
+        // what an unsubscribe does: kubo-rpc-client aborts the request
+        for (const controller of openSubscriptions) controller.abort();
+        await expect.poll(() => dispatchers?.openPubsubSubscriptions()).to.equal(0);
+        await expect.poll(connectionsOnServer).to.be.at.most(5);
     });
 });
