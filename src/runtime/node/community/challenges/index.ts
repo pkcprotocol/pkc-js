@@ -309,7 +309,6 @@ const callGetChallenge = async ({
     slowWarningTimer.unref?.();
     try {
         challengeOrChallengeResult = await challengeFile.getChallenge({
-            challengeSettings: communityChallengeSettings,
             challengeRequestMessage,
             challengeIndex,
             challengeAnswer: challengeRequestMessage.challengeAnswers?.[String(challengeIndex)],

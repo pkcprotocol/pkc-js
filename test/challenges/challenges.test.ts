@@ -1681,7 +1681,6 @@ describe("whitelist/blacklist match a listed name only as the exact name the aut
             comment: { author: { address: authorName }, signature: { publicKey: signer.publicKey } }
         } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
         return challengeFile.getChallenge({
-            challengeSettings,
             challengeRequestMessage,
             community,
             challengeIndex: 0,

@@ -1,8 +1,39 @@
 import { PKCError } from "../../../../pkc-error.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { challengeFileLog, loadChallengeFileFromCommunityChallengeSettings } from "./index.js";
-import type { ChallengeFile, CommunityChallengeSetting } from "../../../../community/types.js";
+import type {
+    ChallengeFile,
+    ChallengeValidationCommunity,
+    CommunityChallengeSetting,
+    RpcInternalCommunityRecordBeforeFirstUpdateType
+} from "../../../../community/types.js";
+import { clone, omit } from "remeda";
 import type { PKCWithSettingsChallenges } from "./index.js";
+
+const deepFreeze = <T>(value: T): T => {
+    if (value && typeof value === "object" && !Object.isFrozen(value)) {
+        Object.freeze(value);
+        for (const nested of Object.values(value)) deepFreeze(nested);
+    }
+    return value;
+};
+
+// The `community` a validateChallengeSettings hook receives (issue #649), built from the owner's RPC view of the
+// community: LocalCommunity.toJSONInternalRpcBeforeFirstUpdate().localCommunity, with the edit laid over it on the
+// edit path. A frozen deep copy, so nothing a hook does reaches the instance, and the instance changing later does
+// not change what the hook was shown. The signer in that view already has no private key.
+export function buildChallengeValidationCommunity(
+    localCommunity: RpcInternalCommunityRecordBeforeFirstUpdateType["localCommunity"]
+): ChallengeValidationCommunity {
+    const withoutDerivedOrRuntimeFields = omit(localCommunity, [
+        "challenges",
+        "_usingDefaultChallenge",
+        "started",
+        "startedState",
+        "anchorRecordSequence"
+    ]);
+    return deepFreeze(clone(withoutDerivedOrRuntimeFields));
+}
 
 // One challenge's rejection, as it appears in the aggregated edit-path throw and in the per-challenge
 // start-path error events. `challengeName` is settings.challenges[i].name, or its `path` for a challenge
@@ -31,11 +62,13 @@ export function validateChallengeSettingsAgainstChallengeFile({
     challengeSettings,
     challengeFile,
     challengeIndex,
+    community,
     log
 }: {
     challengeSettings: CommunityChallengeSetting;
     challengeFile: ChallengeFile;
     challengeIndex: number;
+    community: ChallengeValidationCommunity; // see buildChallengeValidationCommunity
     log: Logger; // the caller's logger; the validate hook gets a child of it (challengeFileLog)
 }): PKCError | undefined {
     const challengeName = describeChallenge(challengeSettings);
@@ -79,7 +112,8 @@ export function validateChallengeSettingsAgainstChallengeFile({
     if (challengeFile.validateChallengeSettings)
         try {
             challengeFile.validateChallengeSettings({
-                challengeSettings,
+                community,
+                challengeIndex,
                 log: challengeFileLog({ log, communityChallengeSettings: challengeSettings, challengeIndex })
             });
         } catch (e) {
@@ -102,10 +136,12 @@ export function validateChallengeSettingsAgainstChallengeFile({
 // different failure from an invalid setting, so it propagates instead of being collected.
 export async function collectChallengeSettingsValidationFailures({
     challengeSettings,
+    community,
     pkc,
     log
 }: {
     challengeSettings: CommunityChallengeSetting[];
+    community: ChallengeValidationCommunity;
     pkc?: PKCWithSettingsChallenges;
     log: Logger;
 }): Promise<ChallengeSettingsValidationFailure[]> {
@@ -121,6 +157,7 @@ export async function collectChallengeSettingsValidationFailures({
             challengeSettings: communityChallengeSettings,
             challengeFile,
             challengeIndex,
+            community,
             log
         });
         if (error) failures.push({ challengeIndex, challengeName: describeChallenge(communityChallengeSettings), error });
@@ -132,16 +169,18 @@ export async function collectChallengeSettingsValidationFailures({
 // aggregated throw carrying every failure is safe and is the most useful thing for an owner-facing UI.
 export async function throwIfChallengeSettingsAreInvalid({
     challengeSettings,
+    community,
     pkc,
     communityAddress,
     log
 }: {
     challengeSettings: CommunityChallengeSetting[];
+    community: ChallengeValidationCommunity;
     pkc?: PKCWithSettingsChallenges;
     communityAddress?: string;
     log: Logger;
 }): Promise<void> {
-    const failures = await collectChallengeSettingsValidationFailures({ challengeSettings, pkc, log });
+    const failures = await collectChallengeSettingsValidationFailures({ challengeSettings, community, pkc, log });
     if (failures.length)
         throw new PKCError("ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES", {
             communityAddress,

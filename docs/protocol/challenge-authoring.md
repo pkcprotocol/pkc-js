@@ -39,10 +39,15 @@ you want core to catch typos for your challenge, declare your options.
 ### Layer 2: `validateChallengeSettings`
 
 ```ts
-validateChallengeSettings?: (args: { challengeSettings: CommunityChallengeSetting; log: Logger }) => void
+validateChallengeSettings?: (args: {
+    community: ChallengeValidationCommunity;
+    challengeIndex: number;
+    log: Logger;
+}) => void
 ```
 
-Add it to what your `ChallengeFileFactory` returns. Four rules:
+Both types are exported from `@pkcprotocol/pkc-js/challenges`, the arguments as `ValidateChallengeSettingsArgsInput`.
+Add the hook to what your `ChallengeFileFactory` returns. Five rules:
 
 -   **Optional.** A challenge with nothing semantic to check omits it. Layer 1 runs regardless.
 -   **Sync, and no network.** It runs on every community start, so an async validator that hit a third party
@@ -52,7 +57,19 @@ Add it to what your `ChallengeFileFactory` returns. Four rules:
     pkc-js import is needed. Core wraps it in a `PKCError` with code
     `ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED`, the original as `cause`, and your message in
     `details.validationError` (the part that survives RPC serialization, so write it for an owner to read).
--   **You get the whole `challengeSettings`.** Reject any field in it, `exclude` included.
+-   **Your entry is `community.settings.challenges[challengeIndex]`,** the same entry your factory received
+    as `challengeSettings`, so a hook defined inside the factory can read it from the closure instead. Neither
+    hook takes a `challengeSettings` argument of its own (issue #650). Reject any field in the entry,
+    `exclude` included.
+-   **You get the community, as the change would leave it.** `community` is the community in the state the
+    creation or edit would produce, not the state before it (issue #649), so you can refuse a community your
+    challenge cannot work with. For example, a tipping challenge refuses one with `features.pseudonymityMode`,
+    where replies are served under an alias key without `author.wallets`. It is the owner's RPC view of the
+    community (its public fields plus `settings`, the signer without its private key), as a frozen copy: a
+    write to it throws, which counts as a rejection. The public `challenges` array is left out because it is
+    derived from the `settings.challenges` being validated, so read `settings.challenges` instead: the whole
+    list, every challenge on the community with its options. On start it is the persisted state. A package that reads `community` should declare a pkc-js peer range that includes
+    the release that added it, since an older core passes none.
 
 Keep the factory itself cheap and non-throwing. The factory runs on load as well as on edit (start, DB
 migration, community creation), so a factory that threw on invalid options would fail community startup
@@ -66,12 +83,19 @@ code cares about what is wrong, not about which path noticed.
 
 | Path | Behavior |
 |---|---|
-| `community.edit()` | Rejected before anything is persisted. Failures are collected across every challenge and thrown as one `PKCError` with code `ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES`, whose `details.failures` is `{challengeIndex, challengeName, error}[]`, so an owner editing several challenges learns every failure at once |
+| `community.edit()` | Runs on **every** edit, whatever it changes, against the community as the edit would leave it: an edit of `features` can make a challenge unusable as surely as an edit of `settings.challenges`. Rejected before anything is persisted. Failures are collected across every challenge and thrown as one `PKCError` with code `ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES`, whose `details.failures` is `{challengeIndex, challengeName, error}[]`, so an owner editing several challenges learns every failure at once |
 | Community creation | Throws the same aggregated error. Nothing is persisted yet, so a throw is safe |
 | `community.start()` | Emits one `error` event per invalid challenge, each carrying `{challengeIndex, challengeName, communityAddress}` in `details`. The community still starts, and the errors are re-emitted on every start until the config is fixed |
 | `community.start()`, challenge cannot be loaded | Throws `ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD` before anything touches the network, whose `details.failures` is `{challengeIndex, challengeName?, path?, error}[]` (each `error` is `ERR_CHALLENGE_NOT_REGISTERED` for a `name` with no registered package, `ERR_FAILED_TO_IMPORT_CHALLENGE_FILE_FACTORY` for a `path` that does not import) and whose `details.availableChallengeNames` lists the names this node can run. The community stays offline until the owner removes the entry or installs the package again |
 | Running community, package uninstalled | Keeps running with the previous `community.challenges` record and emits the same `ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD` once. Challenge requests fail; the publisher's `reason` names the challenge, while `availableChallengeNames` stays in the owner's `error` details |
 | DB migration | Silent. Surfacing config errors in the middle of a schema migration the owner did not initiate is the worst possible moment, and start catches the same problem seconds later |
+
+Because every edit runs the hooks, a persisted config that no longer passes (one that a stricter version of
+your challenge now rejects, or one naming a package that is no longer installed) refuses every edit until the
+owner fixes that challenge, even an edit of something unrelated such as the title. The error names the
+challenge and the reason. An edit of `settings.challenges` that fixes or removes the entry is validated
+against the new list, so the owner can always fix things that way. An admin's `communityEdit` over pubsub goes through the
+same `edit()`, and a refusal reaches the publisher as a failed challenge verification.
 
 Start never throws over invalid options by design. A config that was persisted before a check existed, or
 one that a stricter version of your challenge now rejects, must not take an owner's community down. A
@@ -129,7 +153,12 @@ is answered with the stored result and its cid instead of a duplicate error, onc
 
 ## Deciding who the author is
 
-`getChallenge({ challengeSettings, challengeRequestMessage, challengeIndex, challengeAnswer, community, authorIdentityMatcher })`.
+`getChallenge({ challengeRequestMessage, challengeIndex, challengeAnswer, community, authorIdentityMatcher, log })`.
+
+Your settings are `community.settings.challenges[challengeIndex]`, or the `challengeSettings` your factory received. The
+factory is called again for each entry on every challenge request, so reading them from its closure is never stale,
+and it keeps the entry the exchange started with if the owner edits `settings.challenges` meanwhile. `getChallenge`
+takes no `challengeSettings` argument of its own (issue #650).
 
 `challengeAnswer` is this challenge's own pre-answer: the string the author put under key `String(challengeIndex)` in `challengeRequestMessage.challengeAnswers`, or `undefined` when they sent none for it. Read it instead of indexing `challengeAnswers` yourself. An author who pre-answers only some challenges sends no key for the others, so `undefined` means "ask the author" (return a `challenge`), not "wrong".
 
@@ -150,7 +179,7 @@ callers have no community: the RPC server, when it lists the registered challeng
 one too.
 
 That buffer is readable by every client of the node's RPC server through `getLogs`, not only by the community's
-owner, so do not log secrets from `challengeSettings.options` (API keys, RPC URLs that embed one).
+owner, so do not log secrets from your settings' `options` (API keys, RPC URLs that embed one).
 
 If your challenge decides anything from **who** is publishing (an allow list, a deny list, a role check),
 use `authorIdentityMatcher` rather than comparing strings against `author.address`. That field is
@@ -195,6 +224,21 @@ challenge request and resolves the author's name at most once, so call it freely
 Communities carrying config that has been quietly broken all along (a typo'd key, a missing required
 option) begin emitting `error` events at boot once these checks ship. That is the intended outcome, but it
 looks like a new bug to whoever sees it first.
+
+Issue #650 removed the `challengeSettings` argument from `getChallenge` and `validateChallengeSettings`. A package
+whose hooks read it takes the entry from its factory instead:
+
+```ts
+function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting; log: Logger }) {
+    return {
+        type: "text/plain",
+        getChallenge: (args: GetChallengeArgsInput) => getChallenge({ ...args, challengeSettings }),
+        validateChallengeSettings: (args: ValidateChallengeSettingsArgsInput) => validate({ ...args, challengeSettings })
+    };
+}
+```
+
+or reads `community.settings.challenges[challengeIndex]` inside the hook.
 
 ## Key files
 

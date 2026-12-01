@@ -10,7 +10,7 @@ import { validatePageSortFileFactory } from "../../dist/node/page-sorts.js";
 import { createMockNameResolver } from "../../dist/node/test/test-util.js";
 import type { DecryptedChallengeRequestMessageTypeWithCommunityAuthor } from "../../dist/node/pubsub-messages/types.js";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
-import type { ChallengeFileFactoryInput, PageSortFileFactoryInput } from "../../dist/node/community/types.js";
+import type { ChallengeFileFactoryInput, ChallengeValidationCommunity, PageSortFileFactoryInput } from "../../dist/node/community/types.js";
 import signers from "../fixtures/signers.js";
 
 // Issue #625: the `log` pkc-js hands to a challenge package, a page sort package and a name resolver is always
@@ -76,7 +76,9 @@ describe("the log handed to a challenge package (#625)", () => {
 
     it("the factory and validateChallengeSettings receive a log under challenge:<name> with the entry's challengeIndex", async () => {
         seenLogs.length = 0;
-        const failures = await collectChallengeSettingsValidationFailures({ challengeSettings, pkc, log: communityLog() });
+        // what the hook is shown of the community is irrelevant here; issue #649's tests cover it
+        const community = Object.freeze({}) as ChallengeValidationCommunity;
+        const failures = await collectChallengeSettingsValidationFailures({ challengeSettings, community, pkc, log: communityLog() });
         expect(failures).to.deep.equal([]);
 
         for (const where of ["factory", "validateChallengeSettings"]) {

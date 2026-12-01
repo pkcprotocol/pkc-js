@@ -19,7 +19,7 @@ import { SignerWithPublicKeyAddress } from "../../../../signer/index.js";
 import { getIpfsKeyFromPrivateKey, getPublicKeyFromPrivateKey } from "../../../../signer/util.js";
 import { findStartedCommunity } from "../../../../pkc/tracked-instance-registry-util.js";
 import { getCommunityChallengeFromCommunityChallengeSettings } from "../challenges/index.js";
-import { throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
+import { buildChallengeValidationCommunity, throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
 import { derivePublicPageSorts, resolvePageSortsOrThrow } from "../page-sorts/index.js";
 import type {
     CommunityIpfsType,
@@ -344,6 +344,7 @@ export async function createNewLocalCommunityDb(community: LocalCommunity) {
     // so a refused creation leaves nothing on disk (issue #540).
     await throwIfChallengeSettingsAreInvalid({
         challengeSettings: community.settings.challenges!,
+        community: buildChallengeValidationCommunity(community.toJSONInternalRpcBeforeFirstUpdate().localCommunity),
         pkc: community._pkc,
         communityAddress: community.address,
         log: community._log
