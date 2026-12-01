@@ -122,9 +122,6 @@ export async function throwIfEditLeavesChallengesInvalid({
     parsedRoles: InternalCommunityRecordAfterFirstUpdateType["roles"] | undefined;
     pagesEdit: PagesEdit | undefined;
 }): Promise<void> {
-    // Only when the owner saves settings.challenges, never on a start or another edit, so names stored before #636
-    // cannot block anything. Before the hooks, as it ran before them when it lived in parseChallengesToEdit.
-    if (edit.settings?.challenges) throwIfChallengeSettingsListANameWithCapitalLetter(edit.settings.challenges);
     // settings is replaced wholesale by an edit that carries it
     const settingsAfterEdit = edit.settings ?? community.settings;
     const communityAfterEdit = buildChallengeValidationCommunity({
@@ -143,11 +140,13 @@ export async function throwIfEditLeavesChallengesInvalid({
     });
 }
 
-// Derives the public challenges from settings.challenges that throwIfEditLeavesChallengesInvalid has already accepted.
+// Runs only for an edit that carries settings.challenges, after throwIfEditLeavesChallengesInvalid has accepted them:
+// refuses a listed name with an uppercase letter (issue #636), then derives the public challenges.
 export async function parseChallengesToEdit(
     community: LocalCommunity,
     newChallengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
 ): Promise<NonNullable<Pick<InternalCommunityRecordAfterFirstUpdateType, "challenges" | "_usingDefaultChallenge">>> {
+    throwIfChallengeSettingsListANameWithCapitalLetter(newChallengeSettings);
     return {
         challenges: await Promise.all(
             newChallengeSettings.map(

@@ -150,6 +150,15 @@ describeSkipIfRpc(`validateChallengeSettings receives the community and runs on 
             await community.delete();
         });
 
+        // pageSorts is derived from settings.pages, so the hook must see the sorts the edit installs, not the current ones
+        it(`the hook sees the pageSorts an edit of settings.pages installs`, async () => {
+            const community = await createWithChallenge();
+            await community.edit({ settings: { ...community.settings, pages: { posts: [{ name: "new", preloaded: true }] } } });
+            const seenPostSorts = lastSeen(community.address)?.pageSorts?.posts;
+            expect(seenPostSorts && Object.keys(seenPostSorts)).to.deep.equal(["new"]);
+            await community.delete();
+        });
+
         it(`refuses a features-only edit that the challenge cannot work with, and persists nothing`, async () => {
             const community = await createWithChallenge();
             const error = await editError(() => community.edit({ features: { pseudonymityMode: "per-post" } }));
