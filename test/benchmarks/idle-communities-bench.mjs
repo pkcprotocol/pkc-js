@@ -65,9 +65,14 @@
 //                            connection of each community holds (issue #607). In one synchronous run, so that no
 //                            community does anything in between: the cached prepared statements of every
 //                            community are dropped, then every connection is closed, then every one is opened
-//                            again, with node's memory and file descriptors read after each step. Reopening shows
-//                            whether the memory a close freed is used again or the process grows. The connections
-//                            are closed behind the back of the communities, which is for measuring only
+//                            again, with node's memory and file descriptors read after each step. glibc keeps
+//                            freed memory in its arena, so a close gives little back and the reopen takes it
+//                            again: a last step opens a second connection per community next to the first, whose
+//                            growth is what one open connection costs. Negative numbers in perCommunityKb are
+//                            growth. The connections are closed behind the back of the communities, which is for
+//                            measuring only. What each step frees inside the allocator shows under one that
+//                            returns freed memory at once (brkHeapMb is then not reported, read anonMb):
+//                              MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0 LD_PRELOAD=<path to libjemalloc.so.2>
 //   BENCH_PROGRESS_EVERY (500) communities between two progress entries
 //   BENCH_RESTART (unset)    set to 1 to restart the node after the largest count: destroy the PKC, make a new one
 //                            on the same data and start every community again. Prints one more JSON line with
@@ -594,6 +599,19 @@ const measureDbClose = () => {
         handler._keyv = new KeyvBetterSqlite3(handler._db);
     }
     steps.connectionsReopened = read();
+    // glibc keeps most of what a close frees inside its arena, where the reopen takes it again: neither step moves the
+    // RSS by what a connection holds. A second connection per community, next to the first, has nothing freed to
+    // take: its growth is what one more open connection costs this process.
+    const secondConnections = handlers.map((handler) => {
+        const second = new Database(handler._dbConfig.filename, handler._dbConfig);
+        second.pragma("journal_mode = WAL");
+        second.prepare("SELECT count(*) FROM keyv").get(); // reads the schema
+        return second;
+    });
+    steps.secondConnectionsOpened = read();
+    for (const second of secondConnections) second.close();
+    secondConnections.length = 0;
+    steps.secondConnectionsClosed = read();
     const perCommunityKb = (from, to, key) =>
         steps[from][key] === undefined || steps[to][key] === undefined
             ? undefined
@@ -615,6 +633,14 @@ const measureDbClose = () => {
             connectionsReopened: {
                 rss: perCommunityKb("connectionsClosed", "connectionsReopened", "rssMb"),
                 brkHeap: perCommunityKb("connectionsClosed", "connectionsReopened", "brkHeapMb")
+            },
+            secondConnectionsOpened: {
+                rss: perCommunityKb("connectionsReopened", "secondConnectionsOpened", "rssMb"),
+                brkHeap: perCommunityKb("connectionsReopened", "secondConnectionsOpened", "brkHeapMb")
+            },
+            secondConnectionsClosed: {
+                rss: perCommunityKb("secondConnectionsOpened", "secondConnectionsClosed", "rssMb"),
+                brkHeap: perCommunityKb("secondConnectionsOpened", "secondConnectionsClosed", "brkHeapMb")
             }
         }
     };
