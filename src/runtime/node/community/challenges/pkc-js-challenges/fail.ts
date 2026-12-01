@@ -22,7 +22,9 @@ const type: ChallengeInput["type"] = "text/plain";
 
 const description = "A challenge that automatically fails with a custom error message.";
 
-const getChallenge = async ({ challengeSettings }: GetChallengeArgsInput): Promise<ChallengeResultInput> => {
+const getChallenge = async ({
+    challengeSettings
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeResultInput> => {
     // add a custom error message to display to the author
     const error = challengeSettings?.options?.error;
 
@@ -34,7 +36,14 @@ const getChallenge = async ({ challengeSettings }: GetChallengeArgsInput): Promi
 };
 
 function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
-    return { getChallenge, optionInputs, type, description };
+    // The hooks take no challengeSettings of their own (issue #650): each reads this entry through the closure,
+    // so an exchange keeps the entry it was loaded with even if settings.challenges is edited meanwhile.
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        optionInputs,
+        type,
+        description
+    };
 }
 
 export default ChallengeFileFactory;

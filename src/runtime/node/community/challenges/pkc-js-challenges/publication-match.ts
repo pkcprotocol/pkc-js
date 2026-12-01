@@ -49,7 +49,10 @@ const optionInputs = <NonNullable<ChallengeFileInput["optionInputs"]>>[
 
 const type: ChallengeInput["type"] = "text/plain";
 
-const getChallenge = async ({ challengeSettings, challengeRequestMessage }: GetChallengeArgsInput): Promise<ChallengeResultInput> => {
+const getChallenge = async ({
+    challengeSettings,
+    challengeRequestMessage
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeResultInput> => {
     // Get the publication from the challenge request
     const publication = derivePublicationFromChallengeRequest(challengeRequestMessage);
     if (!publication) {
@@ -190,7 +193,15 @@ const validateChallengeSettings = ({ challengeSettings }: { challengeSettings: C
 
 function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
     const description = challengeSettings?.options?.description || defaultDescription;
-    return { getChallenge, optionInputs, type, description, validateChallengeSettings };
+    // The hooks take no challengeSettings of their own (issue #650): each reads this entry through the closure,
+    // so an exchange keeps the entry it was loaded with even if settings.challenges is edited meanwhile.
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        optionInputs,
+        type,
+        description,
+        validateChallengeSettings: () => validateChallengeSettings({ challengeSettings })
+    };
 }
 
 export default ChallengeFileFactory;

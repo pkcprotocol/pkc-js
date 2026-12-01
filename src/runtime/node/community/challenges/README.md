@@ -80,7 +80,7 @@ ChallengeFile { // the result of the function exported by the challenge file
   getChallenge: GetChallengeFunction
 }
 GetChallengeFunction {
-  (args: {challengeSettings: CommunityChallengeSettings, challengeRequestMessage: ChallengeRequestMessage, challengeIndex: number, challengeAnswer?: string}): Challenge | ChallengeResult // challengeAnswer is this challenge's own pre-answer from challengeRequestMessage.challengeAnswers[challengeIndex], undefined if the author sent none
+  (args: {challengeRequestMessage: ChallengeRequestMessage, challengeIndex: number, challengeAnswer?: string, community: LocalCommunity, log: Logger}): Challenge | ChallengeResult // this challenge's settings are community.settings.challenges[challengeIndex], or the challengeSettings the factory received. challengeAnswer is this challenge's own pre-answer from challengeRequestMessage.challengeAnswers[challengeIndex], undefined if the author sent none
 }
 Challenge { // if the result of a challenge can't be optained by getChallenge(), return a challenge
   challenge: string // e.g. '2 + 2'

@@ -9,7 +9,7 @@ import { PKCError } from "../../../../pkc-error.js";
 import { parseCommunityEditOptionsSchemaWithPKCErrorIfItFails } from "../../../../schema/schema-util.js";
 import { findStartedCommunity, trackStartedCommunity } from "../../../../pkc/tracked-instance-registry-util.js";
 import { getCommunityChallengeFromCommunityChallengeSettings } from "../challenges/index.js";
-import { throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
+import { buildChallengeValidationCommunity, throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
 import { derivePublicPageSorts, lookupPageSortFactories, resolvePageSortsOrThrow, type ResolvedPageSorts } from "../page-sorts/index.js";
 import type {
     CommunityEditOptions,
@@ -103,19 +103,50 @@ function throwIfChallengeSettingsListANameWithCapitalLetter(
     }
 }
 
+// Every edit, whatever it changes, runs every challenge's validateChallengeSettings against the community as the edit
+// would leave it, and is rejected whole on a failure (issue #649). A challenge can depend on more than its own settings
+// (a tipping challenge cannot work on a board that aliases its authors), so an edit of `features` can make a challenge
+// unusable as surely as an edit of settings.challenges can. Pure: runs before anything is derived or persisted.
+// Failures are aggregated across every challenge rather than thrown one at a time.
+//
+// The cost, chosen on purpose: a persisted config that no longer passes (a challenge package tightened its validation
+// in a new version) refuses every edit until the owner fixes that challenge. The error names the challenge and why.
+export async function throwIfEditLeavesChallengesInvalid({
+    community,
+    edit,
+    parsedRoles,
+    pagesEdit
+}: {
+    community: LocalCommunity;
+    edit: Omit<CommunityEditOptions, "roles">;
+    parsedRoles: InternalCommunityRecordAfterFirstUpdateType["roles"] | undefined;
+    pagesEdit: PagesEdit | undefined;
+}): Promise<void> {
+    // settings is replaced wholesale by an edit that carries it
+    const settingsAfterEdit = edit.settings ?? community.settings;
+    const communityAfterEdit = buildChallengeValidationCommunity({
+        ...community.toJSONInternalRpcBeforeFirstUpdate().localCommunity,
+        ...edit,
+        ...(parsedRoles ? { roles: parsedRoles } : undefined),
+        ...(pagesEdit ? { pageSorts: pagesEdit.pageSorts } : undefined), // the sorts the edit installs, not the current ones
+        settings: settingsAfterEdit ?? {}
+    });
+    await throwIfChallengeSettingsAreInvalid({
+        challengeSettings: settingsAfterEdit?.challenges ?? [],
+        community: communityAfterEdit,
+        pkc: community._pkc,
+        communityAddress: community.address,
+        log: community._log
+    });
+}
+
+// Runs only for an edit that carries settings.challenges, after throwIfEditLeavesChallengesInvalid has accepted them:
+// refuses a listed name with an uppercase letter (issue #636), then derives the public challenges.
 export async function parseChallengesToEdit(
     community: LocalCommunity,
     newChallengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
 ): Promise<NonNullable<Pick<InternalCommunityRecordAfterFirstUpdateType, "challenges" | "_usingDefaultChallenge">>> {
     throwIfChallengeSettingsListANameWithCapitalLetter(newChallengeSettings);
-    // A dedicated pass first, before anything below is derived or persisted, so an invalid edit is rejected
-    // whole. Failures are aggregated across every challenge rather than thrown one at a time.
-    await throwIfChallengeSettingsAreInvalid({
-        challengeSettings: newChallengeSettings,
-        pkc: community._pkc,
-        communityAddress: community.address,
-        log: community._log
-    });
     return {
         challenges: await Promise.all(
             newChallengeSettings.map(
@@ -611,10 +642,12 @@ export async function edit(community: LocalCommunity, newCommunityOptions: Commu
 
     // settings is replaced wholesale, so an edit carrying settings without `pages` unsets it too
     const pagesEdit = editWithDerivedName?.settings ? await parsePagesToEdit(community, editWithDerivedName.settings) : undefined;
+    const parsedRoles = editWithDerivedName.roles ? await parseRolesToEdit(community, editWithDerivedName.roles) : undefined;
+    await throwIfEditLeavesChallengesInvalid({ community, edit: omit(editWithDerivedName, ["roles"]), parsedRoles, pagesEdit });
     const newInternalProps = <
         Pick<InternalCommunityRecordAfterFirstUpdateType, "roles" | "challenges" | "_usingDefaultChallenge" | "pageSorts">
     >{
-        ...(editWithDerivedName.roles ? { roles: await parseRolesToEdit(community, editWithDerivedName.roles) } : undefined),
+        ...(parsedRoles ? { roles: parsedRoles } : undefined),
         ...(editWithDerivedName?.settings?.challenges
             ? await parseChallengesToEdit(community, editWithDerivedName.settings.challenges)
             : undefined),

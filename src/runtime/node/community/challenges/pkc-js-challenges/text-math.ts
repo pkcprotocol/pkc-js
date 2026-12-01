@@ -40,7 +40,9 @@ const getChallengeString = (minNumber: number, maxNumber: number, operators: ("*
     return `${firstNumber} ${operator} ${secondNumber}`;
 };
 
-const getChallenge = async ({ challengeSettings }: GetChallengeArgsInput): Promise<ChallengeInput> => {
+const getChallenge = async ({
+    challengeSettings
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput> => {
     const difficultyString = challengeSettings?.options?.difficulty || "1";
     const difficulty = Number(difficultyString);
 
@@ -68,7 +70,14 @@ const getChallenge = async ({ challengeSettings }: GetChallengeArgsInput): Promi
 };
 
 function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
-    return { getChallenge, optionInputs, type, description };
+    // The hooks take no challengeSettings of their own (issue #650): each reads this entry through the closure,
+    // so an exchange keeps the entry it was loaded with even if settings.challenges is edited meanwhile.
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        optionInputs,
+        type,
+        description
+    };
 }
 
 export default ChallengeFileFactory;

@@ -4,5 +4,7 @@ export type {
     ChallengeInput,
     ChallengeResultInput,
     GetChallengeArgsInput,
+    ValidateChallengeSettingsArgsInput,
+    ChallengeValidationCommunity,
     CommunityChallengeSetting
 } from "./community/types.js";

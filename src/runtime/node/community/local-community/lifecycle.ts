@@ -7,7 +7,10 @@ import { pubsubTopicToDhtKey, removeMfsFilesSafely, sleepUntilTimeoutOrAbort } f
 import { moveCommunityDbToDeletedDirectory, unregisterLocalCommunity } from "../../util.js";
 import { holdEventLoopWatch } from "../../event-loop-watch.js";
 import { deriveCommunityChallengesOrThrow } from "../challenges/index.js";
-import { collectChallengeSettingsValidationFailures } from "../challenges/validate-challenge-settings.js";
+import {
+    buildChallengeValidationCommunity,
+    collectChallengeSettingsValidationFailures
+} from "../challenges/validate-challenge-settings.js";
 import {
     findStartedCommunity,
     findUpdatingCommunity,
@@ -242,6 +245,7 @@ async function emitChallengeSettingsValidationErrors(community: LocalCommunity, 
     try {
         failures = await collectChallengeSettingsValidationFailures({
             challengeSettings: community.settings?.challenges ?? [],
+            community: buildChallengeValidationCommunity(community.toJSONInternalRpcBeforeFirstUpdate().localCommunity),
             pkc: community._pkc,
             log: community._log
         });

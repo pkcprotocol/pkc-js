@@ -31,7 +31,7 @@ const description = `Ask a question, like 'What is the password?'`;
 const getChallenge = async ({
     challengeSettings,
     challengeAnswer
-}: GetChallengeArgsInput): Promise<ChallengeInput | ChallengeResultInput> => {
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeInput | ChallengeResultInput> => {
     if (!challengeSettings?.options?.question) throw Error("No option question");
     let answer = challengeSettings?.options?.answer;
     if (!answer) {
@@ -86,7 +86,16 @@ function ChallengeFileFactory({ challengeSettings }: { challengeSettings: Commun
     const question = challengeSettings?.options?.question;
     const challenge = question;
 
-    return { getChallenge, optionInputs, type, challenge, description, validateChallengeSettings };
+    // The hooks take no challengeSettings of their own (issue #650): each reads this entry through the closure,
+    // so an exchange keeps the entry it was loaded with even if settings.challenges is edited meanwhile.
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        optionInputs,
+        type,
+        challenge,
+        description,
+        validateChallengeSettings: () => validateChallengeSettings({ challengeSettings })
+    };
 }
 
 export default ChallengeFileFactory;

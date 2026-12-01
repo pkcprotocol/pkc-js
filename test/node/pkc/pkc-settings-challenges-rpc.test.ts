@@ -22,7 +22,8 @@ import type {
     ChallengeInput,
     ChallengeResultInput,
     GetChallengeArgsInput,
-    CommunityChallengeSetting
+    CommunityChallengeSetting,
+    ChallengeValidationCommunity
 } from "../../../dist/node/community/types.js";
 
 type PKCWsServerType = Awaited<ReturnType<typeof PKCWsServer.PKCWsServer>>;
@@ -346,6 +347,40 @@ describe("pkc.settings.challenges over RPC", () => {
             // the per-failure details survive too, so a UI can point at the offending field
             expect(failures[0].error.details.missingOption).to.equal("answer");
             expect(failures[1].error.details.validationError).to.include("matches is not valid JSON");
+
+            await community.delete();
+            await clientPKC.destroy();
+        });
+
+        // Issue #649: the hook sees the community the edit would produce, and runs on an edit that leaves
+        // settings.challenges alone, so a features edit over RPC is refused the same way.
+        it(`a features edit that a challenge cannot work with is refused over RPC`, async () => {
+            const noPseudonymityChallenge = (): ChallengeFileInput => ({
+                type: "text/plain",
+                getChallenge: async () => ({ success: true }),
+                validateChallengeSettings: ({ community }: { community: ChallengeValidationCommunity }) => {
+                    if (community.features?.pseudonymityMode) throw Error("cannot work with features.pseudonymityMode");
+                }
+            });
+            serverPKC.settings.challenges = { "sky-color": customSkyChallenge, "no-pseudonymity": noPseudonymityChallenge };
+            const clientPKC = await connectClient();
+            const community = (await clientPKC.createCommunity({
+                settings: { challenges: [{ name: "no-pseudonymity" }] }
+            })) as RpcLocalCommunity;
+
+            let thrown: unknown;
+            try {
+                await community.edit({ features: { pseudonymityMode: "per-post" } });
+            } catch (e) {
+                thrown = e;
+            }
+            expect(thrown, "edit() over RPC should have thrown").to.exist;
+            expect((thrown as PKCError).code).to.equal("ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES");
+            const failures = (thrown as PKCError).details.failures;
+            expect(failures).to.have.length(1);
+            expect(failures[0].challengeName).to.equal("no-pseudonymity");
+            expect(failures[0].error.details.validationError).to.include("pseudonymityMode");
+            expect(community.features?.pseudonymityMode).to.be.undefined;
 
             await community.delete();
             await clientPKC.destroy();

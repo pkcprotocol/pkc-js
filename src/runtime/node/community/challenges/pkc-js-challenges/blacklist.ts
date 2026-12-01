@@ -121,7 +121,7 @@ const getChallenge = async ({
     challengeRequestMessage,
     community,
     authorIdentityMatcher
-}: GetChallengeArgsInput): Promise<ChallengeResultInput> => {
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeResultInput> => {
     // add a custom error message to display to the author
     const error = challengeSettings?.options?.error;
     const addresses = challengeSettings?.options?.addresses
@@ -160,7 +160,15 @@ const getChallenge = async ({
 };
 
 function ChallengeFileFactory({ challengeSettings }: { challengeSettings: CommunityChallengeSetting }): ChallengeFileInput {
-    return { getChallenge, optionInputs, type, description, validateChallengeSettings: validateAddressListOptions };
+    // The hooks take no challengeSettings of their own (issue #650): each reads this entry through the closure,
+    // so an exchange keeps the entry it was loaded with even if settings.challenges is edited meanwhile.
+    return {
+        getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+        optionInputs,
+        type,
+        description,
+        validateChallengeSettings: () => validateAddressListOptions({ challengeSettings })
+    };
 }
 
 export default ChallengeFileFactory;

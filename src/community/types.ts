@@ -20,6 +20,7 @@ import {
     CreateNewLocalCommunityUserOptionsSchema,
     CreateRemoteCommunityOptionsSchema,
     GetChallengeArgsSchema,
+    ValidateChallengeSettingsArgsSchema,
     CommunityChallengeSchema,
     CommunityChallengeSettingSchema,
     CommunityEditOptionsSchema,
@@ -143,6 +144,8 @@ export type ChallengeFile = z.infer<typeof ChallengeFileSchema>;
 
 export type ChallengeFileInput = z.input<typeof ChallengeFileSchema>;
 
+export type ValidateChallengeSettingsArgsInput = z.input<typeof ValidateChallengeSettingsArgsSchema>;
+
 export type ChallengeFileFactory = z.infer<typeof ChallengeFileFactorySchema>;
 
 export type ChallengeFileFactoryInput = z.input<typeof ChallengeFileFactorySchema>;
@@ -262,6 +265,23 @@ export interface RpcInternalCommunityRecordBeforeFirstUpdateType {
     localCommunity: Omit<InternalCommunityRecordBeforeFirstUpdateType, "signer" | "_internalStateUpdateId" | "_pendingEditProps"> &
         RpcLocalCommunityLocalProps;
 }
+
+type DeepReadonly<T> = T extends (...args: never[]) => unknown ? T : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
+
+// What a challenge's validateChallengeSettings hook receives as `community` (issue #649): the community in the state
+// the creation or edit would produce, shaped like the owner's RPC view of it (public fields plus settings, the signer
+// without its private key). A frozen copy, so a hook can neither change the instance nor see a later edit through it.
+// Left out: the public `challenges` array, which is derived from the settings.challenges being validated (read
+// settings.challenges instead), and the runtime and bookkeeping fields no edit produces.
+// An interface rather than a type alias: ChallengeFileSchema refers to it, and the record it is built from contains the
+// challenges ChallengeFileSchema describes. An interface is resolved lazily, which breaks that cycle.
+export interface ChallengeValidationCommunity
+    extends DeepReadonly<
+        Omit<
+            RpcInternalCommunityRecordBeforeFirstUpdateType["localCommunity"],
+            "challenges" | "_usingDefaultChallenge" | "started" | "startedState" | "anchorRecordSequence"
+        >
+    > {}
 
 // After first IPNS update: community is the signed record, localCommunity has only extras
 export interface RpcInternalCommunityRecordAfterFirstUpdateType {

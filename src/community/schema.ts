@@ -16,6 +16,7 @@ import {
 } from "../schema/schema.js";
 import { ModQueuePagesIpfsSchema, PostsPagesIpfsSchema, SortNameStringSchema } from "../pages/schema.js";
 import type { LocalCommunity } from "../runtime/node/community/local-community.js";
+import type { ChallengeValidationCommunity } from "./types.js";
 import type { PageIpfs, PageSortReplyEntry } from "../pages/types.js";
 import type { AuthorIdentityMatcher } from "../runtime/node/community/local-community/author-identity.js";
 import { difference, isEmpty, keys, omit } from "remeda";
@@ -229,10 +230,11 @@ export const CommunityChallengeSettingSchema = z
 // core always passes one, so a package logs through it without keeping a logger of its own as a fallback.
 const LoggerArgSchema = z.custom<Logger>((value) => typeof value === "function", { message: "log must be a pkc-logger Logger" });
 
+// A challenge's own entry is community.settings.challenges[challengeIndex], or the challengeSettings its factory received.
+// The hooks take no challengeSettings of their own, so there is one place to read it from (issue #650).
 export const GetChallengeArgsSchema = z.object({
-    challengeSettings: CommunityChallengeSettingSchema,
     challengeRequestMessage: z.custom<DecryptedChallengeRequestMessageTypeWithCommunityAuthor>(), // no need to validate because extra props may be there
-    challengeIndex: z.number().int().nonnegative(),
+    challengeIndex: z.number().int().nonnegative(), // this challenge's entry is community.settings.challenges[challengeIndex]
     // This challenge's own pre-answer from challengeRequestMessage.challengeAnswers, undefined when the author sent none
     // for this index. Optional so a challenge package written against an older core still type-checks. Issue #567.
     challengeAnswer: z.string().optional(),
@@ -245,6 +247,15 @@ export const GetChallengeArgsSchema = z.object({
     authorIdentityMatcher: z.custom<AuthorIdentityMatcher>().optional(),
     // The exchange's logger (issue #493): the community's child tagged with its publicKey and the publication's
     // signature and this challenge's challengeIndex, under the challenge's own namespace. Required (issue #625).
+    log: LoggerArgSchema
+});
+
+export const ValidateChallengeSettingsArgsSchema = z.object({
+    // The community in the state the creation or edit would produce, as a frozen copy (issue #649). Declared here
+    // because zod strips undeclared keys from a parsed function's input.
+    community: z.custom<ChallengeValidationCommunity>(),
+    // The entry being validated is community.settings.challenges[challengeIndex] (issue #650)
+    challengeIndex: z.number().int().nonnegative(),
     log: LoggerArgSchema
 });
 
@@ -263,16 +274,16 @@ export const ChallengeFileSchema = z.looseObject({
         input: [GetChallengeArgsSchema],
         output: z.promise(ResultOfGetChallengeSchema)
     }),
-    // Optional semantic validation of the owner's challengeSettings, for the checks only the challenge can
+    // Optional semantic validation of the owner's settings.challenges[challengeIndex], for the checks only the challenge can
     // make (does `matches` parse as JSON, does every regexp compile). Core already enforces the mechanical
     // things optionInputs describes, so a challenge with nothing semantic to check omits this.
-    // Sync and no network: it runs on every community start, so an async validator hitting a third party
-    // would turn that third party's outage into a startup problem. Rejection is a throw of anything at all,
+    // Sync and no network: it runs on every community start and every edit, so an async validator hitting a third
+    // party would turn that third party's outage into a startup problem and a refused edit. Rejection is a throw of anything at all,
     // so a package needs no pkc-js import; core wraps it in a PKCError with code
-    // ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED. See docs/protocol/challenge-authoring.md.
-    validateChallengeSettings: z
-        .function({ input: [z.object({ challengeSettings: CommunityChallengeSettingSchema, log: LoggerArgSchema })], output: z.void() })
-        .optional()
+    // ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED. It runs on creation, on every edit whatever the edit changes, and on
+    // start, and receives the community so a challenge can refuse one it cannot work with (issue #649).
+    // See docs/protocol/challenge-authoring.md.
+    validateChallengeSettings: z.function({ input: [ValidateChallengeSettingsArgsSchema], output: z.void() }).optional()
 });
 
 export const CommunityChallengeSchema = z.looseObject({
