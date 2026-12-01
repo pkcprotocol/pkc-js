@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.0.170](https://github.com/pkcprotocol/pkc-js/compare/v0.0.169...v0.0.170) (2026-12-01)
+
+### Performance
+
+* **community:** apply own subscribes to the shared pubsub topic list, do not read it again ([#637](https://github.com/pkcprotocol/pkc-js/issues/637)) ([be36e48](https://github.com/pkcprotocol/pkc-js/commit/be36e48c72bd645ffed8d043d3c2f697e4c22cab))
+* **community:** give each kubo pubsub subscription a connection of its own, outside any pool ([#639](https://github.com/pkcprotocol/pkc-js/issues/639)) ([302b03a](https://github.com/pkcprotocol/pkc-js/commit/302b03ae8ee904e0421b9bfb5e5613b30dc7789a))
+* replace lru-cache with an own cache that allocates per entry ([#638](https://github.com/pkcprotocol/pkc-js/issues/638)) ([74da502](https://github.com/pkcprotocol/pkc-js/commit/74da5029ff2385360dd3dd46e55c379c62cc070b))
+
 ## [0.0.169](https://github.com/pkcprotocol/pkc-js/compare/v0.0.168...v0.0.169) (2026-12-01)
 
 ### ⚠ BREAKING CHANGES
