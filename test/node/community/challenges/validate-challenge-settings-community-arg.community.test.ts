@@ -205,6 +205,30 @@ describeSkipIfRpc(`validateChallengeSettings receives the community and runs on 
             await community.delete();
         });
 
+        // A refused edit is atomic: validation runs before anything reaches the instance or the DB, so nothing has to be
+        // rolled back, and the parts of the edit the challenge does not object to (the title here) are refused with it.
+        // Stopped and started communities take different persistence paths after validation, so both are checked.
+        for (const startFirst of [false, true])
+            it(`a refused edit leaves the instance and the DB as they were (${startFirst ? "started" : "stopped"} community)`, async () => {
+                const community = await createWithChallenge();
+                await community.edit({ title: "before" });
+                if (startFirst) await community.start();
+
+                const error = await editError(() => community.edit({ title: "after", features: { pseudonymityMode: "per-post" } }));
+                expectRefusedBy(error, NO_PSEUDONYMITY, "pseudonymityMode");
+
+                expect(community.title).to.equal("before");
+                expect(community.features?.pseudonymityMode).to.be.undefined;
+                expect(community.settings?.challenges).to.deep.equal([{ name: NO_PSEUDONYMITY }]);
+
+                if (startFirst) await community.stop();
+                const reloaded = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
+                expect(reloaded.title).to.equal("before");
+                expect(reloaded.features?.pseudonymityMode).to.be.undefined;
+                expect(reloaded.settings?.challenges).to.deep.equal([{ name: NO_PSEUDONYMITY }]);
+                await community.delete();
+            });
+
         it(`passes a frozen copy without the private key, which a hook cannot write through`, async () => {
             const community = (await pkc.createCommunity({ settings: { challenges: [{ name: NO_PSEUDONYMITY }] } })) as LocalCommunity;
             await community.edit({ title: "snapshot check" });
