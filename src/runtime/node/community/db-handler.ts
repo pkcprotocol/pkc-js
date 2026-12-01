@@ -27,7 +27,11 @@ import type {
 } from "../../../community/types.js";
 import { LocalCommunity } from "./local-community.js";
 import { isDefaultChallengeStructure } from "./local-community/defaults.js";
-import { addAllCidsUnderPurgedCommentToBeRemoved, addAllCidsUnderPurgedCommentToBeUnpinned } from "./local-community/cleanup.js";
+import {
+    addAllCidsUnderPurgedCommentToBeRemoved,
+    flushUnpinGracePeriodOnNextUnpin,
+    queueCleanupOfCommentPurgedWithoutRemovingItsBlocks
+} from "./local-community/cleanup.js";
 import { updateDbInternalState } from "./local-community/db-state.js";
 import { getPKCAddressFromPublicKey, getPKCAddressFromPublicKeySync } from "../../../signer/util.js";
 import { clone, entries as remedaEntries, firstBy, isPlainObject, keys, mapToObj, mapValues, omit, pick, sumBy, uniqueBy } from "remeda";
@@ -669,7 +673,7 @@ export class DbHandler {
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
             for (const tableName of tablesToDrop) this._db.exec(`DROP TABLE IF EXISTS ${tableName}`);
             // The table about to be dropped is the only record of where the v50 purge's comments are published
-            if (currentDbVersion < 50) this._rememberWhatIsPublishedBeforePurgingCommentsSignedForAnEthName();
+            if (currentDbVersion < 50) this._queueCleanupOfWhatTheV50PurgeWillPurge();
             this._db.exec(`DROP TABLE IF EXISTS ${TABLES.COMMENT_UPDATES}`);
         }
 
@@ -1110,32 +1114,41 @@ export class DbHandler {
         log(`copyTable: copied table ${srcTable} to table ${dstTable}`);
     }
 
-    // Where the comments the v50 purge is about to take are published: the postUpdates bucket holding a post's
-    // CommentUpdate file, and the pinned pages of a comment's replies. Every migration starts by dropping the
-    // commentUpdates table, which is the only place that says so, and the purge runs after the tables are rewritten.
-    // Without this the purged posts' files would stay in postUpdates, which the community's record points at, and keep
-    // being served. Read on the schema the DB has before the migration, whatever its version, and only when the DB
-    // holds such a comment: any other community pays for one pass over its comments.
-    private _publishedBeforeV50Purge = new Map<string, Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">>();
-    private _rememberWhatIsPublishedBeforePurgingCommentsSignedForAnEthName() {
-        this._publishedBeforeV50Purge.clear();
-        if (!this._tableExists(TABLES.COMMENTS) || !this._tableExists(TABLES.COMMENT_UPDATES)) return;
+    // What the comments the v50 purge is about to take leave in kubo, queued for cleanup before anything is changed: the
+    // pin on each comment, a post's CommentUpdate file in its postUpdates bucket, and the pinned pages of a comment's
+    // replies. Done here and not in the purge because every migration starts by dropping the commentUpdates table, the
+    // only place that says where those files and pages are, and the purge runs after the tables are rewritten. Without
+    // it the purged posts' files would stay in postUpdates, which the community's record points at, and keep being
+    // served.
+    // The queue is also written to the community's stored state, in one commit and before the table is dropped. A
+    // process that dies anywhere after this point, during the migration or before its first publish cycle has cleaned
+    // up, finds the queue again on its next start; the migration, if it runs again, purges what is left and queues
+    // the same things.
+    // Read on the schema the DB has before the migration, whatever its version, and limited to the comments that go:
+    // the ones signed for a `.eth` name and everything under them.
+    private _queueCleanupOfWhatTheV50PurgeWillPurge() {
+        if (!this._tableExists(TABLES.COMMENTS)) return;
         const columnsOf = (table: string) => (this._db.pragma(`table_info(${table})`) as { name: string }[]).map((column) => column.name);
         // the community a comment was signed for: `communityName` since v37, `subplebbitAddress` before
         const communityColumn = ["communityName", "subplebbitAddress"].find((column) => columnsOf(TABLES.COMMENTS).includes(column));
-        const commentUpdateColumns = columnsOf(TABLES.COMMENT_UPDATES);
-        if (!communityColumn || !commentUpdateColumns.includes("postUpdatesBucket")) return;
-        const holdsSuchAComment = this._db
-            .prepare(`SELECT 1 FROM ${TABLES.COMMENTS} WHERE lower(${communityColumn}) LIKE '%.eth' AND ${communityColumn} != ? LIMIT 1`)
-            .get(this._community.address);
-        if (!holdsSuchAComment) return;
+        if (!communityColumn) return;
+        const commentUpdateColumns = this._tableExists(TABLES.COMMENT_UPDATES) ? columnsOf(TABLES.COMMENT_UPDATES) : [];
+        const hasBucket = commentUpdateColumns.includes("postUpdatesBucket");
         const hasReplies = commentUpdateColumns.includes("replies");
         const rows = this._db
             .prepare(
-                `SELECT cid, postUpdatesBucket, ${hasReplies ? "replies" : "NULL AS replies"} FROM ${TABLES.COMMENT_UPDATES}
-                 WHERE postUpdatesBucket IS NOT NULL ${hasReplies ? "OR replies LIKE '%allPageCids%'" : ""}`
+                `WITH RECURSIVE toPurge(cid) AS (
+                     SELECT cid FROM ${TABLES.COMMENTS} WHERE lower(${communityColumn}) LIKE '%.eth' AND ${communityColumn} != ?
+                     UNION
+                     SELECT child.cid FROM ${TABLES.COMMENTS} child JOIN toPurge ON child.parentCid = toPurge.cid
+                 )
+                 SELECT toPurge.cid AS cid,
+                        ${hasBucket ? "cu.postUpdatesBucket" : "NULL"} AS postUpdatesBucket,
+                        ${hasReplies ? "cu.replies" : "NULL"} AS replies
+                 FROM toPurge ${commentUpdateColumns.length > 0 ? `LEFT JOIN ${TABLES.COMMENT_UPDATES} cu ON cu.cid = toPurge.cid` : ""}`
             )
-            .all() as { cid: string; postUpdatesBucket: number | null; replies: string | null }[];
+            .all(this._community.address) as { cid: string; postUpdatesBucket: number | null; replies: string | null }[];
+        if (rows.length === 0) return;
         for (const row of rows) {
             let replies: unknown;
             try {
@@ -1143,11 +1156,26 @@ export class DbHandler {
             } catch {
                 replies = undefined; // an unreadable row has nothing to unpin
             }
-            this._publishedBeforeV50Purge.set(row.cid, <Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">>{
+            queueCleanupOfCommentPurgedWithoutRemovingItsBlocks(this._community, {
+                cid: row.cid,
                 postUpdatesBucket: row.postUpdatesBucket ?? undefined,
-                replies: replies && typeof replies === "object" ? replies : undefined
+                replies: replies && typeof replies === "object" ? <CommentUpdatesRow["replies"]>replies : undefined
             });
         }
+        // Unpinned in the first cycle after the upgrade, not after the grace period a superseded cid gets
+        flushUnpinGracePeriodOnNextUnpin(this._community);
+        // A community that has comments has a stored state. Merged into it as the publish cycle would store it
+        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+        this.runInWriteTransaction(() => {
+            if (!this.keyvHas(stateKey)) return;
+            const stored = this.keyvGet<{ _cidsToUnPin?: string[]; _mfsPathsToRemove?: string[] }>(stateKey);
+            if (!stored) return;
+            this.keyvSet(stateKey, {
+                ...stored,
+                _cidsToUnPin: [...new Set([...(stored._cidsToUnPin ?? []), ...this._community._cidsToUnPin])],
+                _mfsPathsToRemove: [...new Set([...(stored._mfsPathsToRemove ?? []), ...this._community._mfsPathsToRemove])]
+            });
+        });
     }
 
     // v50 (issue #636), the one place pkc-js names a TLD. `x.bso` used to be an alias of the ENS name `x.eth`, so a
@@ -1172,18 +1200,9 @@ export class DbHandler {
         const alreadyPurgedCids = new Set<string>();
         for (const cid of cids) {
             if (alreadyPurgedCids.has(cid)) continue; // went with an ancestor
-            for (const purged of this.purgeComment(cid)) {
-                alreadyPurgedCids.add(purged.commentTableRow.cid);
-                // Unpinned and left to the node's garbage collection. Removing the blocks at once, as a moderator's
-                // purge does, costs kubo about two seconds a block, which held a board with 900 of these comments in
-                // its first publish cycle for 34 minutes
-                addAllCidsUnderPurgedCommentToBeUnpinned(this._community, {
-                    commentTableRow: purged.commentTableRow,
-                    commentUpdateTableRow: this._publishedBeforeV50Purge.get(purged.commentTableRow.cid)
-                });
-            }
+            // what they leave in kubo was queued for cleanup before the migration changed anything
+            for (const purged of this.purgeComment(cid)) alreadyPurgedCids.add(purged.commentTableRow.cid);
         }
-        this._publishedBeforeV50Purge.clear();
         // The comments that stay and have an edit purged get a new CommentUpdate
         const cidsOfEditedComments = (
             this._db.prepare(`SELECT DISTINCT commentCid FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).all(ownAddress) as {

@@ -8,7 +8,6 @@ import {
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { beforeAll, afterAll, it, expect } from "vitest";
 import { calculateLocalMfsPathForCommentUpdate } from "../../../dist/node/runtime/node/community/local-community/comment-updates.js";
-import { unpinStaleCids } from "../../../dist/node/runtime/node/community/local-community/cleanup.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
@@ -18,11 +17,13 @@ import type Database from "better-sqlite3";
 // (v49-to-v50.migration.db.community.test.ts) checks what the migration queues for cleanup, on an in-memory database
 // with no node behind it. This one checks the node: a real community with a post, replies and reply pages in kubo is
 // upgraded from v49, and afterwards kubo no longer serves the purged post's CommentUpdate file and no longer pins the
-// purged comments or their reply pages, while a post that stays keeps both.
+// purged comments or their reply pages, while a post that stays keeps both. The second suite kills the process during
+// the upgrade.
 // RPC skipped: reaches into a LocalCommunity's DbHandler, cleanup queue and kubo client.
 
 interface DbHandlerPrivate {
     _db: Database.Database;
+    _queueCleanupOfWhatTheV50PurgeWillPurge: () => void;
 }
 
 describeSkipIfRpc("v49 → v50 DB migration: what kubo holds after the purge (#636)", () => {
@@ -138,12 +139,105 @@ describeSkipIfRpc("v49 → v50 DB migration: what kubo holds after the purge (#6
         expect(await existsInMfs(keptPostUpdateFile), "the kept post's update file").toBe(true);
     }, 300_000);
 
-    it("kubo no longer pins the purged comments or their reply pages once the unpin grace period is over", async () => {
-        // The migration only unpins (it removes no block), so these wait out the 30-minute reader grace period of
-        // unpinStaleCids like any other stale cid. Skipped here instead of waited for
-        await unpinStaleCids(community, { bypassGracePeriod: true });
-
+    // No waiting for the 30-minute grace period a superseded cid gets (issue #305): the node stops pinning purged
+    // content in the upgrade's first cycle
+    it("kubo no longer pins the purged comments or their reply pages after the upgrade's first cycle", async () => {
         for (const cid of [purgedPostCid, ...purgedReplyCids, ...purgedReplyPageCids]) expect(await isPinned(cid), cid).toBe(false);
         expect(await isPinned(keptPostCid), "the kept post").toBe(true);
+    }, 300_000);
+});
+
+// The cleanup above is queued by the migration, and the queue used to live only in memory: a process that died before
+// its first publish cycle had cleaned up lost it, and the purged post's update file stayed in postUpdates for good.
+// The queue is now stored with the community's state before the migration changes anything.
+// RPC skipped: same reason as above.
+describeSkipIfRpc("v49 → v50 DB migration: a process that dies during the upgrade still cleans up (#636)", () => {
+    let pkc: PKCType;
+    const started: LocalCommunity[] = [];
+
+    const kubo = () => pkc._clientsManager.getDefaultKuboRpcClient()._client;
+    const existsInMfs = (mfsPath: string) =>
+        kubo()
+            .files.stat(mfsPath)
+            .then(
+                () => true,
+                () => false
+            );
+
+    // A board with one post whose CommentUpdate file is in postUpdates, stopped and stamped as a v49 database in which
+    // that post was signed for a .eth name. Returned with its database open, as start() has it when it migrates
+    const boardAtV49WithAPostSignedForEth = async () => {
+        const community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity;
+        await community.start();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+        const post = await publishRandomPost({ communityAddress: community.address, pkc });
+        let updateFile: string | undefined;
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => {
+                const bucket = community._dbHandler.queryCommentUpdateBucketAndReplies({ cid: post.cid! })?.postUpdatesBucket;
+                if (!bucket) return false;
+                updateFile = calculateLocalMfsPathForCommentUpdate(community, { cid: post.cid! }, bucket);
+                return existsInMfs(updateFile);
+            }
+        });
+        const address = community.address;
+        await community.stop();
+
+        const stopped = (await pkc.createCommunity({ address })) as LocalCommunity;
+        await stopped._dbHandler.initDbIfNeeded();
+        const sqlite = (<DbHandlerPrivate>(<unknown>stopped._dbHandler))._db;
+        sqlite.prepare("UPDATE comments SET communityName = 'gone.eth'").run();
+        sqlite.pragma("user_version = 49");
+        return { address, postCid: post.cid!, updateFile: updateFile!, stopped, sqlite };
+    };
+
+    const startAndRunACycle = async (address: string) => {
+        const community = (await pkc.createCommunity({ address })) as LocalCommunity;
+        started.push(community);
+        await community.start();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+        // a second record, so one whole cycle certainly ran after the start
+        const updatedAt = community.updatedAt!;
+        await community.edit({ description: `after the upgrade ${Date.now()}` });
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.updatedAt! > updatedAt });
+        return community;
+    };
+
+    beforeAll(async () => {
+        pkc = await mockPKC();
+    });
+
+    afterAll(async () => {
+        for (const community of started) await community.stop().catch(() => {});
+        await pkc?.destroy();
+    });
+
+    it("dies after the migration and before its first publish cycle: the next start removes the purged post's update file", async () => {
+        const board = await boardAtV49WithAPostSignedForEth();
+        // what start() does first. The purge commits here
+        await board.stopped._dbHandler.createOrMigrateTablesIfNeeded();
+        expect(board.stopped._dbHandler.queryComment(board.postCid), "the post is purged").toBeUndefined();
+        // the process dies: no publish cycle, no stop()
+        await board.stopped._dbHandler.destoryConnection();
+
+        const community = await startAndRunACycle(board.address);
+
+        expect(await existsInMfs(board.updateFile), "the purged post's update file is still in postUpdates").toBe(false);
+        expect([...community._mfsPathsToRemove]).toEqual([]);
+    }, 300_000);
+
+    it("dies in the middle of the migration, after commentUpdates was dropped: the next start purges the post and removes its update file", async () => {
+        const board = await boardAtV49WithAPostSignedForEth();
+        // The first two steps of the migration, then the process dies: the version is still 49, the post is still
+        // stored, and the table that says where its update file is has been dropped
+        (<DbHandlerPrivate>(<unknown>board.stopped._dbHandler))._queueCleanupOfWhatTheV50PurgeWillPurge();
+        board.sqlite.exec("DROP TABLE commentUpdates");
+        await board.stopped._dbHandler.destoryConnection();
+
+        const community = await startAndRunACycle(board.address);
+
+        expect(community._dbHandler.queryComment(board.postCid), "the post is purged").toBeUndefined();
+        expect(await existsInMfs(board.updateFile), "the purged post's update file is still in postUpdates").toBe(false);
     }, 300_000);
 });
