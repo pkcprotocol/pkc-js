@@ -17,12 +17,19 @@ import { doesCommunitiesEntryMatch } from "../../../dist/node/community/communit
 
 describe(`doesCommunitiesEntryMatch`, () => {
     const entry = { name: "memes.bso", publicKey: "12D3KooWMemesKey" };
-    it(`matches by key, by name, by an .eth alias of the name, and by name and key together`, () => {
+    it(`matches by key, by name, and by name and key together`, () => {
         expect(doesCommunitiesEntryMatch(entry, { publicKey: "12D3KooWMemesKey" })).to.be.true;
         expect(doesCommunitiesEntryMatch(entry, { address: "12D3KooWMemesKey" })).to.be.true;
         expect(doesCommunitiesEntryMatch(entry, { name: "memes.bso" })).to.be.true;
-        expect(doesCommunitiesEntryMatch(entry, { address: "memes.eth" })).to.be.true;
+        expect(doesCommunitiesEntryMatch(entry, { address: "memes.bso" })).to.be.true;
         expect(doesCommunitiesEntryMatch(entry, { name: "memes.bso", publicKey: "12D3KooWMemesKey" })).to.be.true;
+    });
+    // Issue #636: a name is only itself, memes.eth is another community's name
+    it(`does not match the .eth spelling of a .bso name, or another letter case`, () => {
+        expect(doesCommunitiesEntryMatch(entry, { address: "memes.eth" })).to.be.false;
+        expect(doesCommunitiesEntryMatch(entry, { name: "memes.eth" })).to.be.false;
+        expect(doesCommunitiesEntryMatch(entry, { name: "memes.eth", publicKey: "12D3KooWMemesKey" })).to.be.false;
+        expect(doesCommunitiesEntryMatch(entry, { name: "Memes.bso" })).to.be.false;
     });
     it(`does not match when the supplied name and key point at different communities, or when nothing is supplied`, () => {
         expect(doesCommunitiesEntryMatch(entry, { name: "memes.bso", publicKey: "12D3KooWOtherKey" })).to.be.false;

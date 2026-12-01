@@ -3,7 +3,7 @@ import type { RpcRemoteCommunityType, CommunityEvents, CommunityRpcErrorToTransm
 import { keys } from "remeda";
 import { PKCError } from "../pkc-error.js";
 import { parseRpcRemoteCommunityUpdateEventWithPKCErrorIfItFails } from "../schema/schema-util.js";
-import { areEquivalentCommunityAddresses, deepMergeRuntimeFields, hideClassPrivateProps } from "../util.js";
+import { deepMergeRuntimeFields, hideClassPrivateProps } from "../util.js";
 import type { PKC } from "../pkc/pkc.js";
 import { RpcLocalCommunity } from "./rpc-local-community.js";
 import {
@@ -362,7 +362,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         const ownName = this._requestedName();
         const otherName = other._requestedName();
         if (ownName === undefined || otherName === undefined) return ownName === otherName;
-        return areEquivalentCommunityAddresses(ownName, otherName);
+        return ownName === otherName;
     }
 
     override async update() {

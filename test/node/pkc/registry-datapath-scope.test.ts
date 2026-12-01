@@ -70,13 +70,13 @@ describe("community registry aliases are scoped by dataPath (issue #238)", () =>
         expect(findCommunityInRegistry(registry, { publicKey: PUBLIC_KEY }, DATA_PATH_B)).to.equal(inB);
     });
 
-    it("domain lookups stay scoped, including the .eth/.bso equivalence", () => {
+    it("domain lookups stay scoped, and a name is not found under its .eth spelling (issue #636)", () => {
         const registry = new TrackedInstanceRegistry<TestCommunity>();
         const inA: TestCommunity = { name: "scope-238.bso", publicKey: PUBLIC_KEY };
         syncCommunityRegistryEntry(registry, inA, DATA_PATH_A);
 
         expect(findCommunityInRegistry(registry, { name: "scope-238.bso" }, DATA_PATH_A)).to.equal(inA);
-        expect(findCommunityInRegistry(registry, { name: "scope-238.eth" }, DATA_PATH_A)).to.equal(inA);
+        expect(findCommunityInRegistry(registry, { name: "scope-238.eth" }, DATA_PATH_A)).to.be.undefined;
         expect(findCommunityInRegistry(registry, { name: "scope-238.bso" }, DATA_PATH_B)).to.be.undefined;
         expect(findCommunityInRegistry(registry, { name: "scope-238.eth" }, DATA_PATH_B)).to.be.undefined;
     });

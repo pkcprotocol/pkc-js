@@ -459,6 +459,9 @@ export enum messages {
     ERR_RPC_CALL_TIMED_OUT = "RPC client call timed out without receiving a response from the RPC server",
     ERR_RPC_CLIENT_CHALLENGE_NAME_NOT_AVAILABLE_ON_SERVER = "The challenge name is not available on the RPC server. Available challenges are listed in details.availableChallenges",
     ERR_ROLE_ADDRESS_NAME_COULD_NOT_BE_RESOLVED = "Role address name could not be resolved",
+    ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER = "A role is keyed by a domain name with an uppercase letter. Author domain names are lowercase, so this role could never match its author",
+    ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER = "community.settings.challenges[x].exclude[y].names has a domain name with an uppercase letter. Author domain names are lowercase, so this entry could never match its author",
+    ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER = "The addresses option of a whitelist or blacklist challenge has a domain name with an uppercase letter. Author domain names are lowercase, so this entry could never match its author",
 
     // Community export errors
     ERR_COMMUNITY_NOT_LOCAL = "community.export() can only be called on a LocalCommunity on this daemon",

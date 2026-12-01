@@ -12,7 +12,7 @@ import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
 import { ed25519 } from "@noble/curves/ed25519.js";
 
 import { peerIdFromString } from "@libp2p/peer-id";
-import { areEquivalentCommunityAddresses, isStringDomain, removeNullUndefinedEmptyObjectsValuesRecursively, timestamp } from "../util.js";
+import { isStringDomain, removeNullUndefinedEmptyObjectsValuesRecursively, timestamp } from "../util.js";
 import { getCommunityNameFromWire, getCommunityPublicKeyFromWire } from "../publications/publication-community.js";
 import { PKCError } from "../pkc-error.js";
 import { PKC } from "../pkc/pkc.js";
@@ -767,11 +767,7 @@ export async function verifyCommentIpfs(opts: {
 
     // Only check communityName mismatch — communityPublicKey mismatch is intentionally not an error (key rotation)
     const communityNameFromRecord = getCommunityNameFromWire(opts.comment as unknown as Record<string, unknown>);
-    if (
-        opts.communityNameFromInstance &&
-        communityNameFromRecord &&
-        !areEquivalentCommunityAddresses(communityNameFromRecord, opts.communityNameFromInstance)
-    )
+    if (opts.communityNameFromInstance && communityNameFromRecord && communityNameFromRecord !== opts.communityNameFromInstance)
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_COMMUNITY_NAME_MISMATCH };
 
     // Reject CommentIpfs records that contain reserved (runtime-only) fields
@@ -1283,18 +1279,18 @@ export async function verifyPageComment({
     // community's pages must be labelled with it, name or no name.
     if (community.anchor?.publicKey) {
         const communityPublicKeyFromRecord = getCommunityPublicKeyFromWire(commentRecord);
-        if (communityPublicKeyFromRecord && !areEquivalentCommunityAddresses(communityPublicKeyFromRecord, community.anchor.publicKey))
+        if (communityPublicKeyFromRecord && communityPublicKeyFromRecord !== community.anchor.publicKey)
             return { valid: false, reason: messages.ERR_COMMENT_IN_PAGE_BELONG_TO_DIFFERENT_COMMUNITY };
     }
     if (community.name) {
         // Domain-based community: only check name mismatch (key rotation is allowed)
         const communityNameFromRecord = getCommunityNameFromWire(commentRecord);
-        if (communityNameFromRecord && !areEquivalentCommunityAddresses(communityNameFromRecord, community.name))
+        if (communityNameFromRecord && communityNameFromRecord !== community.name)
             return { valid: false, reason: messages.ERR_COMMENT_IN_PAGE_BELONG_TO_DIFFERENT_COMMUNITY };
     } else if (community.publicKey) {
         // Key-only community: check publicKey mismatch
         const communityPublicKeyFromRecord = getCommunityPublicKeyFromWire(commentRecord);
-        if (communityPublicKeyFromRecord && !areEquivalentCommunityAddresses(communityPublicKeyFromRecord, community.publicKey))
+        if (communityPublicKeyFromRecord && communityPublicKeyFromRecord !== community.publicKey)
             return { valid: false, reason: messages.ERR_COMMENT_IN_PAGE_BELONG_TO_DIFFERENT_COMMUNITY };
     }
 

@@ -107,29 +107,23 @@ describe("publication-validation: matchPublicationAuthorAgainstRoles", () => {
     });
 });
 
-// Issue #424: a role key is a name the owner typed, and `.bso`/`.eth` are one ENS name that ignores letter case.
-// A moderator keyed under one spelling must keep their authority when publishing under another, or a mod
-// action from the real moderator is rejected. The resolver below answers like production: one record,
-// reachable through every spelling.
-describe("publication-validation: role keys match across .bso/.eth spellings and letter case (#424)", () => {
+// Issue #636, the scenario from the issue. A role key names exactly one name. `x.bso` and `x.eth` live in different
+// registries and can have different owners, so the holder of `mod-636.bso` gets nothing from a role keyed
+// `mod-636.eth`, even though `mod-636.bso` genuinely resolves to the key they signed with. Until this was fixed the
+// two were one name (issue #424) and only the published name was resolved, so they were matched to the role.
+describe("publication-validation: a role key gives authority only to the exact name it spells (#636)", () => {
     const moderator = signers[6];
-    const impostor = signers[7];
+    const squatter = signers[7];
+    // The BSIP-13 registry: `mod-636.bso` belongs to the squatter, `mod-636.eth` to the moderator
+    const registry: Record<string, string> = { "mod-636.bso": squatter.address, "mod-636.eth": moderator.address };
 
-    const check = async ({
-        roleKey,
-        authorName,
-        signer = moderator
-    }: {
-        roleKey: string;
-        authorName: string;
-        signer?: (typeof signers)[number];
-    }) => {
+    const check = async ({ roleKey, authorName, signer }: { roleKey: string; authorName: string; signer: (typeof signers)[number] }) => {
         const community = {
             _log: testLog,
             roles: { [roleKey]: { role: "moderator" } },
             _clientsManager: {
                 resolveAuthorNameIfNeeded: async ({ authorName: name }: { authorName: string }) => ({
-                    resolvedAuthorName: name.toLowerCase().replace(/\.bso$/, ".eth") === "mod-424.eth" ? moderator.address : null
+                    resolvedAuthorName: registry[name] ?? null
                 })
             },
             _pkc: { resolveAuthorNames: false, _timeouts: { "resolve-author-name": 1000 } }
@@ -144,19 +138,17 @@ describe("publication-validation: role keys match across .bso/.eth spellings and
         });
     };
 
-    for (const [roleKey, authorName] of [
-        ["mod-424.eth", "mod-424.bso"],
-        ["mod-424.bso", "mod-424.eth"],
-        ["Mod-424.bso", "mod-424.bso"],
-        ["mod-424.BSO", "mod-424.eth"]
-    ] as const) {
-        it(`a moderator keyed "${roleKey}" keeps authority when publishing as ${authorName}`, async () => {
-            expect((await check({ roleKey, authorName })).matched).to.equal(true);
-        });
-    }
+    it("whoever registered mod-636.bso gets no authority from a role keyed mod-636.eth", async () => {
+        expect(await check({ roleKey: "mod-636.eth", authorName: "mod-636.bso", signer: squatter })).to.deep.equal({ matched: false });
+    });
 
-    it("an impostor claiming the other spelling of a moderator's role key gets no authority", async () => {
-        expect(await check({ roleKey: "mod-424.eth", authorName: "mod-424.bso", signer: impostor })).to.deep.equal({ matched: false });
+    it("the moderator keyed mod-636.eth keeps authority when publishing as mod-636.eth", async () => {
+        expect((await check({ roleKey: "mod-636.eth", authorName: "mod-636.eth", signer: moderator })).matched).to.equal(true);
+    });
+
+    it("a role key stored with an uppercase letter matches nobody", async () => {
+        expect(await check({ roleKey: "Mod-636.eth", authorName: "mod-636.eth", signer: moderator })).to.deep.equal({ matched: false });
+        expect(await check({ roleKey: "mod-636.BSO", authorName: "mod-636.bso", signer: squatter })).to.deep.equal({ matched: false });
     });
 });
 

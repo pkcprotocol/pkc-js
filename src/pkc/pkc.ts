@@ -1135,7 +1135,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             return this._createLocalCommunity(localOptions);
         } else if (hasIdentifier && !hasSigner) {
             // community is already created, need to check if it's local or remote
-            // Matches the address, an .eth/.bso alias of it, or the identity key of a community listed under its name
+            // Matches the address or the identity key of a community listed under its name
             const localCommunityAddress = findLocalCommunityAddress(this, {
                 address: (parsedOptions as Record<string, unknown>).address as string | undefined,
                 name: (parsedOptions as Record<string, unknown>).name as string | undefined,

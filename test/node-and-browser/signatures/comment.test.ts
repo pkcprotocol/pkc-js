@@ -448,17 +448,22 @@ describeSkipIfRpc("verify Comment", async () => {
         expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_IPFS_COMMUNITY_NAME_MISMATCH });
     });
 
-    it(`verifyCommentIpfs passes when communityName aliases match (.eth vs .bso)`, async () => {
-        const comment = await signCommentIpfsWithCommunityFields({ communityName: "example.eth" });
-
-        const verification = await verifyCommentIpfs({
-            comment,
-            clientsManager: pkc._clientsManager,
-            resolveAuthorNames: false,
-            calculatedCommentCid: "QmAliasTest",
-            communityNameFromInstance: "example.bso"
-        });
-        expect(verification).to.deep.equal({ valid: true });
+    // Issue #636: example.eth and example.bso are different names
+    it(`verifyCommentIpfs rejects a comment signed for example.eth as a comment of example.bso, and the other way round`, async () => {
+        for (const [signedFor, instanceName] of [
+            ["example.eth", "example.bso"],
+            ["example.bso", "example.eth"]
+        ]) {
+            const comment = await signCommentIpfsWithCommunityFields({ communityName: signedFor });
+            const verification = await verifyCommentIpfs({
+                comment,
+                clientsManager: pkc._clientsManager,
+                resolveAuthorNames: false,
+                calculatedCommentCid: `QmNotAnAlias${signedFor}`,
+                communityNameFromInstance: instanceName
+            });
+            expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_IPFS_COMMUNITY_NAME_MISMATCH });
+        }
     });
 
     it(`verifyCommentIpfs rejects a record whose communityName was attached after signing (issue #249)`, async () => {

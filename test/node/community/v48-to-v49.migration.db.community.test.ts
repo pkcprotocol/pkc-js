@@ -332,6 +332,6 @@ describeSkipIfRpc("v48 → v49 DB migration (commentUpdates.pseudonymityAuthorTa
     it("DB version was bumped to the latest", () => {
         const userVersion = getPrivate(dbHandler!)._db.pragma("user_version", { simple: true }) as number;
         expect(userVersion).to.equal(env.DB_VERSION);
-        expect(env.DB_VERSION).to.equal(49);
+        expect(env.DB_VERSION).to.be.greaterThanOrEqual(49);
     });
 });

@@ -105,9 +105,14 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             expect(community.updatedAt).to.be.a("number");
         });
 
-        it("can load community with .eth/.bso ENS aliases interchangeably via pkc.getCommunity", { retry: 3 }, async () => {
-            const community = await pkc.getCommunity({ address: "plebbit.eth" });
-            expect(["plebbit.eth", "plebbit.bso"]).to.include(community.address);
+        // Issue #636: plebbit.eth resolves to the key of the community whose record claims plebbit.bso, which is another
+        // name. The loader is refused the record, like for any name the record does not claim
+        it("pkc.getCommunity by the .eth spelling of a community's .bso name is refused the record", async () => {
+            await expect(pkc.getCommunity({ address: "plebbit.eth" })).rejects.toMatchObject({
+                code: "ERR_COMMUNITY_RECORD_NAME_DOES_NOT_MATCH_REQUESTED_NAME"
+            });
+            const community = await pkc.getCommunity({ address: "plebbit.bso" });
+            expect(community.address).to.equal("plebbit.bso");
             expect(community.updatedAt).to.be.a("number");
         });
 

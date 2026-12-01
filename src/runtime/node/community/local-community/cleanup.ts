@@ -2,7 +2,7 @@ import pLimit from "p-limit";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import retry from "retry";
 import { genToArray, removeMfsFilesSafely, statMfsPathSafely } from "../../../../util.js";
-import type { DbRepliesSortEntry } from "../../../../publications/comment/types.js";
+import type { CommentUpdatesRow, DbRepliesSortEntry } from "../../../../publications/comment/types.js";
 import type { PurgedCommentTableRows } from "../db-handler-types.js";
 import type { LocalCommunity } from "../local-community.js";
 import { calculateLocalMfsPathForCommentUpdate } from "./comment-updates.js";
@@ -465,37 +465,53 @@ async function _runRepoGcIfDue({
     );
 }
 
+// What a purged comment leaves in kubo, queued to be let go of: the pin on its CommentIpfs, its CommentUpdate file
+// under postUpdates, and the pins on its reply pages. Nothing is removed from the blockstore here, so the blocks stay
+// until the node's next garbage collection. Enough when the content only has to stop being published, as in the v50
+// migration (issue #636). A purge that has to make the content disappear at once goes through
+// addAllCidsUnderPurgedCommentToBeRemoved.
+export function queueCleanupOfCommentPurgedWithoutRemovingItsBlocks(
+    community: LocalCommunity,
+    purged: { cid: string } & Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">
+): void {
+    community._cidsToUnPin.add(purged.cid);
+    if (typeof purged.postUpdatesBucket === "number")
+        community._mfsPathsToRemove.add(calculateLocalMfsPathForCommentUpdate(community, purged, purged.postUpdatesBucket));
+    for (const cid of replyPageCidsOf(purged.replies)) community._cidsToUnPin.add(cid);
+}
+
+// Makes the next unpinStaleCids pass unpin its whole queue at once, without the grace period of issue #305. For a
+// purge: the node must stop pinning purged content, and every record generated before it still references it.
+export function flushUnpinGracePeriodOnNextUnpin(community: LocalCommunity): void {
+    communitiesWithPendingPurgeFlush.set(community, Date.now());
+}
+
+function replyPageCidsOf(replies: CommentUpdatesRow["replies"] | undefined): string[] {
+    if (!replies) return [];
+    // replies is DbRepliesFormat — flat per-sort with allPageCids
+    const dbReplies = replies as Record<string, DbRepliesSortEntry>;
+    return Object.values(dbReplies).flatMap((sortEntry) => (Array.isArray(sortEntry?.allPageCids) ? sortEntry.allPageCids : []));
+}
+
 export function addAllCidsUnderPurgedCommentToBeRemoved(
     community: LocalCommunity,
     purgedCommentAndCommentUpdate: PurgedCommentTableRows
 ): void {
-    // Every purge flow funnels through here, and the flag makes the next unpinStaleCids pass flush
+    // Every purge flow that removes blocks funnels through here, and the flag makes the next unpinStaleCids pass flush
     // the grace period for the whole queue even when the purge lands mid-sync (see unpinStaleCids).
     // The timestamp lets the flush tell whether the cycle it ran in generated its record before or
     // after this purge landed (issue #336).
-    communitiesWithPendingPurgeFlush.set(community, Date.now());
-    community._cidsToUnPin.add(purgedCommentAndCommentUpdate.commentTableRow.cid);
-    community._blocksToRm.push(purgedCommentAndCommentUpdate.commentTableRow.cid);
-    if (typeof purgedCommentAndCommentUpdate.commentUpdateTableRow?.postUpdatesBucket === "number") {
-        const localCommentUpdatePath = calculateLocalMfsPathForCommentUpdate(
-            community,
-            purgedCommentAndCommentUpdate.commentTableRow,
-            purgedCommentAndCommentUpdate.commentUpdateTableRow?.postUpdatesBucket
-        );
-        community._mfsPathsToRemove.add(localCommentUpdatePath);
-    }
-    if (purgedCommentAndCommentUpdate?.commentUpdateTableRow?.replies) {
-        // replies is DbRepliesFormat — flat per-sort with allPageCids
-        const dbReplies = purgedCommentAndCommentUpdate.commentUpdateTableRow.replies as Record<string, DbRepliesSortEntry>;
-        for (const sortEntry of Object.values(dbReplies)) {
-            if (sortEntry?.allPageCids) {
-                for (const cid of sortEntry.allPageCids) {
-                    community._cidsToUnPin.add(cid);
-                    community._blocksToRm.push(cid);
-                }
-            }
-        }
-    }
+    flushUnpinGracePeriodOnNextUnpin(community);
+    const { commentTableRow, commentUpdateTableRow } = purgedCommentAndCommentUpdate;
+    queueCleanupOfCommentPurgedWithoutRemovingItsBlocks(community, {
+        cid: commentTableRow.cid,
+        postUpdatesBucket: commentUpdateTableRow?.postUpdatesBucket,
+        replies: commentUpdateTableRow?.replies
+    });
+    // Removed from the blockstore right away, not at the next garbage collection. Kubo checks each block against
+    // every pin first, about two seconds a block on a node with 65,000 pins, so this is for purges of a few comments
+    community._blocksToRm.push(commentTableRow.cid);
+    community._blocksToRm.push(...replyPageCidsOf(commentUpdateTableRow?.replies));
 }
 
 export async function purgeDisapprovedCommentsOlderThan(community: LocalCommunity) {

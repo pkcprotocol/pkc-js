@@ -516,21 +516,70 @@ describe("communities registry", () => {
         expect(registeredAddresses()).to.deep.equal([]);
     });
 
-    // An .eth/.bso name is one name in any case and in either spelling (issue #424), and its DB is stored as it was
-    // typed. Looked up by the exact filename only, a community named MyForum.bso was not local for myforum.bso
-    it("a community with an .eth/.bso name is found in any case and either spelling, and any other name only as it is", async () => {
-        createCommunityDb("MyForum.bso");
+    // An address is only itself (issue #636): `forum.bso` and `forum.eth` are different names in different registries,
+    // so they are two communities that live side by side, and no address is found under another letter case. Until
+    // this was fixed an .eth/.bso name was one name in any case and either spelling (issue #424), so a lookup of
+    // forum.bso could be handed the DB of forum.eth
+    it("an address is found only as it is spelled, and x.bso and x.eth are two communities", async () => {
+        createCommunityDb("forum.bso", "12D3KooWForumBsoKey");
+        createCommunityDb("forum.eth", "12D3KooWForumEthKey");
         createCommunityDb("12D3KooWMixedCase", "12D3KooWMixedCase");
         createCommunityDb("Other.xyz");
-        const { registry } = await createInstance();
-        for (const spelling of ["MyForum.bso", "myforum.bso", "MyForum.eth", "MYFORUM.ETH"]) {
-            expect(registry.findAddress({ address: spelling }), spelling).to.equal("MyForum.bso");
-            expect(registry.findAddress({ name: spelling, publicKey: "12D3KooWMyForum.bso" }), spelling).to.equal("MyForum.bso");
-        }
-        expect(registry.findAddress({ address: "12d3koowmixedcase" })).to.be.undefined;
-        expect(registry.findAddress({ address: "other.xyz" })).to.be.undefined;
+        const { registry, addresses } = await createInstance();
+
+        expect(registry.findAddress({ address: "forum.bso" })).to.equal("forum.bso");
+        expect(registry.findAddress({ address: "forum.eth" })).to.equal("forum.eth");
+        expect(registry.findAddress({ name: "forum.bso", publicKey: "12D3KooWForumBsoKey" })).to.equal("forum.bso");
+        expect(registry.findAddress({ name: "forum.eth", publicKey: "12D3KooWForumEthKey" })).to.equal("forum.eth");
+        expect(registry.findAddress({ name: "forum.bso", publicKey: "12D3KooWForumEthKey" })).to.be.undefined;
+        expect(registry.findAddress({ name: "forum.eth", publicKey: "12D3KooWForumBsoKey" })).to.be.undefined;
+        for (const otherCase of ["Forum.bso", "forum.BSO", "FORUM.ETH", "12d3koowmixedcase", "other.xyz"])
+            expect(registry.findAddress({ address: otherCase }), otherCase).to.be.undefined;
         expect(registry.findAddress({ address: "Other.xyz" })).to.equal("Other.xyz");
-        expect(registeredAddresses()).to.deep.equal(["12D3KooWMixedCase", "MyForum.bso", "Other.xyz"]);
+        expect(addresses().sort()).to.deep.equal(["12D3KooWMixedCase", "Other.xyz", "forum.bso", "forum.eth"]);
+        expect(registeredAddresses()).to.deep.equal(["12D3KooWMixedCase", "Other.xyz", "forum.bso", "forum.eth"]);
+    });
+
+    // A data path written while an .eth/.bso name was one name: each row carried a lookupKey, the lowercased .eth
+    // spelling, and a lookup went through it. Left in place it would keep answering forum.eth with the DB of forum.bso
+    it("a registry written with the .eth lookup keys of an older version is found by address, and the column is dropped", async () => {
+        createCommunityDb("forum.bso", "12D3KooWForumBsoKey");
+        createCommunityDb("12D3KooWOnlyKey", "12D3KooWOnlyKey");
+        const old = new Database(path.join(dataPath, "storage.db"));
+        old.exec(`
+            CREATE TABLE localCommunities (address TEXT PRIMARY KEY, publicKey TEXT, fileId TEXT, startedBy TEXT, lookupKey TEXT) WITHOUT ROWID;
+            CREATE INDEX localCommunities_publicKey ON localCommunities (publicKey);
+            CREATE INDEX localCommunities_startedBy ON localCommunities (startedBy) WHERE startedBy IS NOT NULL;
+            CREATE INDEX localCommunities_lookupKey ON localCommunities (lookupKey);
+        `);
+        const insert = old.prepare("INSERT INTO localCommunities (address, publicKey, lookupKey) VALUES (?, ?, ?)");
+        insert.run("forum.bso", "12D3KooWForumBsoKey", "forum.eth");
+        insert.run("12D3KooWOnlyKey", "12D3KooWOnlyKey", "12D3KooWOnlyKey");
+        old.close();
+
+        const { registry, addresses } = await createInstance();
+
+        expect(registry.findAddress({ address: "forum.bso" })).to.equal("forum.bso");
+        expect(registry.findAddress({ name: "forum.bso", publicKey: "12D3KooWForumBsoKey" })).to.equal("forum.bso");
+        expect(registry.findAddress({ address: "forum.eth" })).to.be.undefined;
+        expect(registry.findAddress({ address: "12D3KooWOnlyKey" })).to.equal("12D3KooWOnlyKey");
+        expect(addresses().sort()).to.deep.equal(["12D3KooWOnlyKey", "forum.bso"]);
+        const db = new Database(path.join(dataPath, "storage.db"), { readonly: true });
+        try {
+            expect((db.pragma("table_info(localCommunities)") as { name: string }[]).map((column) => column.name)).to.deep.equal([
+                "address",
+                "publicKey",
+                "fileId",
+                "startedBy"
+            ]);
+            expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'localCommunities_lookupKey'").get()).to.be.undefined;
+        } finally {
+            db.close();
+        }
+
+        // a second instance on the same data path opens it as it is now
+        const second = await createInstance();
+        expect(second.registry.findAddress({ address: "forum.bso" })).to.equal("forum.bso");
     });
 
     // The lookup saw the file missing, and it was there again when the registry looked inside its write transaction
@@ -609,14 +658,15 @@ describe("communities registry", () => {
     });
 
     describe("lookups", () => {
-        it("find a community by its address, its name in either spelling, or its key", async () => {
+        it("find a community by its address, its name, or its key", async () => {
             createCommunityDb("named.bso", "12D3KooWNamedKey");
             createCommunityDb("12D3KooWOnlyKey", "12D3KooWOnlyKey");
             const { registry } = await createInstance();
             resetCounts();
 
             expect(registry.findAddress({ address: "named.bso" })).to.equal("named.bso");
-            expect(registry.findAddress({ name: "named.eth" })).to.equal("named.bso");
+            expect(registry.findAddress({ name: "named.bso" })).to.equal("named.bso");
+            expect(registry.findAddress({ name: "named.eth" })).to.be.undefined;
             expect(registry.findAddress({ publicKey: "12D3KooWNamedKey" })).to.equal("named.bso");
             expect(registry.findAddress({ name: "named.bso", publicKey: "12D3KooWNamedKey" })).to.equal("named.bso");
             expect(registry.findAddress({ name: "named.bso", publicKey: "12D3KooWOnlyKey" })).to.be.undefined;

@@ -1,12 +1,5 @@
 import { forbiddenKeysOf } from "../../../unknown-props.js";
-import {
-    getEquivalentCommunityAddresses,
-    hideClassPrivateProps,
-    isStringDomain,
-    removeNullUndefinedValues,
-    timestamp,
-    withSortedKeys
-} from "../../../util.js";
+import { hideClassPrivateProps, isStringDomain, removeNullUndefinedValues, timestamp, withSortedKeys } from "../../../util.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { PKCError } from "../../../pkc-error.js";
 import path from "path";
@@ -34,7 +27,11 @@ import type {
 } from "../../../community/types.js";
 import { LocalCommunity } from "./local-community.js";
 import { isDefaultChallengeStructure } from "./local-community/defaults.js";
-import { addAllCidsUnderPurgedCommentToBeRemoved } from "./local-community/cleanup.js";
+import {
+    addAllCidsUnderPurgedCommentToBeRemoved,
+    flushUnpinGracePeriodOnNextUnpin,
+    queueCleanupOfCommentPurgedWithoutRemovingItsBlocks
+} from "./local-community/cleanup.js";
 import { updateDbInternalState } from "./local-community/db-state.js";
 import { getPKCAddressFromPublicKey, getPKCAddressFromPublicKeySync } from "../../../signer/util.js";
 import { clone, entries as remedaEntries, firstBy, isPlainObject, keys, mapToObj, mapValues, omit, pick, sumBy, uniqueBy } from "remeda";
@@ -675,6 +672,8 @@ export class DbHandler {
             this._db.exec("PRAGMA foreign_keys = OFF");
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
             for (const tableName of tablesToDrop) this._db.exec(`DROP TABLE IF EXISTS ${tableName}`);
+            // The table about to be dropped is the only record of where the v50 purge's comments are published
+            if (currentDbVersion < 50) this._queueCleanupOfWhatTheV50PurgeWillPurge();
             this._db.exec(`DROP TABLE IF EXISTS ${TABLES.COMMENT_UPDATES}`);
         }
 
@@ -723,6 +722,8 @@ export class DbHandler {
         this._createAuthorIndexes();
 
         if (needToMigrate) {
+            // v50, before the sweeps below so they do not verify rows that are about to go
+            if (currentDbVersion < 50) this._purgePublicationsSignedForAnEthName();
             await this._purgeCommentsWithInvalidSchemaOrSignature();
             await this._purgeCommentEditsWithInvalidSchemaOrSignature();
             await this._purgePublicationTablesWithDuplicateSignatures();
@@ -1111,6 +1112,123 @@ export class DbHandler {
             }
         }
         log(`copyTable: copied table ${srcTable} to table ${dstTable}`);
+    }
+
+    // What the comments the v50 purge is about to take leave in kubo, queued for cleanup before anything is changed: the
+    // pin on each comment, a post's CommentUpdate file in its postUpdates bucket, and the pinned pages of a comment's
+    // replies. Done here and not in the purge because every migration starts by dropping the commentUpdates table, the
+    // only place that says where those files and pages are, and the purge runs after the tables are rewritten. Without
+    // it the purged posts' files would stay in postUpdates, which the community's record points at, and keep being
+    // served.
+    // The queue is also written to the community's stored state, in one commit and before the table is dropped. A
+    // process that dies anywhere after this point, during the migration or before its first publish cycle has cleaned
+    // up, finds the queue again on its next start; the migration, if it runs again, purges what is left and queues
+    // the same things.
+    // Read on the schema the DB has before the migration, whatever its version, and limited to the comments that go:
+    // the ones signed for a `.eth` name and everything under them.
+    private _queueCleanupOfWhatTheV50PurgeWillPurge() {
+        if (!this._tableExists(TABLES.COMMENTS)) return;
+        const columnsOf = (table: string) => (this._db.pragma(`table_info(${table})`) as { name: string }[]).map((column) => column.name);
+        // the community a comment was signed for: `communityName` since v37, `subplebbitAddress` before
+        const communityColumn = ["communityName", "subplebbitAddress"].find((column) => columnsOf(TABLES.COMMENTS).includes(column));
+        if (!communityColumn) return;
+        const commentUpdateColumns = this._tableExists(TABLES.COMMENT_UPDATES) ? columnsOf(TABLES.COMMENT_UPDATES) : [];
+        const hasBucket = commentUpdateColumns.includes("postUpdatesBucket");
+        const hasReplies = commentUpdateColumns.includes("replies");
+        const rows = this._db
+            .prepare(
+                `WITH RECURSIVE toPurge(cid) AS (
+                     SELECT cid FROM ${TABLES.COMMENTS} WHERE lower(${communityColumn}) LIKE '%.eth' AND ${communityColumn} != ?
+                     UNION
+                     SELECT child.cid FROM ${TABLES.COMMENTS} child JOIN toPurge ON child.parentCid = toPurge.cid
+                 )
+                 SELECT toPurge.cid AS cid,
+                        ${hasBucket ? "cu.postUpdatesBucket" : "NULL"} AS postUpdatesBucket,
+                        ${hasReplies ? "cu.replies" : "NULL"} AS replies
+                 FROM toPurge ${commentUpdateColumns.length > 0 ? `LEFT JOIN ${TABLES.COMMENT_UPDATES} cu ON cu.cid = toPurge.cid` : ""}`
+            )
+            .all(this._community.address) as { cid: string; postUpdatesBucket: number | null; replies: string | null }[];
+        if (rows.length === 0) return;
+        for (const row of rows) {
+            let replies: unknown;
+            try {
+                replies = typeof row.replies === "string" ? JSON.parse(row.replies) : undefined;
+            } catch {
+                replies = undefined; // an unreadable row has nothing to unpin
+            }
+            queueCleanupOfCommentPurgedWithoutRemovingItsBlocks(this._community, {
+                cid: row.cid,
+                postUpdatesBucket: row.postUpdatesBucket ?? undefined,
+                replies: replies && typeof replies === "object" ? <CommentUpdatesRow["replies"]>replies : undefined
+            });
+        }
+        // Unpinned in the first cycle after the upgrade, not after the grace period a superseded cid gets
+        flushUnpinGracePeriodOnNextUnpin(this._community);
+        // A community that has comments has a stored state. Merged into it as the publish cycle would store it
+        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+        this.runInWriteTransaction(() => {
+            if (!this.keyvHas(stateKey)) return;
+            const stored = this.keyvGet<{ _cidsToUnPin?: string[]; _mfsPathsToRemove?: string[] }>(stateKey);
+            if (!stored) return;
+            this.keyvSet(stateKey, {
+                ...stored,
+                _cidsToUnPin: [...new Set([...(stored._cidsToUnPin ?? []), ...this._community._cidsToUnPin])],
+                _mfsPathsToRemove: [...new Set([...(stored._mfsPathsToRemove ?? []), ...this._community._mfsPathsToRemove])]
+            });
+        });
+    }
+
+    // v50 (issue #636), the one place pkc-js names a TLD. `x.bso` used to be an alias of the ENS name `x.eth`, so a
+    // community named `x.bso` holds comments its authors signed for `x.eth`, most of them from before the community
+    // took the `.bso` spelling. The two are different names now, in different registries: such a comment does not
+    // belong to this community, a client rejects every page that carries one, and nobody but its author could sign it
+    // again. They are purged here, once, on the upgrade to v50, together with everything under them (a reply cannot
+    // be reached without its parent) and with the comment edits and comment moderations signed that way. The
+    // moderations are purged too, unlike in any other purge, which keeps them so that a ban outlives the comment it was issued
+    // on: an author ban issued through a moderation signed for the `.eth` name ends with this migration. A community
+    // that is itself named with `.eth` keeps its own. A comment signed for any other name than the community's (one
+    // it had before a rename) is not touched: the community identity rule hides it, and renaming back shows it again.
+    private _purgePublicationsSignedForAnEthName() {
+        const log = this._log;
+        const ownAddress = this._community.address;
+        const signedForAnEthName = `lower(communityName) LIKE '%.eth' AND communityName != ?`;
+        const cids = (
+            this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE ${signedForAnEthName} ORDER BY rowid ASC`).all(ownAddress) as {
+                cid: string;
+            }[]
+        ).map((row) => row.cid);
+        const alreadyPurgedCids = new Set<string>();
+        for (const cid of cids) {
+            if (alreadyPurgedCids.has(cid)) continue; // went with an ancestor
+            // what they leave in kubo was queued for cleanup before the migration changed anything
+            for (const purged of this.purgeComment(cid)) alreadyPurgedCids.add(purged.commentTableRow.cid);
+        }
+        // The comments that stay and have an edit purged get a new CommentUpdate
+        const cidsOfEditedComments = (
+            this._db.prepare(`SELECT DISTINCT commentCid FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).all(ownAddress) as {
+                commentCid: string;
+            }[]
+        ).map((row) => row.commentCid);
+        const purgedEdits = this._db.prepare(`DELETE FROM ${TABLES.COMMENT_EDITS} WHERE ${signedForAnEthName}`).run(ownAddress).changes;
+        // A moderation changes its comment's flags, and a ban is carried by every comment of the banned author
+        const moderated = this._db
+            .prepare(`SELECT DISTINCT commentCid, targetAuthorSignerAddress FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
+            .all(ownAddress) as { commentCid: string; targetAuthorSignerAddress: string | null }[];
+        const purgedModerations = this._db
+            .prepare(`DELETE FROM ${TABLES.COMMENT_MODERATIONS} WHERE ${signedForAnEthName}`)
+            .run(ownAddress).changes;
+        const cidsToUpdate = new Set([...cidsOfEditedComments, ...moderated.map((row) => row.commentCid)]);
+        const authorsNoLongerModerated = [
+            ...new Set(moderated.map((row) => row.targetAuthorSignerAddress).filter((a): a is string => !!a))
+        ];
+        const cidsOfAuthor = this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE authorSignerAddress = ?`);
+        for (const author of authorsNoLongerModerated)
+            for (const { cid } of cidsOfAuthor.all(author) as { cid: string }[]) cidsToUpdate.add(cid);
+        if (cidsToUpdate.size > 0) this.forceUpdateOnAllCommentsWithCid([...cidsToUpdate]);
+        if (alreadyPurgedCids.size > 0 || purgedEdits > 0 || purgedModerations > 0)
+            log(
+                `Community (${ownAddress}) purged ${alreadyPurgedCids.size} comments that were signed for a .eth community name or were under one, ${purgedEdits} comment edits and ${purgedModerations} comment moderations signed for one. A .eth name is no longer an alias of a .bso name (issue #636)`
+            );
     }
 
     private async _purgePublicationTablesWithDuplicateSignatures() {
@@ -1511,30 +1629,22 @@ export class DbHandler {
     // The community identity rule (issue #401), the SQL twin of createCommunityIdentityRowFilter: the rows that belong in
     // this community's pages, counts and stats, by the community fields the comment's author signed. It is the rule client
     // page verification applies, so the community never hides a row a client would accept. A community with a name admits
-    // rows whose communityName is NULL or is that name or its .eth/.bso alias. A community without a name admits rows whose
+    // rows whose communityName is NULL or is exactly that name (issue #636). A community without a name admits rows whose
     // communityPublicKey is NULL (pre-v37 domain rows) or is its key, which is its address. Always on, for every query.
     private _communityIdentityClause(alias: string): { clause: string; params: string[] } {
         const address = this._community.address;
-        if (isStringDomain(address)) {
-            const names = getEquivalentCommunityAddresses(address);
-            return {
-                clause: `(${alias}.communityName IS NULL OR ${alias}.communityName IN (${names.map(() => "?").join(", ")}))`,
-                params: names
-            };
-        }
+        if (isStringDomain(address)) return { clause: `(${alias}.communityName IS NULL OR ${alias}.communityName = ?)`, params: [address] };
         return { clause: `(${alias}.communityPublicKey IS NULL OR ${alias}.communityPublicKey = ?)`, params: [address] };
     }
 
     private _communityIdentityClauseNamed(alias: string, paramPrefix: string): { clause: string; params: Record<string, string> } {
         const address = this._community.address;
         if (isStringDomain(address)) {
-            const params: Record<string, string> = {};
-            const placeholders = getEquivalentCommunityAddresses(address).map((name, i) => {
-                const paramName = `${paramPrefix}CommunityName${i}`;
-                params[paramName] = name;
-                return `:${paramName}`;
-            });
-            return { clause: `(${alias}.communityName IS NULL OR ${alias}.communityName IN (${placeholders.join(", ")}))`, params };
+            const paramName = `${paramPrefix}CommunityName`;
+            return {
+                clause: `(${alias}.communityName IS NULL OR ${alias}.communityName = :${paramName})`,
+                params: { [paramName]: address }
+            };
         }
         const paramName = `${paramPrefix}CommunityKey`;
         return {

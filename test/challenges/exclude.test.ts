@@ -557,37 +557,35 @@ describe("shouldExcludePublication", () => {
         expect(await testShouldExcludePublication(communityChallenge, { comment: impostor }, community)).to.equal(false);
     });
 
-    // Issue #424: `.bso` and `.eth` are one ENS name and ENS is case-insensitive, so an owner exempting a bot by
-    // any spelling of its name must exempt the bot. The resolver below answers like production does: the same
-    // record for every spelling.
-    describe("names and role keys match across .bso/.eth spellings and letter case (#424)", () => {
+    // Issue #636: `x.bso` and `x.eth` are different names in different registries, and a published author name never
+    // has an uppercase letter, so an exclude name or a role key exempts exactly the name it spells. Every spelling
+    // below resolves to the bot, so a non-match is never the resolver's doing.
+    describe("names and role keys match only the exact name the author published (#636)", () => {
         const bot = authorSigners["high-karma.bso"];
         const community = {
             _log: testLog,
-            _clientsManager: {
-                resolveAuthorNameIfNeeded: async ({ authorName }: { authorName: string }) => ({
-                    resolvedAuthorName: authorName.toLowerCase().replace(/\.bso$/, ".eth") === "bitsocialbot.eth" ? bot.address : null
-                })
-            },
+            _clientsManager: { resolveAuthorNameIfNeeded: async () => ({ resolvedAuthorName: bot.address }) },
             _pkc: PKC()
         };
         const publishedAs = (name: string) => ({ comment: { author: { address: name }, signature: { publicKey: bot.publicKey } } });
 
-        for (const [listed, wireName] of [
-            ["bitsocialbot.eth", "bitsocialbot.bso"],
-            ["bitsocialbot.bso", "bitsocialbot.eth"],
-            ["BitsocialBot.bso", "bitsocialbot.bso"],
-            ["bitsocialbot.BSO", "bitsocialbot.eth"]
+        for (const [listed, wireName, excluded] of [
+            ["bitsocialbot.bso", "bitsocialbot.bso", true],
+            ["bitsocialbot.eth", "bitsocialbot.eth", true],
+            ["bitsocialbot.eth", "bitsocialbot.bso", false],
+            ["bitsocialbot.bso", "bitsocialbot.eth", false],
+            ["BitsocialBot.bso", "bitsocialbot.bso", false],
+            ["bitsocialbot.BSO", "bitsocialbot.bso", false]
         ] as const) {
-            it(`exclude.names ["${listed}"] excludes the bot publishing as ${wireName}`, async () => {
+            it(`exclude.names ["${listed}"] ${excluded ? "excludes" : "does not exclude"} the bot publishing as ${wireName}`, async () => {
                 const communityChallenge = { exclude: [{ names: [listed] }] };
-                expect(await testShouldExcludePublication(communityChallenge, publishedAs(wireName), community)).to.equal(true);
+                expect(await testShouldExcludePublication(communityChallenge, publishedAs(wireName), community)).to.equal(excluded);
             });
 
-            it(`a moderator role keyed "${listed}" excludes the bot publishing as ${wireName}`, async () => {
+            it(`a moderator role keyed "${listed}" ${excluded ? "excludes" : "does not exclude"} the bot publishing as ${wireName}`, async () => {
                 const communityChallenge = { exclude: [{ roles: ["moderator"] }] };
                 const withRoles = { ...community, roles: { [listed]: { role: "moderator" } } };
-                expect(await testShouldExcludePublication(communityChallenge, publishedAs(wireName), withRoles)).to.equal(true);
+                expect(await testShouldExcludePublication(communityChallenge, publishedAs(wireName), withRoles)).to.equal(excluded);
             });
         }
     });

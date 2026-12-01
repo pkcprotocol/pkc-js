@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import Database, { type Database as BetterSqlite3Database, type Statement } from "better-sqlite3";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { STORAGE_KEYS } from "../../../constants.js";
-import { areEquivalentNames, isEthAliasDomain, isStringDomain, normalizeEthAliasDomain } from "../../../domain-util.js";
+import { isStringDomain } from "../../../domain-util.js";
 import { doesCommunitiesEntryMatch, toCommunitiesEntry } from "../../../community/communities-entry-util.js";
 import type { CommunitiesEntryIdentity, CommunitiesEntryLookup } from "../../../community/communities-entry-util.js";
 import type { PKCCommunitiesEntry } from "../../../clients/rpc-client/types.js";
@@ -132,12 +132,6 @@ function getDbFilePath(dataPath: string, communityAddress: string): string {
     return path.join(dataPath, "communities", communityAddress);
 }
 
-// What a row is looked up by. An .eth/.bso name is one name in any case and in either spelling (issue #424), and its
-// DB is stored under the name as it was typed. Any other address is itself
-function lookupKeyOf(communityAddress: string): string {
-    return isEthAliasDomain(communityAddress) ? normalizeEthAliasDomain(communityAddress.toLowerCase()) : communityAddress;
-}
-
 // The filename a file is stored under. On a filesystem that ignores case a file is found under any spelling of its
 // name, and must have one row
 function filenameAsStored(filePath: string): string {
@@ -227,13 +221,6 @@ function readCommunityPublicKeyFromDb(dbPath: string, log: Logger): { publicKey?
 const identityOfRow = (row: RegistryRow & { publicKey: string }): CommunitiesEntryIdentity =>
     isStringDomain(row.address) ? { name: row.address, publicKey: row.publicKey } : { publicKey: row.publicKey };
 
-// The filenames a lookup identifier may be stored under: itself, and for an .eth/.bso name both spellings
-function filenamesOfIdentifier(identifier: string): string[] {
-    if (!isEthAliasDomain(identifier)) return [identifier];
-    const withoutTld = identifier.toLowerCase().slice(0, -4);
-    return [...new Set([identifier, `${withoutTld}.bso`, `${withoutTld}.eth`])];
-}
-
 export class CommunitiesRegistry {
     readonly instanceId = randomUUID();
     readonly dataPath: string;
@@ -243,7 +230,7 @@ export class CommunitiesRegistry {
 
     private _selectRow: Statement<[string], RegistryRow>;
     private _selectAllRows: Statement<[], RegistryRow>;
-    private _upsertIdentity: Statement<[string, string | null, string | null, string]>;
+    private _upsertIdentity: Statement<[string, string | null, string | null]>;
     private _deleteRow: Statement<[string]>;
     private _setStartedBy: Statement<[string | null, string]>;
     private _releaseStartedBy: Statement<[string, string]>;
@@ -253,7 +240,7 @@ export class CommunitiesRegistry {
     private _pruneChanges: Statement<[number]>;
     private _selectChangeBounds: Statement<[], { minSeq: number | null; maxSeq: number | null }>;
     private _selectChangedAddresses: Statement<[number], { address: string }>;
-    private _lookupStatements = new Map<string, Statement<string[], RegistryRow>>();
+    private _lookupStatements = new Map<number, Statement<string[], RegistryRow>>();
 
     // What follows is only kept while monitoring, i.e. for the registry of a PKC instance: the copy of the table that
     // pkc.communities is built from
@@ -289,20 +276,18 @@ export class CommunitiesRegistry {
                 address TEXT PRIMARY KEY,
                 publicKey TEXT,
                 fileId TEXT,
-                startedBy TEXT,
-                lookupKey TEXT
+                startedBy TEXT
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS ${COMMUNITIES_TABLE}_publicKey ON ${COMMUNITIES_TABLE} (publicKey);
             CREATE INDEX IF NOT EXISTS ${COMMUNITIES_TABLE}_startedBy ON ${COMMUNITIES_TABLE} (startedBy) WHERE startedBy IS NOT NULL;
             CREATE TABLE IF NOT EXISTS ${CHANGES_TABLE} (seq INTEGER PRIMARY KEY AUTOINCREMENT, address TEXT NOT NULL);
         `);
-        this._addLookupKeyColumnIfMissing();
-        this._db.exec(`CREATE INDEX IF NOT EXISTS ${COMMUNITIES_TABLE}_lookupKey ON ${COMMUNITIES_TABLE} (lookupKey)`);
+        this._dropLookupKeyColumnIfPresent();
         this._selectRow = this._db.prepare(`SELECT address, publicKey, fileId, startedBy FROM ${COMMUNITIES_TABLE} WHERE address = ?`);
         this._selectAllRows = this._db.prepare(`SELECT address, publicKey, fileId, startedBy FROM ${COMMUNITIES_TABLE}`);
         this._upsertIdentity = this._db.prepare(
-            `INSERT INTO ${COMMUNITIES_TABLE} (address, publicKey, fileId, lookupKey) VALUES (?, ?, ?, ?)
-             ON CONFLICT (address) DO UPDATE SET publicKey = excluded.publicKey, fileId = excluded.fileId, lookupKey = excluded.lookupKey`
+            `INSERT INTO ${COMMUNITIES_TABLE} (address, publicKey, fileId) VALUES (?, ?, ?)
+             ON CONFLICT (address) DO UPDATE SET publicKey = excluded.publicKey, fileId = excluded.fileId`
         );
         this._deleteRow = this._db.prepare(`DELETE FROM ${COMMUNITIES_TABLE} WHERE address = ?`);
         this._setStartedBy = this._db.prepare(`UPDATE ${COMMUNITIES_TABLE} SET startedBy = ? WHERE address = ?`);
@@ -319,19 +304,18 @@ export class CommunitiesRegistry {
         takeInstanceLock({ db: this._db, lockPath: getInstanceLockPath({ dataPath, instanceId: this.instanceId }) });
     }
 
-    // The table of a data path that ran this registry before its rows had a lookup key
-    private _addLookupKeyColumnIfMissing() {
-        const columns = this._db.pragma(`table_info(${COMMUNITIES_TABLE})`) as { name: string }[];
-        if (columns.some((column) => column.name === "lookupKey")) return;
+    // A data path that ran this registry while an .eth/.bso name was one name in either spelling (issue #424) has a
+    // lookupKey column holding that shared spelling. A name is only itself now (issue #636), so a row is looked up by
+    // its address and the column, which would answer for the other spelling, goes
+    private _dropLookupKeyColumnIfPresent() {
+        const hasLookupKey = () =>
+            (this._db.pragma(`table_info(${COMMUNITIES_TABLE})`) as { name: string }[]).some((column) => column.name === "lookupKey");
+        if (!hasLookupKey()) return;
         this._db
             .transaction(() => {
-                // another instance may have added it since
-                const columnsNow = this._db.pragma(`table_info(${COMMUNITIES_TABLE})`) as { name: string }[];
-                if (columnsNow.some((column) => column.name === "lookupKey")) return;
-                this._db.exec(`ALTER TABLE ${COMMUNITIES_TABLE} ADD COLUMN lookupKey TEXT`);
-                const setLookupKey = this._db.prepare(`UPDATE ${COMMUNITIES_TABLE} SET lookupKey = ? WHERE address = ?`);
-                for (const { address } of this._db.prepare(`SELECT address FROM ${COMMUNITIES_TABLE}`).all() as { address: string }[])
-                    setLookupKey.run(lookupKeyOf(address), address);
+                if (!hasLookupKey()) return; // another instance dropped it since
+                this._db.exec(`DROP INDEX IF EXISTS ${COMMUNITIES_TABLE}_lookupKey`);
+                this._db.exec(`ALTER TABLE ${COMMUNITIES_TABLE} DROP COLUMN lookupKey`);
             })
             .immediate();
     }
@@ -408,15 +392,14 @@ export class CommunitiesRegistry {
         if (this._closed) return undefined;
         const identifiers = [lookup.address, lookup.name, lookup.publicKey].filter((id): id is string => typeof id === "string");
         if (identifiers.length === 0) return undefined;
-        const filenames = [...new Set(identifiers.flatMap(filenamesOfIdentifier))].filter(isPlainFilename);
-        const matchesFilename = (filename: string) => identifiers.every((id) => areEquivalentNames(filename, id));
+        const filenames = [...new Set(identifiers)].filter(isPlainFilename);
+        const matchesFilename = (filename: string) => identifiers.every((id) => filename === id);
         const rowMatches = (row: RegistryRow) =>
             row.publicKey !== null
                 ? doesCommunitiesEntryMatch(identityOfRow({ ...row, publicKey: row.publicKey }), lookup)
                 : matchesFilename(row.address);
 
-        const lookupKeys = [...new Set(identifiers.map(lookupKeyOf))];
-        for (const row of this._selectRowsByLookupKeyOrPublicKey({ lookupKeys, publicKeys: identifiers })) {
+        for (const row of this._selectRowsByAddressOrPublicKey([...new Set(identifiers)])) {
             if (!rowMatches(row)) continue;
             if (existsSync(getDbFilePath(this.dataPath, row.address))) return row.address;
             // the file was removed without this instance being told, yet. Unless it is there after all
@@ -432,13 +415,12 @@ export class CommunitiesRegistry {
             // waits for whoever is writing to storage.db, and fails when that takes too long
             const dbFilePath = getDbFilePath(this.dataPath, filename);
             if (!existsSync(dbFilePath)) continue;
-            // Found under another spelling than it is stored under, on a filesystem that ignores case: only a name
-            // that ignores case is the same community, and a row it has under its own spelling did not match above
-            const storedAs = filenameAsStored(dbFilePath);
-            if (storedAs !== filename && (!areEquivalentNames(storedAs, filename) || this._selectRow.get(storedAs))) continue;
-            const registered = this._registerFile(storedAs);
+            // Found under another spelling than it is stored under, on a filesystem that ignores case: an address is
+            // only itself, so this is another community's file
+            if (filenameAsStored(dbFilePath) !== filename) continue;
+            const registered = this._registerFile(filename);
             this._emitListIfOutdated();
-            if (registered && rowMatches(registered)) return storedAs;
+            if (registered && rowMatches(registered)) return filename;
         }
         return undefined;
     }
@@ -674,26 +656,25 @@ export class CommunitiesRegistry {
             else if (this._onChange && !this._identityReadsToRetry.has(communityAddress))
                 this._identityReadsToRetry.set(communityAddress, IDENTITY_READ_RETRIES);
             if (!existing || existing.publicKey !== publicKey || existing.fileId !== fileId) {
-                this._upsertIdentity.run(communityAddress, publicKey, fileId, lookupKeyOf(communityAddress));
+                this._upsertIdentity.run(communityAddress, publicKey, fileId);
                 this._recordChange(communityAddress);
             } else if (this._onChange) this._mirrorRow(communityAddress, existing); // written by another instance
             return this._selectRow.get(communityAddress);
         });
     }
 
-    private _selectRowsByLookupKeyOrPublicKey({ lookupKeys, publicKeys }: { lookupKeys: string[]; publicKeys: string[] }): RegistryRow[] {
-        const key = `${lookupKeys.length}:${publicKeys.length}`;
-        let statement = this._lookupStatements.get(key);
+    private _selectRowsByAddressOrPublicKey(identifiers: string[]): RegistryRow[] {
+        let statement = this._lookupStatements.get(identifiers.length);
         if (!statement) {
-            const placeholders = (count: number) => Array.from({ length: count }, () => "?").join(", ");
+            const placeholders = Array.from({ length: identifiers.length }, () => "?").join(", ");
             statement = this._db.prepare(
                 `SELECT address, publicKey, fileId, startedBy FROM ${COMMUNITIES_TABLE}
-                 WHERE lookupKey IN (${placeholders(lookupKeys.length)}) OR publicKey IN (${placeholders(publicKeys.length)})
+                 WHERE address IN (${placeholders}) OR publicKey IN (${placeholders})
                  ORDER BY address`
             );
-            this._lookupStatements.set(key, statement);
+            this._lookupStatements.set(identifiers.length, statement);
         }
-        return statement.all(...lookupKeys, ...publicKeys);
+        return statement.all(...identifiers, ...identifiers);
     }
 
     private _isOtherInstanceAliveNow(instanceId: string): boolean {

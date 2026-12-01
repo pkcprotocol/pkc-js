@@ -993,141 +993,87 @@ describeSkipIfRpc(`resolveAuthorNameIfNeeded hanging resolver timeout`, async ()
     }, 10_000);
 });
 
+// Issue #636: `x.eth` and `x.bso` are different names. What a started community publishes across such a rename, and
+// what a remote reader gets, is in bso-eth-different-names.community.test.ts; these are the local lookups and edits.
+// LocalCommunity instances that are edited without being started, which the RPC tests cover through the server.
 for (const editKey of ["address", "name"] as const) {
-    describeSkipIfRpc(`.eth <-> .bso alias address transitions (edit({ ${editKey} }))`, async () => {
-        let pkc: PKCType;
-        let remotePKC: PKCType;
-        let community: LocalCommunity | RpcLocalCommunity;
-        let ethNameAddress: string;
-        let bsoNameAddress: string;
-        let postPublishedOnEth: Comment;
-        let pkcResolverRecords: Map<string, string | undefined>;
-        let remoteResolverRecords: Map<string, string | undefined>;
-
-        beforeAll(async () => {
-            pkcResolverRecords = new Map();
-            remoteResolverRecords = new Map();
-            pkc = await mockPKCV2({
-                stubStorage: false,
-                mockResolve: false,
-                pkcOptions: {
-                    nameResolvers: [createMockNameResolver({ includeDefaultRecords: true, records: pkcResolverRecords })]
-                }
-            });
-            remotePKC = await mockPKCV2({
-                stubStorage: false,
-                remotePKC: true,
-                mockResolve: false,
-                pkcOptions: {
-                    nameResolvers: [createMockNameResolver({ includeDefaultRecords: true, records: remoteResolverRecords })]
-                }
-            });
-
-            community = await createSubWithNoChallenge({}, pkc);
-            const domainBase = `test-alias-${uuidV4()}`;
-            ethNameAddress = `${domainBase}.eth`;
-            bsoNameAddress = `${domainBase}.bso`;
-
-            // Mock both .eth and .bso domains to resolve to the same signer address
-            for (const domain of [ethNameAddress, bsoNameAddress]) {
-                pkcResolverRecords.set(domain, community.signer.address);
-                remoteResolverRecords.set(domain, community.signer.address);
-            }
-
-            // First, edit to .eth domain
-            await community.start();
-            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
-            await community.edit({ [editKey]: ethNameAddress });
-            await new Promise((resolve) => community.once("update", resolve));
-            expect(community.address).to.equal(ethNameAddress);
-
-            // Publish a post under the .eth address
-            postPublishedOnEth = await publishRandomPost({ communityAddress: ethNameAddress, pkc: pkc });
-            await resolveWhenConditionIsTrue({
-                toUpdate: community,
-                predicate: async () =>
-                    Boolean(community?.posts?.pages?.hot?.comments?.some((comment) => comment.cid === postPublishedOnEth.cid))
-            });
-            expect(community.posts.pages.hot!.comments.length).to.be.greaterThan(0);
-        });
-
-        afterAll(async () => {
-            await community.stop();
-            await pkc.destroy();
-            await remotePKC.destroy();
-        });
-
-        it(`Posts are preserved after editing address from .eth to .bso`, async () => {
-            // Edit from .eth to .bso (equivalent alias)
-            await community.edit({ [editKey]: bsoNameAddress });
-            expect(community.address).to.equal(bsoNameAddress);
-            await new Promise((resolve) => community.once("update", resolve));
-
-            // Wait for pages to be regenerated with the post still included
-            await resolveWhenConditionIsTrue({
-                toUpdate: community,
-                predicate: async () =>
-                    Boolean(community?.posts?.pages?.hot?.comments?.some((comment) => comment.cid === postPublishedOnEth.cid))
-            });
-            expect(community.posts.pages.hot!.comments.length).to.be.greaterThan(0);
-        });
-
-        it(`Remote loading of .bso sub also has the post published under .eth`, async () => {
-            const loadedCommunity = (await remotePKC.getCommunity({ address: bsoNameAddress })) as RemoteCommunity;
-            expect(loadedCommunity.address).to.equal(bsoNameAddress);
-            expect(loadedCommunity.posts.pages.hot!.comments.length).to.be.greaterThan(0);
-        });
-
-        it(`Can load a local community by .eth alias when address is .bso`, async () => {
-            // The community's current address is bsoNameAddress, but loading with ethNameAddress should still find the local sub
-            const loadedCommunity = await pkc.createCommunity({ address: ethNameAddress });
-            expect(loadedCommunity.address).to.equal(bsoNameAddress);
-            expect((loadedCommunity as LocalCommunity).signer).to.not.be.undefined;
-        });
-
-        it(`Can load a local community by .bso alias when address is .eth`, async () => {
-            // Create a separate non-started community with .eth address and load it with .bso
+    describeSkipIfRpc(`x.eth and x.bso are different names for local communities (edit({ ${editKey} }))`, async () => {
+        it(`a local community named x.eth is not found as x.bso, nor one named x.bso as x.eth`, async () => {
             const customPKC = await mockPKC();
-            const community = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
-            const domain = `load-alias-${uuidV4()}`;
-            await community.edit({ [editKey]: `${domain}.eth` });
-            expect(community.address).to.equal(`${domain}.eth`);
-
-            // Load with .bso — should find the local community
-            const loadedCommunity = await customPKC.createCommunity({ address: `${domain}.bso` });
-            expect(loadedCommunity.address).to.equal(`${domain}.eth`);
-            expect((loadedCommunity as LocalCommunity).signer).to.not.be.undefined;
-            await customPKC.destroy();
-        });
-
-        it(`community.edit({${editKey}}) fails if the .eth/.bso equivalent is already taken by another community`, async () => {
-            const customPKC = await mockPKC();
-            const community1 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
-            const domain = `address-equiv-${uuidV4()}`;
-            await community1.edit({ [editKey]: `${domain}.eth` });
-
-            const community2 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
             try {
-                // Trying to claim the .bso alias of a domain already taken by another community
-                await community2.edit({ [editKey]: `${domain}.bso` });
-                expect.fail("Should fail");
-            } catch (e) {
-                expect((e as { code: string }).code).to.equal("ERR_COMMUNITY_OWNER_ATTEMPTED_EDIT_NEW_ADDRESS_THAT_ALREADY_EXISTS");
+                for (const [ownTld, otherTld] of [
+                    [".eth", ".bso"],
+                    [".bso", ".eth"]
+                ]) {
+                    const community = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                    const domain = `not-found-as-other-tld-${uuidV4()}`;
+                    await community.edit({ [editKey]: `${domain}${ownTld}` });
+                    expect(community.address).to.equal(`${domain}${ownTld}`);
+
+                    const byOwnName = await customPKC.createCommunity({ address: `${domain}${ownTld}` });
+                    expect((byOwnName as LocalCommunity).signer?.address).to.equal(community.signer.address);
+                    const byOtherTld = await customPKC.createCommunity({ address: `${domain}${otherTld}` });
+                    expect(byOtherTld.address).to.equal(`${domain}${otherTld}`);
+                    expect((byOtherTld as Partial<LocalCommunity>).signer).to.be.undefined; // a remote community has no signer
+                }
+            } finally {
+                await customPKC.destroy();
             }
-            await customPKC.destroy();
         });
 
-        it(`Same sub can transition between .eth and .bso aliases`, async () => {
+        it(`two local communities can be named x.eth and x.bso side by side`, async () => {
             const customPKC = await mockPKC();
-            const community = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
-            const domain = `self-alias-${uuidV4()}`;
-            await community.edit({ [editKey]: `${domain}.eth` });
-            expect(community.address).to.equal(`${domain}.eth`);
+            try {
+                const domain = `side-by-side-${uuidV4()}`;
+                const community1 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                await community1.edit({ [editKey]: `${domain}.eth` });
+                const community2 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                await community2.edit({ [editKey]: `${domain}.bso` });
 
-            // Should NOT throw — it's the same sub changing its own alias
-            await community.edit({ [editKey]: `${domain}.bso` });
-            expect(community.address).to.equal(`${domain}.bso`);
-            await customPKC.destroy();
+                expect(community1.address).to.equal(`${domain}.eth`);
+                expect(community2.address).to.equal(`${domain}.bso`);
+                const listed = customPKC.communities.map((entry) => entry.address);
+                expect(listed).to.include(`${domain}.eth`);
+                expect(listed).to.include(`${domain}.bso`);
+                const loadedEth = (await customPKC.createCommunity({ address: `${domain}.eth` })) as LocalCommunity;
+                const loadedBso = (await customPKC.createCommunity({ address: `${domain}.bso` })) as LocalCommunity;
+                expect(loadedEth.signer.address).to.equal(community1.signer.address);
+                expect(loadedBso.signer.address).to.equal(community2.signer.address);
+            } finally {
+                await customPKC.destroy();
+            }
+        });
+
+        it(`a community cannot take a name another local community already has`, async () => {
+            const customPKC = await mockPKC();
+            try {
+                const domain = `already-taken-${uuidV4()}`;
+                const community1 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                await community1.edit({ [editKey]: `${domain}.bso` });
+                const community2 = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                await expect(community2.edit({ [editKey]: `${domain}.bso` })).rejects.toMatchObject({
+                    code: "ERR_COMMUNITY_OWNER_ATTEMPTED_EDIT_NEW_ADDRESS_THAT_ALREADY_EXISTS"
+                });
+            } finally {
+                await customPKC.destroy();
+            }
+        });
+
+        it(`a community can rename itself from x.eth to x.bso`, async () => {
+            const customPKC = await mockPKC();
+            try {
+                const community = (await customPKC.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+                const domain = `rename-own-${uuidV4()}`;
+                await community.edit({ [editKey]: `${domain}.eth` });
+                expect(community.address).to.equal(`${domain}.eth`);
+                await community.edit({ [editKey]: `${domain}.bso` });
+                expect(community.address).to.equal(`${domain}.bso`);
+                const listed = customPKC.communities.map((entry) => entry.address);
+                expect(listed).to.include(`${domain}.bso`);
+                expect(listed).to.not.include(`${domain}.eth`);
+            } finally {
+                await customPKC.destroy();
+            }
         });
     });
 }
