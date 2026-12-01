@@ -2656,6 +2656,95 @@ export class DbHandler {
         }[];
     }
 
+    // ---- When the steps of a cycle that depend on time next have work (issue #643) ----
+    //
+    // A started community runs no cycle until a write asks for a record or one of its steps is due. These three steps
+    // find work because time passed, with no write to announce it, so each has a query here that gives the second
+    // (Unix time) at which its own query starts returning rows, or undefined when no amount of time gives it work. Each
+    // must stay the mirror of the query of its step: time-driven-steps.db.community.test.ts holds the two together.
+    // A second in the past means the step has work now.
+
+    // purgeDisapprovedCommentsOlderThan: the earliest disapproval, plus the retention
+    queryNextDisapprovedCommentPurgeAt(retentionSeconds: number): number | undefined {
+        if (!Number.isFinite(retentionSeconds) || retentionSeconds <= 0) return undefined;
+        const row = this._prepareCached(
+            `
+            WITH first_disapproved AS (
+                SELECT commentCid AS cid,
+                       MIN(timestamp) AS first_disapproved_at
+                FROM ${TABLES.COMMENT_MODERATIONS}
+                WHERE json_type(commentModeration, '$.approved') = 'false'
+                GROUP BY commentCid
+            )
+            SELECT MIN(COALESCE(fd.first_disapproved_at, cu.updatedAt)) AS firstDisapprovedAt
+            FROM ${TABLES.COMMENT_UPDATES} cu
+            INNER JOIN ${TABLES.COMMENTS} c ON c.cid = cu.cid
+            LEFT JOIN first_disapproved fd ON fd.cid = cu.cid
+            WHERE (COALESCE(cu.approved, 1) = 0 OR cu.approved = 'false')
+        `
+        ).get() as { firstDisapprovedAt: number | null } | undefined;
+        return typeof row?.firstDisapprovedAt === "number" ? row.firstDisapprovedAt + retentionSeconds : undefined;
+    }
+
+    // queryPostsWithOutdatedBuckets: a post leaves its bucket one second after it is as old as the bucket. A post in
+    // the last bucket stays there
+    queryNextPostUpdatesBucketChangeAt(buckets: number[]): number | undefined {
+        const maxBucket = Math.max(...buckets);
+        const { clause: addrClause, params: addrParams } = this._communityIdentityClause("c");
+        const row = this._prepareCached(
+            `
+            SELECT MIN(c.timestamp + cu.postUpdatesBucket) AS lastSecondInBucket
+            FROM ${TABLES.COMMENTS} as c INNER JOIN ${TABLES.COMMENT_UPDATES} as cu ON c.cid = cu.cid
+            WHERE ${addrClause}
+              AND (c.pendingApproval IS NULL OR c.pendingApproval != 1)
+              AND cu.postUpdatesBucket IS NOT NULL AND cu.postUpdatesBucket != ?
+        `
+        ).get(...addrParams, maxBucket) as { lastSecondInBucket: number | null } | undefined;
+        return typeof row?.lastSecondInBucket === "number" ? row.lastSecondInBucket + 1 : undefined;
+    }
+
+    // The windowed arms of _collectCommentsToBeUpdated (see _buildWindowedReplySortArms): a reply that was inside a
+    // window when the CommentUpdate of its parent (of its post, for a flat sort) was generated leaves it one second
+    // after it is as old as the window. The earliest such second over every window the community has
+    queryNextWindowedReplySortChangeAt(): number | undefined {
+        const windowedSorts = (this._community._pageSorts?.replies ?? []).filter((sort) => typeof sort.maxAgeSeconds === "number");
+        let earliest: number | undefined;
+        const seen = new Set<string>();
+        for (const sort of windowedSorts) {
+            const key = `${sort.maxAgeSeconds}:${sort.flat}:${sort.pinnedFirst}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const pinnedClause = sort.pinnedFirst ? `AND (rcu.pinned IS NULL OR rcu.pinned != 1)` : "";
+            const query = sort.flat
+                ? `
+            WITH RECURSIVE windowed_flat_ancestors AS (
+                SELECT r.cid AS reply_cid, r.timestamp AS r_ts, r.parentCid AS anc_cid FROM ${TABLES.COMMENTS} r WHERE r.parentCid IS NOT NULL
+                UNION ALL
+                SELECT wa.reply_cid, wa.r_ts, p.parentCid FROM windowed_flat_ancestors wa
+                JOIN ${TABLES.COMMENTS} p ON p.cid = wa.anc_cid WHERE p.parentCid IS NOT NULL
+            )
+            SELECT MIN(wa.r_ts) AS earliestReplyTimestamp
+            FROM windowed_flat_ancestors wa
+            JOIN ${TABLES.COMMENTS} anc ON anc.cid = wa.anc_cid AND anc.depth = 0
+            JOIN ${TABLES.COMMENT_UPDATES} cu_anc ON cu_anc.cid = wa.anc_cid
+            LEFT JOIN ${TABLES.COMMENT_UPDATES} rcu ON rcu.cid = wa.reply_cid
+            WHERE wa.r_ts >= cu_anc.updatedAt - :windowMaxAge ${pinnedClause}`
+                : `
+            SELECT MIN(r.timestamp) AS earliestReplyTimestamp
+            FROM ${TABLES.COMMENTS} r
+            JOIN ${TABLES.COMMENT_UPDATES} cu_anc ON cu_anc.cid = r.parentCid
+            LEFT JOIN ${TABLES.COMMENT_UPDATES} rcu ON rcu.cid = r.cid
+            WHERE r.parentCid IS NOT NULL AND r.timestamp >= cu_anc.updatedAt - :windowMaxAge ${pinnedClause}`;
+            const row = this._prepareCached(query).get({ windowMaxAge: sort.maxAgeSeconds! }) as
+                | { earliestReplyTimestamp: number | null }
+                | undefined;
+            if (typeof row?.earliestReplyTimestamp !== "number") continue;
+            const leavesWindowAt = row.earliestReplyTimestamp + sort.maxAgeSeconds! + 1;
+            if (earliest === undefined || leavesWindowAt < earliest) earliest = leavesWindowAt;
+        }
+        return earliest;
+    }
+
     queryLatestAuthorEdit(cid: string, authorSignerAddress: string): CommentEditPubsubMessagePublication | undefined {
         const row = this._db
             .prepare(
