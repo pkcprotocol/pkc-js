@@ -32,8 +32,12 @@
 //   BENCH_SETTLE_S (45)      seconds to wait after the last start() before measuring
 //   BENCH_PUBLISH_WAIT_S (300) seconds past the settle time to wait for every community to have published
 //   BENCH_WINDOW_S (120)     measurement window
-//   BENCH_CPU_PROFILE (unset) set to 1 to write a V8 .cpuprofile of the window at the largest count, under
-//                            .tmp/idle-communities-bench/, readable by cpuprofile-summary.mjs
+//   BENCH_CPU_PROFILE (unset) set to 1 to write a V8 .cpuprofile at the largest count, under
+//                            .tmp/idle-communities-bench/, readable by cpuprofile-summary.mjs. The profile is taken
+//                            in a window of its own, after the measured one and as long: the profiler costs CPU on
+//                            the main thread and makes mainThreadBusyPct read several times too high, so a window
+//                            that is profiled is not one to take figures from. Its result is kept in the report
+//                            under "profiledWindow" (and "profiledRepublishWindow"), to see what the profiler adds
 //   BENCH_START_PROFILE (unset) set to 1 to write a V8 .cpuprofile of creating and starting the communities of the
 //                            largest count (from the count before it), as <mode>-<count>-start.cpuprofile
 //   BENCH_START_CONCURRENCY (4) communities created and started at a time
@@ -49,8 +53,21 @@
 //                            by the code that allocated it. Read it with heapprofile-summary.mjs
 //   BENCH_HEAP_SNAPSHOT (unset) set to 1 to write a V8 heap snapshot after the last window. Only for small counts:
 //                            a snapshot is larger than the heap it describes
-//   BENCH_KUBO_PPROF (unset) set to 1 to save Kubo's pprof CPU profile of the window at the largest count and its
-//                            heap profile at the end of it, as kubo-<mode>-<count>-{cpu,heap}.pb.gz
+//   BENCH_KUBO_PPROF (unset) set to 1 to save Kubo's pprof CPU profile of the window at the largest count and, at
+//                            the end of it, its heap profile, as kubo-<mode>-<count>-{cpu,heap}.pb.gz, its
+//                            goroutines as kubo-<mode>-<count>-goroutine.pb.gz and -goroutine.txt (counts per
+//                            stack), and Go's memory statistics as kubo-<mode>-<count>-memstats.txt (HeapInuse,
+//                            HeapIdle, HeapReleased, StackInuse, Sys). The report's memory.kubo.smapsRollup is what
+//                            the kernel counts for the process
+//   BENCH_KUBO_ROUTING_TYPE (dht) Routing.Type of the bench's Kubo. "none" is not a setting a real node can run with:
+//                            it is here to see what of Kubo's cost is content routing asked for per topic
+//   BENCH_DB_CLOSE (unset)   set to 1 to measure, after the windows of the largest count, what the open SQLite
+//                            connection of each community holds (issue #607). In one synchronous run, so that no
+//                            community does anything in between: the cached prepared statements of every
+//                            community are dropped, then every connection is closed, then every one is opened
+//                            again, with node's memory and file descriptors read after each step. Reopening shows
+//                            whether the memory a close freed is used again or the process grows. The connections
+//                            are closed behind the back of the communities, which is for measuring only
 //   BENCH_PROGRESS_EVERY (500) communities between two progress entries
 //   BENCH_RESTART (unset)    set to 1 to restart the node after the largest count: destroy the PKC, make a new one
 //                            on the same data and start every community again. Prints one more JSON line with
@@ -76,8 +93,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import v8 from "node:v8";
 import { path as kuboBinaryPath } from "kubo";
+import Database from "better-sqlite3";
 import PKC from "../../dist/node/index.js";
 import { createAnchorIpnsRecord, createSigner } from "../../dist/node/signer/index.js";
+import { KeyvBetterSqlite3 } from "../../dist/node/runtime/node/community/keyv-better-sqlite3.js";
 
 const [mode, ...counts] = process.argv.slice(2);
 const targets = counts.map(Number);
@@ -101,6 +120,8 @@ const republishAtRealRate = process.env.BENCH_REPUBLISH_REAL_RATE === "1";
 const heapProfile = process.env.BENCH_HEAP_PROFILE === "1";
 const heapSnapshot = process.env.BENCH_HEAP_SNAPSHOT === "1";
 const kuboPprof = process.env.BENCH_KUBO_PPROF === "1";
+const kuboRoutingType = process.env.BENCH_KUBO_ROUTING_TYPE || "dht";
+const dbClose = process.env.BENCH_DB_CLOSE === "1";
 const progressEvery = envNumber("BENCH_PROGRESS_EVERY", 500);
 const REPUBLISH_RULE_S = 900; // MAX_SECONDS_BETWEEN_COMMUNITY_RECORDS
 const maxCostRatio = process.env.BENCH_MAX_COST_RATIO ? envNumber("BENCH_MAX_COST_RATIO", 0) : undefined;
@@ -125,7 +146,7 @@ kuboConfig.Addresses = {
     Swarm: [`/ip4/127.0.0.1/tcp/${swarmPort}`]
 };
 kuboConfig.Bootstrap = [];
-kuboConfig.Routing = { Type: "dht", AcceleratedDHTClient: false };
+kuboConfig.Routing = { Type: kuboRoutingType, AcceleratedDHTClient: false };
 kuboConfig.Discovery = { MDNS: { Enabled: false } };
 kuboConfig.AutoConf = { Enabled: false };
 kuboConfig.DNS = { ...(kuboConfig.DNS ?? {}), Resolvers: {} };
@@ -201,6 +222,22 @@ const procMemory = (pid) => {
         return undefined;
     }
 };
+// What the kernel counts for a whole process, in MB: Rss, Pss, anonymous, file-backed, and what is in swap
+const smapsRollup = (pid) => {
+    try {
+        const rollup = readFileSync(`/proc/${pid}/smaps_rollup`, "utf8");
+        const mb = (key) => round(Number(new RegExp(`^${key}:\\s+(\\d+)`, "m").exec(rollup)?.[1] ?? 0) / 1024, 0);
+        return {
+            rssMb: mb("Rss"),
+            pssMb: mb("Pss"),
+            anonymousMb: mb("Anonymous"),
+            privateDirtyMb: mb("Private_Dirty"),
+            swapMb: mb("Swap")
+        };
+    } catch {
+        return undefined;
+    }
+};
 const resetPeakRss = (pid) => {
     try {
         writeFileSync(`/proc/${pid}/clear_refs`, "5");
@@ -227,6 +264,7 @@ const directoryMb = (directory) => {
         return undefined;
     }
 };
+const withSmapsRollup = (memory, pid) => (memory ? { ...memory, smapsRollup: smapsRollup(pid) } : memory);
 // Call after a forced garbage collection
 const memoryBreakdown = () => {
     const memory = process.memoryUsage();
@@ -242,7 +280,7 @@ const memoryBreakdown = () => {
             v8MallocedMb: toMb(heap.malloced_memory),
             brkHeapMb: brkHeapMb()
         },
-        kubo: procMemory(daemon.pid),
+        kubo: withSmapsRollup(procMemory(daemon.pid), daemon.pid),
         pkcDataMb: directoryMb(path.join(runDir, "pkc")),
         kuboRepoMb: directoryMb(kuboDir)
     };
@@ -395,11 +433,11 @@ const heartbeat = setInterval(
 heartbeat.unref();
 
 // Kubo serves Go's pprof on its API port. The CPU profile request returns once its seconds have passed.
-const saveKuboPprof = async ({ kind, name }) => {
+const saveKuboPprof = async ({ kind, name, extension = "pb.gz" }) => {
     try {
         const response = await fetch(`http://127.0.0.1:${apiPort}/debug/pprof/${kind}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const profilePath = path.join(outDir, `${name}.pb.gz`);
+        const profilePath = path.join(outDir, `${name}.${extension}`);
         writeFileSync(profilePath, Buffer.from(await response.arrayBuffer()));
         console.error(`Kubo pprof written to ${path.relative(repoRoot, profilePath)}`);
     } catch (error) {
@@ -424,7 +462,7 @@ const writeHeapProfile = async ({ session, name }) => {
 };
 // republish: undefined (nothing is asked for), "window" (every community once, spread over the window) or "real"
 // (the rate of the 15 minute rule)
-const measure = async ({ count, seconds, profile, startS, republish, name = `${mode}-${count}`, settle = true }) => {
+const measure = async ({ count, seconds, profile, startS, republish, name = `${mode}-${count}`, settle = true, kubo = true }) => {
     phase = `window ${name}`;
     if (settle) await delay(settleS * 1000); // let the first publish passes finish
     // The window measures communities that have published and now idle. One that has not published yet does less
@@ -444,7 +482,7 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
     const kuboStart = processStats(daemon.pid);
     const startedAt = Date.now();
     const updatedAtBefore = started.map((community) => community.updatedAt);
-    const kuboProfile = kuboPprof && count > 0 && count === targets[targets.length - 1];
+    const kuboProfile = kubo && kuboPprof && count > 0 && count === targets[targets.length - 1];
     const kuboCpuProfile = kuboProfile
         ? saveKuboPprof({ kind: `profile?seconds=${Math.max(1, seconds - 5)}`, name: `kubo-${name}-cpu` })
         : undefined;
@@ -473,7 +511,13 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
     loopDelay.disable();
     if (session) await writeCpuProfile({ session, name });
     await kuboCpuProfile;
-    if (kuboProfile) await saveKuboPprof({ kind: "heap", name: `kubo-${name}-heap` });
+    if (kuboProfile) {
+        await saveKuboPprof({ kind: "heap", name: `kubo-${name}-heap` });
+        await saveKuboPprof({ kind: "goroutine", name: `kubo-${name}-goroutine` });
+        await saveKuboPprof({ kind: "goroutine?debug=1", name: `kubo-${name}-goroutine`, extension: "txt" });
+        // the text form of the heap profile ends with runtime.MemStats
+        await saveKuboPprof({ kind: "heap?debug=1", name: `kubo-${name}-memstats`, extension: "txt" });
+    }
     const recordsPublishedInWindow = started.filter((community, index) => community.updatedAt !== updatedAtBefore[index]).length;
     global.gc?.();
     const memory = process.memoryUsage();
@@ -485,6 +529,7 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
         updated: started.filter(hasPublished).length,
         publishedBeforeWindow,
         communityErrors: communityErrors - communityErrorsBeforeWindow,
+        cpuProfiled: Boolean(profile), // figures of a profiled window include the profiler
         republishedInWindow: Boolean(republish) && count > 0,
         republish,
         recordsRequested,
@@ -512,6 +557,67 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
     };
     console.log(JSON.stringify(result));
     return result;
+};
+
+// What the open SQLite connection of each started community holds: see BENCH_DB_CLOSE in the header. Synchronous from
+// the first step to the last, so no publish loop runs against a closed connection.
+const measureDbClose = () => {
+    phase = "db close";
+    const handlers = started.map((community) => community._dbHandler);
+    const read = () => {
+        global.gc?.();
+        global.gc?.(); // a statement is finalized when its JS object is collected
+        const memory = process.memoryUsage();
+        const proc = procMemory(process.pid);
+        return {
+            rssMb: proc?.rssMb ?? round(memory.rss / 1048576, 0),
+            anonMb: proc?.anonMb,
+            fileMb: proc?.fileMb,
+            brkHeapMb: brkHeapMb(),
+            heapUsedMb: round(memory.heapUsed / 1048576, 0),
+            fds: proc?.fds
+        };
+    };
+    const steps = { before: read() };
+    let cachedStatements = 0;
+    for (const handler of handlers) {
+        cachedStatements += handler._preparedStatements.size;
+        handler._preparedStatements.clear();
+    }
+    steps.statementsDropped = read();
+    for (const handler of handlers) handler._db.close();
+    steps.connectionsClosed = read();
+    // what initDbIfNeeded does, without its awaits
+    for (const handler of handlers) {
+        handler._db = new Database(handler._dbConfig.filename, handler._dbConfig);
+        handler._db.pragma("journal_mode = WAL");
+        handler._keyv = new KeyvBetterSqlite3(handler._db);
+    }
+    steps.connectionsReopened = read();
+    const perCommunityKb = (from, to, key) =>
+        steps[from][key] === undefined || steps[to][key] === undefined
+            ? undefined
+            : round(((steps[from][key] - steps[to][key]) * 1024) / handlers.length, 0);
+    return {
+        n: handlers.length,
+        cachedStatementsPerCommunity: round(cachedStatements / handlers.length, 1),
+        steps,
+        // KB of node RSS and of the malloc arena given back per community by each step, and taken again by the reopen
+        perCommunityKb: {
+            statementsDropped: {
+                rss: perCommunityKb("before", "statementsDropped", "rssMb"),
+                brkHeap: perCommunityKb("before", "statementsDropped", "brkHeapMb")
+            },
+            connectionsClosed: {
+                rss: perCommunityKb("statementsDropped", "connectionsClosed", "rssMb"),
+                brkHeap: perCommunityKb("statementsDropped", "connectionsClosed", "brkHeapMb")
+            },
+            connectionsReopened: {
+                rss: perCommunityKb("connectionsClosed", "connectionsReopened", "rssMb"),
+                brkHeap: perCommunityKb("connectionsClosed", "connectionsReopened", "brkHeapMb")
+            }
+        }
+    };
 };
 
 // What the gate decides on: see the header.
@@ -564,26 +670,23 @@ try {
         const startS = round((Date.now() - startTime) / 1000, 0);
         if (startSession) await writeCpuProfile({ session: startSession, name: `${mode}-${target}-start` });
         console.error(`${target} started in ${startS}s`);
-        results.push(
-            await measure({
-                count: target,
-                seconds: windowS,
-                profile: cpuProfile && isLargest,
-                startS,
-                republish: republishInWindow ? "window" : undefined
-            })
-        );
+        // Measured without the profiler. The profile is of a second window, see BENCH_CPU_PROFILE in the header
+        const republish = republishInWindow ? "window" : undefined;
+        results.push(await measure({ count: target, seconds: windowS, profile: false, startS, republish }));
         writeReport();
-        if (republishAtRealRate && isLargest) {
-            report.republish = await measure({
-                count: target,
-                seconds: windowS,
-                profile: cpuProfile,
-                republish: "real",
-                name: `${mode}-${target}-republish`,
-                settle: false
-            });
+        // not when every community republishes in the window: it can do that only once
+        if (cpuProfile && isLargest && !republish) {
+            report.profiledWindow = await measure({ count: target, seconds: windowS, profile: true, settle: false, kubo: false });
             writeReport();
+        }
+        if (republishAtRealRate && isLargest) {
+            const realRate = { count: target, seconds: windowS, republish: "real", name: `${mode}-${target}-republish`, settle: false };
+            report.republish = await measure({ ...realRate, profile: false });
+            writeReport();
+            if (cpuProfile) {
+                report.profiledRepublishWindow = await measure({ ...realRate, profile: true, kubo: false });
+                writeReport();
+            }
         }
     }
     const largestCount = targets[targets.length - 1];
@@ -593,6 +696,11 @@ try {
         global.gc?.();
         const snapshotPath = v8.writeHeapSnapshot(path.join(outDir, `${mode}-${largestCount}.heapsnapshot`));
         console.error(`Heap snapshot written to ${path.relative(repoRoot, snapshotPath)}`);
+    }
+    if (dbClose) {
+        report.dbClose = measureDbClose();
+        console.log(JSON.stringify({ dbClose: report.dbClose }));
+        writeReport();
     }
     if (restartAfter) {
         report.restart = await restartNode();
