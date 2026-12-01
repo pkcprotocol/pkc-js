@@ -34,6 +34,7 @@ import { DbHandler } from "./community/db-handler.js";
 import { getCommunitiesRegistry, markCommunityDbAsBeingWritten } from "./community/communities-registry.js";
 import type { CommunitiesEntryLookup } from "../../community/communities-entry-util.js";
 import Database from "better-sqlite3";
+import { registerKuboRpcOrigin, reportIfPubsubSubscriptionRoutingWasReplaced } from "./polyfill.js";
 import { CommentIpfsSchema, CommentUpdateSchema } from "../../publications/comment/schema.js";
 import type { PageIpfs } from "../../pages/types.js";
 import { MAX_FILE_SIZE_BYTES_FOR_COMMENT_UPDATE } from "../../constants.js";
@@ -558,6 +559,15 @@ export async function createKuboRpcClient(
         agent: kuboRpcClientOptions.agent || new Agent({ keepAlive: true, maxSockets: Infinity, timeout: onehourMs }),
         timeout: onehourMs
     });
+
+    // Its subscriptions get a connection of their own, see polyfill.ts
+    const endpoint = kuboRpcClient.getEndpointConfig();
+    registerKuboRpcOrigin(`${endpoint.protocol}//${endpoint.host}${endpoint.port ? `:${endpoint.port}` : ""}`);
+    const subscribe = kuboRpcClient.pubsub.subscribe;
+    kuboRpcClient.pubsub.subscribe = (...args) => {
+        reportIfPubsubSubscriptionRoutingWasReplaced(log);
+        return subscribe(...args);
+    };
 
     return kuboRpcClient;
 }
