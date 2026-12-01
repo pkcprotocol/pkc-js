@@ -121,6 +121,16 @@ describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", 
         return db.prepare(`SELECT COUNT(*) AS n FROM ${tableName}`).get().n;
     };
 
+    const editContentsThatRemain = (contents: string[]): string[] => {
+        const db = (dbHandler as unknown as { _db: { prepare: (sql: string) => { all: (...params: string[]) => { content: string }[] } } })
+            ._db;
+        const placeholders = contents.map(() => "?").join(", ");
+        return db
+            .prepare(`SELECT content FROM commentEdits WHERE content IN (${placeholders})`)
+            .all(...contents)
+            .map((row) => row.content);
+    };
+
     it(`sweeps ${ROW_COUNT} comments and ${ROW_COUNT} comment edits in under ${SWEEP_TIME_LIMIT_MS / 1000}s, keeping the lowest rowid of each signature`, async () => {
         // Distinct signatures, except three later rows that repeat an earlier one: the first row, one in the middle,
         // and the last row's own predecessor. The duplicates must go and their originals must stay
@@ -148,6 +158,11 @@ describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", 
         expect([...community._cidsToUnPin]).to.have.members(duplicateCids);
         expect(countRows("comments")).to.equal(ROW_COUNT - duplicateOf.size);
         expect(countRows("commentEdits")).to.equal(ROW_COUNT - duplicateOf.size);
+        // Each edit's content names its row, so this tells the original of each duplicate pair from its later copy
+        const originalEditContents = [...duplicateOf.values()].map((index) => `edit-${index}`);
+        const duplicateEditContents = [...duplicateOf.keys()].map((index) => `edit-${index}`);
+        expect(editContentsThatRemain(originalEditContents)).to.have.members(originalEditContents);
+        expect(editContentsThatRemain(duplicateEditContents)).to.deep.equal([]);
         expect(elapsedMs, `duplicate-signature sweep took ${Math.round(elapsedMs)} ms`).to.be.below(SWEEP_TIME_LIMIT_MS);
     });
 });
