@@ -43,6 +43,15 @@ type SignedFor =
     | { legacyAddress: string } // `subplebbitAddress`, no key: signed before the communityPublicKey/communityName fields
     | { name?: string; key?: string }; // `communityName` and/or `communityPublicKey`
 
+// The columns a row signed that way has. The v37 migration put a legacy `subplebbitAddress` in `communityName` when it
+// was a domain and in `communityPublicKey` when it was a key (see _copyTable)
+const communityColumnsOf = (signedFor: SignedFor): { communityPublicKey?: string; communityName?: string } =>
+    "legacyAddress" in signedFor
+        ? signedFor.legacyAddress.includes(".")
+            ? { communityName: signedFor.legacyAddress }
+            : { communityPublicKey: signedFor.legacyAddress }
+        : { communityPublicKey: signedFor.key, communityName: signedFor.name };
+
 interface DbHandlerPrivate {
     _db: Database.Database;
     _createdTables: boolean;
@@ -119,8 +128,7 @@ const createMigratedDb = async ({
                 author: wire.author,
                 content: wire.content,
                 title: wire.title,
-                communityPublicKey: "legacyAddress" in signedFor ? undefined : signedFor.key,
-                communityName: "legacyAddress" in signedFor ? signedFor.legacyAddress : signedFor.name,
+                ...communityColumnsOf(signedFor),
                 timestamp: wire.timestamp,
                 depth,
                 postCid: parent ? parent.postCid : cid,
@@ -154,8 +162,7 @@ const createMigratedDb = async ({
                 authorSignerAddress: getPKCAddressFromPublicKeySync(signer.publicKey!),
                 signature,
                 protocolVersion: wire.protocolVersion,
-                communityPublicKey: "legacyAddress" in signedFor ? undefined : signedFor.key,
-                communityName: "legacyAddress" in signedFor ? signedFor.legacyAddress : signedFor.name,
+                ...communityColumnsOf(signedFor),
                 timestamp: wire.timestamp,
                 content: wire.content,
                 isAuthorEdit: true,
@@ -190,8 +197,7 @@ const createMigratedDb = async ({
                 },
                 modSignerAddress: "12D3KooWModerator",
                 protocolVersion: env.PROTOCOL_VERSION,
-                communityPublicKey: "legacyAddress" in signedFor ? undefined : signedFor.key,
-                communityName: "legacyAddress" in signedFor ? signedFor.legacyAddress : signedFor.name,
+                ...communityColumnsOf(signedFor),
                 timestamp: Math.floor(Date.now() / 1000),
                 commentModeration,
                 insertedAt: Math.floor(Date.now() / 1000) + counter++,
@@ -474,6 +480,7 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
         expect(db.exists("eth-legacy-post")).toBe(false);
     }, 300_000);
 
+    // Opened at v50 and migrated to a later version: the migration body runs, and the purge in it must not
     it("is a one-time step: a database already at v50 keeps a comment signed for .eth through a later version bump", async () => {
         const db = await open({
             address: "board.bso",
@@ -485,6 +492,14 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
                 moderate("bso-keyed-post", { legacyAddress: "board.eth" }, { pinned: true });
             }
         });
+        const shippedDbVersion = env.DB_VERSION;
+        try {
+            env.DB_VERSION = shippedDbVersion + 1;
+            await db.migrate(shippedDbVersion);
+            expect(db.version()).toBe(shippedDbVersion + 1);
+        } finally {
+            env.DB_VERSION = shippedDbVersion;
+        }
         expect(db.exists("eth-legacy-post")).toBe(true);
         expect(db.editsOf("bso-keyed-post")).toBe(1);
         expect(db.moderationsOf("bso-keyed-post")).toBe(1);
