@@ -166,10 +166,18 @@ is answered with the stored result and its cid instead of a duplicate error, onc
 
 `getChallenge({ challengeRequestMessage, challengeIndex, challengeAnswer, community, authorIdentityMatcher, log })`.
 
-Your settings are `community.settings.challenges[challengeIndex]`, or the `challengeSettings` your factory received. The
-factory is called again for each entry on every challenge request, so reading them from its closure is never stale,
-and it keeps the entry the exchange started with if the owner edits `settings.challenges` meanwhile. `getChallenge`
-takes no `challengeSettings` argument of its own (issue #650).
+`getChallenge` takes no `challengeSettings` argument of its own (issue #650). Take your entry from one of two places:
+
+-   **The `challengeSettings` your factory received** (preferred). Core calls the factory again for each entry at the
+    start of every challenge request, and an edit replaces `community.settings` rather than changing it, so the
+    value the factory captured stays the entry this exchange started with. The built-in challenges do this:
+    `getChallenge: (args) => getChallenge({ ...args, challengeSettings })`.
+-   **`community.settings.challenges[challengeIndex]`, read once before your first `await`.** `community` is the
+    live instance, and `getChallenge` is async: an edit that lands while it waits (an RPC call, a payment lookup)
+    can replace or reorder the list, and the same index then names another challenge's entry, options and secrets
+    included. Never index into it after an `await`.
+
+`validateChallengeSettings` has no such hazard: it is synchronous and its `community` is a frozen copy.
 
 `challengeAnswer` is this challenge's own pre-answer: the string the author put under key `String(challengeIndex)` in `challengeRequestMessage.challengeAnswers`, or `undefined` when they sent none for it. Read it instead of indexing `challengeAnswers` yourself. An author who pre-answers only some challenges sends no key for the others, so `undefined` means "ask the author" (return a `challenge`), not "wrong".
 
