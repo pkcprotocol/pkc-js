@@ -277,8 +277,8 @@ export const ChallengeFileSchema = z.looseObject({
     // Optional semantic validation of the owner's settings.challenges[challengeIndex], for the checks only the challenge can
     // make (does `matches` parse as JSON, does every regexp compile). Core already enforces the mechanical
     // things optionInputs describes, so a challenge with nothing semantic to check omits this.
-    // Sync and no network: it runs on every community start, so an async validator hitting a third party
-    // would turn that third party's outage into a startup problem. Rejection is a throw of anything at all,
+    // Sync and no network: it runs on every community start and every edit, so an async validator hitting a third
+    // party would turn that third party's outage into a startup problem and a refused edit. Rejection is a throw of anything at all,
     // so a package needs no pkc-js import; core wraps it in a PKCError with code
     // ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED. It runs on creation, on every edit whatever the edit changes, and on
     // start, and receives the community so a challenge can refuse one it cannot work with (issue #649).

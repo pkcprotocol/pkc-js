@@ -50,8 +50,8 @@ Both types are exported from `@pkcprotocol/pkc-js/challenges`, the arguments as 
 Add the hook to what your `ChallengeFileFactory` returns. Five rules:
 
 -   **Optional.** A challenge with nothing semantic to check omits it. Layer 1 runs regardless.
--   **Sync, and no network.** It runs on every community start, so an async validator that hit a third party
-    would turn that third party's outage into a startup problem. An API key check belongs in your
+-   **Sync, and no network.** It runs on every community start and every edit, so an async validator that hit
+    a third party would turn that third party's outage into a startup problem and a refused edit. An API key check belongs in your
     `getChallenge()` failure path, where an outage degrades one publish instead of a boot.
 -   **Rejection is a throw.** Throw anything, including a plain `new Error("matches is not valid JSON")`. No
     pkc-js import is needed. Core wraps it in a `PKCError` with code
@@ -78,8 +78,19 @@ will not boot. That separation is the whole reason this hook exists.
 
 ## Where validation runs
 
-Both layers run at the same four points, with the same error codes on each. A consumer filtering on the
-code cares about what is wrong, not about which path noticed.
+Your `validateChallengeSettings` is called at exactly three points, once per entry in `settings.challenges`,
+and each passes a different `community`:
+
+| When | `community` it receives | On a failure |
+|---|---|---|
+| Community creation | The new community | `createCommunity()` throws, nothing is written |
+| Every `community.edit()`, whatever it changes (an admin's pubsub `communityEdit` included) | The community as the edit would leave it | `edit()` throws, nothing is written |
+| Every `community.start()`, including the restart an RPC `setSettings` does | The persisted community | One `error` event per failure; the community still starts |
+
+It is never called per challenge request, and not during a DB migration. Core's layer 1 checks run at the same
+three points with the same error codes, so a consumer filtering on the code cares about what is wrong, not
+about which path noticed. The table below gives the details, together with what happens when a challenge
+cannot be loaded at all.
 
 | Path | Behavior |
 |---|---|
