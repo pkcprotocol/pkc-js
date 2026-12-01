@@ -43,7 +43,7 @@ import { convertBase58IpnsNameToBase36Cid } from "../signer/util.js";
 import pTimeout from "p-timeout";
 import { InflightResourceTypes } from "../util/inflight-fetch-manager.js";
 import { NameResolutionCache } from "./name-resolution-cache.js";
-import { invalidateSharedPubsubTopicList } from "./shared-pubsub-topic-list.js";
+import { invalidateSharedPubsubTopicList, noteSubscribedPubsubTopic, noteUnsubscribedPubsubTopic } from "./shared-pubsub-topic-list.js";
 import type { NameResolveCacheOptions } from "../schema.js";
 
 export type LoadType = "community" | "comment-update" | "comment" | "page-ipfs" | "generic-ipfs";
@@ -359,8 +359,12 @@ export class BaseClientsManager {
                     }
                 }
             );
-            invalidateSharedPubsubTopicList(pubsubClient);
-            if (error) throw error;
+            if (error) {
+                invalidateSharedPubsubTopicList(pubsubClient);
+                throw error;
+            }
+            // the node now has this topic: the shared list learns it here, without a new pubsub.ls() (issue #607)
+            noteSubscribedPubsubTopic({ client: pubsubClient, topic: pubsubTopic });
             await this._pkc._stats.recordGatewaySuccess(kuboPubsubRpcUrlOrLibp2pJsKey, "pubsub-subscribe", Date.now() - timeBefore);
             this.pubsubProviderSubscriptions[kuboPubsubRpcUrlOrLibp2pJsKey].push(pubsubTopic);
         } catch (e) {
@@ -407,10 +411,13 @@ export class BaseClientsManager {
         try {
             try {
                 await pubsubClient.pubsub.unsubscribe(pubsubTopic, handler);
-            } finally {
-                // the node's list changed, or may have: nobody may act on one read before this (issue #576)
+            } catch (e) {
+                // what the failed call left on the node is not known: nobody may act on a list read before it
                 invalidateSharedPubsubTopicList(pubsubClient);
+                throw e;
             }
+            // drops the shared list only when it has this topic (issue #607)
+            noteUnsubscribedPubsubTopic({ client: pubsubClient, topic: pubsubTopic });
             this.pubsubProviderSubscriptions[kuboPubsubRpcUrlOrLibp2pJsKey] = this.pubsubProviderSubscriptions[
                 kuboPubsubRpcUrlOrLibp2pJsKey
             ].filter((subPubsubTopic) => subPubsubTopic !== pubsubTopic);
