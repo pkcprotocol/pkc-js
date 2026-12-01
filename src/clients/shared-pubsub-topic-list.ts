@@ -19,6 +19,15 @@
 // missing, and would tear its subscription down to subscribe again. A list that is stale the other way (kubo lost a
 // subscription on its own, e.g. it restarted) is noticed at most `maxAgeMs` late.
 //
+// The answer of such a request was built before or after the change, and nobody can tell which. So:
+//   - a topic subscribed meanwhile is added to the answer, whatever else happened to the request: it is subscribed;
+//   - after an unsubscribe or a failure nobody new joins the request. The answer may still have a topic that is gone,
+//     and a community that was stopped and is started again must not be told its topic is still subscribed: it
+//     would not subscribe. Those who asked before the change are handed the answer; the next caller reads again;
+//   - an answer is kept only if it is still the request callers join, and no unsubscribe put one of its topics in
+//     doubt: a topic the answer has, or one this process subscribed while the request was out (another handler of
+//     this process may still hold it).
+//
 // Dependency-free on purpose: the client manager, which the browser build includes, imports it.
 
 // How long a read that every community of a node waits on may take. The kubo client's own timeout is an hour, and one
@@ -29,15 +38,22 @@ export const SHARED_KUBO_READ_TIMEOUT_MS = 60_000;
 type PubsubTopicLister = { pubsub: { ls: (options?: { timeout?: number }) => Promise<string[]> } };
 
 type InFlightRead = {
-    // what this process did to the node while the request was out, the last word per topic
-    changes: Map<string, "subscribed" | "unsubscribed">;
+    // topics this process subscribed while the request was out: they are in the answer handed out, whatever kubo said
+    subscribed: Set<string>;
+    // topics this process unsubscribed while the request was out
+    unsubscribed: Set<string>;
+    // set when an unsubscribe left a topic in doubt that the answer cannot settle: the answer is kept for no one
+    inDoubt: boolean;
     // set when the answer cannot be trusted at all: it is handed to those already waiting, kept for no one
     abandoned: boolean;
 };
 
 type SharedPubsubTopicList = {
     stored?: { topics: Set<string>; fetchedAtMs: number };
+    // the request a caller joins. Left out once nobody new may join it, while the request itself is still out
     inFlight?: { read: InFlightRead; promise: Promise<ReadonlySet<string>> };
+    // every request that is out, joinable or not: each one's answer gets what this process did meanwhile
+    readsOut: Set<InFlightRead>;
 };
 
 const sharedListByClient = new WeakMap<object, SharedPubsubTopicList>();
@@ -45,7 +61,7 @@ const sharedListByClient = new WeakMap<object, SharedPubsubTopicList>();
 function sharedListOf(client: object): SharedPubsubTopicList {
     let shared = sharedListByClient.get(client);
     if (!shared) {
-        shared = {};
+        shared = { readsOut: new Set() };
         sharedListByClient.set(client, shared);
     }
     return shared;
@@ -61,29 +77,28 @@ export async function listSubscribedPubsubTopicsShared({
     const shared = sharedListOf(client);
     const stored = shared.stored;
     if (stored && Date.now() - stored.fetchedAtMs < maxAgeMs) return stored.topics;
-    if (shared.inFlight && !shared.inFlight.read.abandoned) return shared.inFlight.promise;
+    if (shared.inFlight) return shared.inFlight.promise;
 
-    const read: InFlightRead = { changes: new Map(), abandoned: false };
+    const read: InFlightRead = { subscribed: new Set(), unsubscribed: new Set(), inDoubt: false, abandoned: false };
     const promise = client.pubsub
         .ls({ timeout: SHARED_KUBO_READ_TIMEOUT_MS })
         .then((topicList): ReadonlySet<string> => {
             const topics = new Set(topicList);
-            if (read.abandoned) return topics;
             // The answer was built at some point while the request was out, so a change made meanwhile may or may
-            // not be in it. A topic subscribed meanwhile is subscribed: add it. A topic unsubscribed meanwhile that
-            // the answer still has may be gone or held by someone else: hand the answer out, keep it for no one.
-            let keep = true;
-            for (const [topic, change] of read.changes) {
-                if (change === "subscribed") topics.add(topic);
-                else if (topics.has(topic)) keep = false;
-            }
+            // not be in it. A topic unsubscribed meanwhile that the answer still has may be gone or held by someone
+            // else: hand the answer out, keep it for no one.
+            let keep = !read.abandoned && !read.inDoubt && shared.inFlight?.promise === promise;
+            for (const topic of read.unsubscribed) if (topics.has(topic)) keep = false;
+            for (const topic of read.subscribed) topics.add(topic);
             if (keep) shared.stored = { topics, fetchedAtMs: Date.now() };
             return topics;
         })
         .finally(() => {
+            shared.readsOut.delete(read);
             if (shared.inFlight?.promise === promise) shared.inFlight = undefined;
         });
     shared.inFlight = { read, promise };
+    shared.readsOut.add(read);
     return promise;
 }
 
@@ -92,7 +107,7 @@ export function noteSubscribedPubsubTopic({ client, topic }: { client: object; t
     const shared = sharedListByClient.get(client);
     if (!shared) return;
     shared.stored?.topics.add(topic);
-    shared.inFlight?.read.changes.set(topic, "subscribed");
+    for (const read of shared.readsOut) read.subscribed.add(topic);
 }
 
 // Called after an unsubscribe this process sent to the client succeeded. It removes one handler, so whether the
@@ -101,7 +116,14 @@ export function noteUnsubscribedPubsubTopic({ client, topic }: { client: object;
     const shared = sharedListByClient.get(client);
     if (!shared) return;
     if (shared.stored?.topics.has(topic)) shared.stored = undefined;
-    shared.inFlight?.read.changes.set(topic, "unsubscribed");
+    for (const read of shared.readsOut) {
+        // subscribed and then left while the request was out: the handler that left may not be the one that
+        // subscribed, and the answer says nothing about a topic it was built without
+        if (read.subscribed.has(topic)) read.inDoubt = true;
+        read.unsubscribed.add(topic);
+    }
+    // whoever asks from here on asks about the node as it is after this unsubscribe
+    shared.inFlight = undefined;
 }
 
 // Called after a subscribe or unsubscribe this process sent to the client failed: what it left on the node is not
@@ -110,5 +132,6 @@ export function invalidateSharedPubsubTopicList(client: object): void {
     const shared = sharedListByClient.get(client);
     if (!shared) return;
     shared.stored = undefined;
-    if (shared.inFlight) shared.inFlight.read.abandoned = true;
+    for (const read of shared.readsOut) read.abandoned = true;
+    shared.inFlight = undefined;
 }

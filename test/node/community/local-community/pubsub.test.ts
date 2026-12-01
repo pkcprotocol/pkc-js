@@ -455,6 +455,69 @@ describe("pubsub: this process's own subscribes and unsubscribes do not make the
             await pkc.destroy();
         }
     });
+
+    // The three below are what an answer that is still out must not get wrong (review of #637). A community reads the
+    // list to decide whether its own topic is subscribed: told "missing" while it is, it tears a live subscription down;
+    // told "subscribed" while it is not, it never subscribes.
+    it("a community that subscribed while a list was being read is not told its topic is missing when another subscribe fails", async () => {
+        const { pkc, ls, subscribe, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: [] });
+        try {
+            let answer!: (topics: string[]) => void;
+            ls.mockImplementationOnce(() => new Promise<string[]>((resolve) => (answer = resolve)));
+            const askedByAnother = listShared();
+            await pkc._clientsManager.pubsubSubscribe("topic-a", handler);
+            const askedByTheCommunityOfTopicA = listShared(); // its next cycle
+            subscribe.mockRejectedValueOnce(new Error("kubo refused the subscribe"));
+            await expect(pkc._clientsManager.pubsubSubscribe("topic-b", handler)).rejects.toThrow();
+            answer([]); // kubo built its answer before the subscribe of topic-a landed
+            expect((await askedByTheCommunityOfTopicA).has("topic-a")).to.equal(true);
+            expect((await askedByAnother).has("topic-a")).to.equal(true);
+            // and the failed subscribe still keeps that answer from being reused
+            await listShared();
+            expect(ls).toHaveBeenCalledTimes(2);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    it("a caller that asks after an unsubscribe does not join a list that was being read before it", async () => {
+        const { pkc, ls, kuboTopics, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: ["topic-a"] });
+        try {
+            let answer!: (topics: string[]) => void;
+            ls.mockImplementationOnce(() => new Promise<string[]>((resolve) => (answer = resolve)));
+            const askedBefore = listShared();
+            // a community is stopped ...
+            await pkc._clientsManager.pubsubUnsubscribe("topic-a", handler);
+            kuboTopics.delete("topic-a");
+            // ... and started again while the first answer is still out
+            const askedAfter = listShared();
+            answer(["topic-a"]); // built before the unsubscribe
+            await askedBefore;
+            expect((await askedAfter).has("topic-a"), "told that the topic it just left is still subscribed").to.equal(false);
+            expect(ls).toHaveBeenCalledTimes(2);
+        } finally {
+            await pkc.destroy();
+        }
+    });
+
+    it("a topic that one handler subscribed and another left while a list was being read is not kept as missing", async () => {
+        const { pkc, ls, listShared } = await nodeWithStubbedPubsub({ subscribedOnKubo: [] });
+        const [staying, leaving] = [(): undefined => undefined, (): undefined => undefined];
+        try {
+            let answer!: (topics: string[]) => void;
+            ls.mockImplementationOnce(() => new Promise<string[]>((resolve) => (answer = resolve)));
+            const asked = listShared();
+            await pkc._clientsManager.pubsubSubscribe("topic-a", staying);
+            await pkc._clientsManager.pubsubSubscribe("topic-a", leaving);
+            await pkc._clientsManager.pubsubUnsubscribe("topic-a", leaving); // kubo-rpc-client removes that handler only
+            answer([]); // built before any of it
+            await asked;
+            // the stub's kubo still has topic-a, as the real one does while a handler is left
+            expect((await listShared()).has("topic-a")).to.equal(true);
+        } finally {
+            await pkc.destroy();
+        }
+    });
 });
 
 describe("pubsub: providePubsubTopicRoutingCidsIfNeeded", () => {
