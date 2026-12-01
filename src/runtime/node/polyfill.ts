@@ -2,7 +2,7 @@
 // stuff for browsers
 
 // nothing to polyfill in node
-import { setGlobalDispatcher, getGlobalDispatcher, Agent, Client, WebSocket, type Dispatcher } from "undici";
+import { setGlobalDispatcher, Agent, Client, WebSocket, type Dispatcher } from "undici";
 
 // Add Promise.withResolvers polyfill for Node.js < 22
 import "@enhances/with-resolvers";
@@ -24,6 +24,9 @@ import "@enhances/with-resolvers";
 // path on any other origin is somebody else's request and goes the ordinary way.
 const kuboRpcOrigins = new Set<string>();
 
+// Subscriptions that were given a client of their own, per kubo node, since the process started
+const pubsubSubscriptionsRouted = new Map<string, number>();
+
 const originOf = (url: string | URL): string | undefined => {
     try {
         return new URL(url).origin;
@@ -39,7 +42,10 @@ export function registerKuboRpcOrigin(url: string | URL): void {
 }
 
 const isKuboPubsubSubscription = (options: Dispatcher.DispatchOptions): boolean => {
-    if (!options.origin || typeof options.path !== "string" || !/\/pubsub\/sub(\?|$)/.test(options.path)) return false;
+    if (!options.origin || typeof options.path !== "string") return false;
+    // the path as undici has it carries the query, whose values are not the path
+    const query = options.path.indexOf("?");
+    if (!(query < 0 ? options.path : options.path.slice(0, query)).endsWith("/pubsub/sub")) return false;
     const origin = originOf(options.origin);
     return origin !== undefined && kuboRpcOrigins.has(origin);
 };
@@ -60,6 +66,8 @@ function dispatchPubsubSubscriptionOnItsOwnClient(
 ): boolean {
     const client = httpDispatchers.newPubsubSubscriptionClient(origin);
     pubsubSubscriptionClients.add(client);
+    const kuboOrigin = originOf(origin);
+    if (kuboOrigin) pubsubSubscriptionsRouted.set(kuboOrigin, (pubsubSubscriptionsRouted.get(kuboOrigin) ?? 0) + 1);
     const release = () => {
         if (!pubsubSubscriptionClients.delete(client)) return;
         // not from inside the client's own callback
@@ -98,25 +106,43 @@ export const httpDispatchers = {
     newPubsubSubscriptionClient: (origin: string | URL): Client => new Client(origin, connectionOptions)
 };
 
-const dispatcherOfThisProcess = ordinaryRequestsAgent.compose(
-    (dispatch) => (options, handler) =>
-        options.origin && isKuboPubsubSubscription(options)
-            ? dispatchPubsubSubscriptionOnItsOwnClient(options.origin, options, handler)
-            : dispatch(options, handler)
+setGlobalDispatcher(
+    ordinaryRequestsAgent.compose(
+        (dispatch) => (options, handler) =>
+            options.origin && isKuboPubsubSubscription(options)
+                ? dispatchPubsubSubscriptionOnItsOwnClient(options.origin, options, handler)
+                : dispatch(options, handler)
+    )
 );
-setGlobalDispatcher(dispatcherOfThisProcess);
 
 // undici has one global dispatcher per process, and anything that calls setGlobalDispatcher() after pkc-js was
-// imported takes the routing above away without a sign: every subscription is back in one pool with everything else,
-// and the cost that grows with the square of the started communities is back with it. Nothing can be done about it
-// from here, so it is said once, when a subscription is made.
-let routingReplacementReported = false;
-export function reportIfPubsubSubscriptionRoutingWasReplaced(log: { error: (...args: unknown[]) => void }): void {
-    if (routingReplacementReported || getGlobalDispatcher() === dispatcherOfThisProcess) return;
-    routingReplacementReported = true;
-    log.error(
-        "The global undici dispatcher that pkc-js installed was replaced (setGlobalDispatcher() was called after pkc-js was imported). Kubo pubsub subscriptions now share one connection pool with every other request, which gets slower with every started community (issue #607)"
-    );
+// imported can take the routing above away without a sign: every subscription is back in one pool with everything
+// else, and the cost that grows with the square of the started communities is back with it. Nothing can be done about
+// it from here, so it is said, once per kubo client.
+//
+// Whether the dispatcher is still the one installed here is not what is asked: an application that wraps it with an
+// interceptor of its own replaces it and keeps the routing, and an older undici replaces only the dispatcher Node's
+// fetch reads and leaves the one this undici calls global in place. What is asked is what happened: a subscribe that
+// was sent and did not get a client of its own was not routed.
+export function watchPubsubSubscriptionRouting(kuboRpcUrl: string | URL, log: { error: (...args: unknown[]) => void }) {
+    const origin = originOf(kuboRpcUrl);
+    let reported = false;
+    const routed = () => (origin === undefined ? 0 : pubsubSubscriptionsRouted.get(origin) ?? 0);
+    return {
+        // call before a subscribe is sent, and its result after the subscribe has resolved
+        beforeSubscribe: () => {
+            const routedBefore = routed();
+            return () => {
+                // Another subscribe to the same node that was routed meanwhile hides one that was not. Once the routing
+                // is gone no subscribe is routed, so the next one is seen.
+                if (reported || origin === undefined || routed() > routedBefore) return;
+                reported = true;
+                log.error(
+                    `A pubsub subscription to the kubo node at ${origin} did not go through the HTTP dispatcher pkc-js installed: the global undici dispatcher was replaced (setGlobalDispatcher() was called after pkc-js was imported, or by a dependency with a version of undici of its own). Kubo pubsub subscriptions now share one connection pool with every other request, which gets slower with every started community (issue #607)`
+                );
+            };
+        }
+    };
 }
 
 if (typeof (globalThis as { WebSocket?: unknown }).WebSocket === "undefined") {
