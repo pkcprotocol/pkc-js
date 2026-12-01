@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.169](https://github.com/pkcprotocol/pkc-js/compare/v0.0.168...v0.0.169) (2026-12-01)
+
+### ⚠ BREAKING CHANGES
+
+* **names:** `.bso` is now its own registry contract and no longer an alias of `.eth`, so `x.bso` and `x.eth` have diverged into two different names that can have different owners. Names are compared as exact strings everywhere and no letter case is folded. A comment signed for `x.eth` is not a member of the community `x.bso`, and clients reject any page that carries one, so a `.bso` community has to purge them to stay valid: on upgrade pkc-js purges, once and permanently, the comments signed for a `.eth` community name with the replies under them, and the comment edits and comment moderations signed that way (author bans issued through those moderations end). Back up your communities (the whole data path) before upgrading, since the purged rows cannot be restored any other way. Respell `.eth` entries in `roles`, `exclude.names` and whitelist or blacklist `addresses` to the name the author publishes under. A domain with an uppercase letter in those lists is now rejected on edit. Upgrade communities before clients, and stop any process running an older version on the same data path first.
+
+### Bug Fixes
+
+* **names:** treat x.bso and x.eth as different names ([#640](https://github.com/pkcprotocol/pkc-js/issues/640)) ([769b9b3](https://github.com/pkcprotocol/pkc-js/commit/769b9b38ebfc7fe3f5a95e74944780533f30a28c))
+
 ## [0.0.168](https://github.com/pkcprotocol/pkc-js/compare/v0.0.167...v0.0.168) (2026-11-30)
 
 ### Bug Fixes
