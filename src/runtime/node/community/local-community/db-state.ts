@@ -342,6 +342,16 @@ export async function createNewLocalCommunityDb(community: LocalCommunity) {
 
     // Creation can throw: the DB file is only created further down, after every check that can refuse the settings,
     // so a refused creation leaves nothing on disk (issue #540).
+    // settings.pages first: an invalid entry refuses creation, and the derived pageSorts are part of the community the
+    // challenges' validateChallengeSettings hooks are shown below (issue #649), as on the edit path.
+    community._pageSorts = await resolvePageSortsOrThrow({
+        pagesSettings: community.settings.pages,
+        pkc: community._pkc,
+        communityAddress: community.address,
+        log: community._log
+    });
+    community.pageSorts = derivePublicPageSorts({ pagesSettings: community.settings.pages, resolved: community._pageSorts });
+
     await throwIfChallengeSettingsAreInvalid({
         challengeSettings: community.settings.challenges!,
         community: buildChallengeValidationCommunity(community.toJSONInternalRpcBeforeFirstUpdate().localCommunity),
@@ -363,15 +373,6 @@ export async function createNewLocalCommunityDb(community: LocalCommunity) {
                 ).communityChallenge
         )
     );
-
-    // settings.pages is validated the same way: an invalid entry refuses creation before the DB file is created
-    community._pageSorts = await resolvePageSortsOrThrow({
-        pagesSettings: community.settings.pages,
-        pkc: community._pkc,
-        communityAddress: community.address,
-        log: community._log
-    });
-    community.pageSorts = derivePublicPageSorts({ pagesSettings: community.settings.pages, resolved: community._pageSorts });
 
     // The settings are valid, so the DB can be created. A DB with its tables and no internal state is not a community:
     // it is left out of pkc.communities and nothing would ever remove it. So if a step fails before the internal state

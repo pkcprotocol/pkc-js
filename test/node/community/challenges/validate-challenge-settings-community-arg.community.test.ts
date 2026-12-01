@@ -293,6 +293,15 @@ describeSkipIfRpc(`validateChallengeSettings receives the community and runs on 
         await community.delete();
     });
 
+    it(`createCommunity() shows the hook the pageSorts its settings.pages produce`, async () => {
+        const community = (await pkc.createCommunity({
+            settings: { challenges: [{ name: NO_PSEUDONYMITY }], pages: { posts: [{ name: "new", preloaded: true }] } }
+        })) as LocalCommunity;
+        const seenPostSorts = seenByAddress.get(community.address)?.[0]?.pageSorts?.posts;
+        expect(seenPostSorts && Object.keys(seenPostSorts)).to.deep.equal(["new"]);
+        await community.delete();
+    });
+
     it(`createCommunity() refuses a community the challenge cannot work with and leaves no DB`, async () => {
         const signer = await pkc.createSigner();
         const error = await editError(() =>
