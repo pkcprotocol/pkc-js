@@ -4,7 +4,8 @@
 // every 20 seconds and nobody had to know when each one would next have something to do. A loop that sleeps until
 // something is due has to know exactly that. Each test here pins the second at which a step goes from "nothing to
 // do" to "work": one second before it the step finds nothing, at it the step finds its work, and nothing was written
-// between the two. A due time that the loop computes for a step must be that second.
+// between the two. The due time the loop gets for a step (the queryNext...At methods) must be that second, and
+// undefined for a community in which the step can never have work without a write.
 //
 // They run against a real community DB (in memory) with the clock set by hand.
 
@@ -87,13 +88,15 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
             updatedAt,
             postUpdatesBucket = null,
             approved = null,
-            onlyReply
+            onlyReply,
+            replyCount = onlyReply ? 1 : 0
         }: {
             updatedAt: number;
             postUpdatesBucket?: number | null;
             approved?: number | null;
-            // the one reply the comment has, which its counts must say or the comment is flagged for that
+            // its last reply, and how many it has: what its counts must say, or the comment is flagged for that
             onlyReply?: { cid: string; timestamp: number };
+            replyCount?: number;
         }
     ) => {
         dbHandler.upsertCommentUpdates([
@@ -101,8 +104,8 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
                 cid: comment.cid,
                 upvoteCount: 0,
                 downvoteCount: 0,
-                replyCount: onlyReply ? 1 : 0,
-                childCount: onlyReply ? 1 : 0,
+                replyCount,
+                childCount: replyCount,
                 updatedAt,
                 protocolVersion: "1.0.0",
                 signature: "sig",
@@ -129,6 +132,7 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
             insertPublishedCommentUpdate(comment, { updatedAt: disapprovedAt, postUpdatesBucket: POST_UPDATES_BUCKETS[0], approved: 0 });
 
             const dueAt = disapprovedAt + RETENTION_S;
+            expect(dbHandler.queryNextDisapprovedCommentPurgeAt(RETENTION_S)).to.equal(dueAt);
             setClock(dueAt - 1);
             expect(dbHandler.purgeDisapprovedCommentsOlderThan(RETENTION_S) ?? []).to.have.length(0);
             setClock(dueAt);
@@ -140,6 +144,7 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
         it("finds nothing at any time in a community with no disapproved comment", () => {
             const comment = insertComment({ timestamp: T0 });
             insertPublishedCommentUpdate(comment, { updatedAt: T0, postUpdatesBucket: POST_UPDATES_BUCKETS[0] });
+            expect(dbHandler.queryNextDisapprovedCommentPurgeAt(RETENTION_S)).to.equal(undefined);
             setClock(T0 + 100 * 365 * 86400);
             expect(dbHandler.purgeDisapprovedCommentsOlderThan(RETENTION_S) ?? []).to.have.length(0);
         });
@@ -155,6 +160,7 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
 
                 // a post exactly as old as its bucket still belongs to it
                 const dueAt = T0 + bucket + 1;
+                expect(dbHandler.queryNextPostUpdatesBucketChangeAt([...POST_UPDATES_BUCKETS])).to.equal(dueAt);
                 setClock(dueAt - 1);
                 expect(dbHandler.queryPostsWithOutdatedBuckets([...POST_UPDATES_BUCKETS])).to.have.length(0);
                 setClock(dueAt);
@@ -169,6 +175,7 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
             const lastBucket = POST_UPDATES_BUCKETS[POST_UPDATES_BUCKETS.length - 1];
             const post = insertComment({ timestamp: T0 });
             insertPublishedCommentUpdate(post, { updatedAt: T0, postUpdatesBucket: lastBucket });
+            expect(dbHandler.queryNextPostUpdatesBucketChangeAt([...POST_UPDATES_BUCKETS])).to.equal(undefined);
             setClock(T0 + lastBucket * 2);
             expect(dbHandler.queryPostsWithOutdatedBuckets([...POST_UPDATES_BUCKETS])).to.have.length(0);
         });
@@ -195,15 +202,43 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
 
                 // a reply exactly as old as the window is still inside it
                 const dueAt = reply.timestamp + WINDOW_S + 1;
+                expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(dueAt);
                 setClock(dueAt - 1);
                 expect(flagged()).to.have.length(0);
                 setClock(dueAt);
                 expect(flagged()).to.deep.equal([post.cid]);
             });
 
+        it("is due at the earliest reply to leave the shortest window, of several replies and two windows", () => {
+            replySorts = [
+                { maxAgeSeconds: WINDOW_S * 7, flat: false, pinnedFirst: false },
+                { maxAgeSeconds: WINDOW_S, flat: true, pinnedFirst: false }
+            ];
+            const generatedAt = T0 + 1000;
+            const post = insertComment({ timestamp: T0 });
+            const older = insertComment({ timestamp: generatedAt - 900, parent: post });
+            const newer = insertComment({ timestamp: generatedAt - 100, parent: post });
+            insertPublishedCommentUpdate(older, { updatedAt: generatedAt });
+            insertPublishedCommentUpdate(newer, { updatedAt: generatedAt });
+            insertPublishedCommentUpdate(post, {
+                updatedAt: generatedAt,
+                postUpdatesBucket: POST_UPDATES_BUCKETS[0],
+                onlyReply: newer,
+                replyCount: 2
+            });
+
+            const dueAt = older.timestamp + WINDOW_S + 1;
+            expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(dueAt);
+            setClock(dueAt - 1);
+            expect(flagged()).to.have.length(0);
+            setClock(dueAt);
+            expect(flagged()).to.deep.equal([post.cid]);
+        });
+
         it("flags nothing at any time when the community has no time-windowed reply sort", () => {
             replySorts = [{ flat: false, pinnedFirst: false }];
             postWithReplyInsideWindow({ replyAgeAtGeneration: 500 });
+            expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(undefined);
             setClock(T0 + 100 * 365 * 86400);
             expect(flagged()).to.have.length(0);
         });
@@ -211,6 +246,7 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
         it("flags nothing for a reply that was already outside the window when the post's update was generated", () => {
             replySorts = [{ maxAgeSeconds: WINDOW_S, flat: false, pinnedFirst: false }];
             postWithReplyInsideWindow({ replyAgeAtGeneration: WINDOW_S + 10 });
+            expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(undefined);
             setClock(T0 + 100 * 365 * 86400);
             expect(flagged()).to.have.length(0);
         });
