@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.0.171](https://github.com/pkcprotocol/pkc-js/compare/v0.0.170...v0.0.171) (2026-12-01)
+
+### ⚠ BREAKING CHANGES
+
+* **challenges:** getChallenge and validateChallengeSettings no longer receive challengeSettings.
+Read the entry from the factory's challengeSettings (bind it in the returned hooks: getChallenge:
+(args) => getChallenge({ ...args, challengeSettings })) or as
+community.settings.challenges[challengeIndex]. validateChallengeSettings now receives { community,
+challengeIndex, log } and runs on every community.edit(), so an edit is refused while any
+challenge rejects the post-edit community, including one whose package is uninstalled.
+
+### Features
+
+* **challenges:** challenge hooks get the community and challengeIndex, not challengeSettings ([#651](https://github.com/pkcprotocol/pkc-js/issues/651)) ([c23d63e](https://github.com/pkcprotocol/pkc-js/commit/c23d63e326ba5936c2d9005038e107cd0ee172a0)), closes [#649](https://github.com/pkcprotocol/pkc-js/issues/649) [#650](https://github.com/pkcprotocol/pkc-js/issues/650)
+
+### Performance
+
+* **db:** make the migration's duplicate-signature sweep linear ([#655](https://github.com/pkcprotocol/pkc-js/issues/655)) ([a292529](https://github.com/pkcprotocol/pkc-js/commit/a292529115ce5cf920201344b9d6974ffd494534)), closes [#652](https://github.com/pkcprotocol/pkc-js/issues/652) [#652](https://github.com/pkcprotocol/pkc-js/issues/652)
+
 ## [0.0.170](https://github.com/pkcprotocol/pkc-js/compare/v0.0.169...v0.0.170) (2026-12-01)
 
 ### Performance
