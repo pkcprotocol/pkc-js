@@ -40,6 +40,8 @@ const makeSignature = (signatureValue: string): JsonSignature => ({
     signedPropertyNames: []
 });
 
+// Skipped under RPC: the suite builds a DbHandler on an in-memory SQLite database and calls its private migration
+// sweep directly; the RPC client has no DbHandler, so there is nothing to exercise over RPC
 describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", function () {
     let dbHandler: DbHandler | undefined;
     let communityAddress: string;
