@@ -3,12 +3,22 @@
 // needed. Now it sleeps on one timer and is woken by whatever asks for a record: the trigger's setter, which the
 // DB handler sets on every publication write, and stop().
 //
-// The cycle itself (syncIpnsWithDb) and the two re-provide steps are stubbed: only the waiting is under test.
+// Since issue #643 a wake is a whole cycle only when a record was asked for or a step of the cycle is due. Otherwise
+// the community wakes every sync interval for two checks alone (its pubsub subscription, the registries).
+//
+// The cycle itself (syncIpnsWithDb), the checks between cycles, the due time of the cycle's steps and the two
+// re-provide steps are stubbed: only the waiting, and what each wake runs, is under test.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-const { syncIpnsWithDbMock } = vi.hoisted(() => ({
-    syncIpnsWithDbMock: vi.fn<(community: { _communityUpdateTrigger: boolean }) => Promise<void>>()
+const { syncIpnsWithDbMock, checksBetweenCyclesMock, nextStepDueAtMsMock } = vi.hoisted(() => ({
+    syncIpnsWithDbMock: vi.fn<(community: { _communityUpdateTrigger: boolean }) => Promise<void>>(),
+    checksBetweenCyclesMock: vi.fn<(community: { _communityUpdateTrigger: boolean }) => Promise<void>>(),
+    nextStepDueAtMsMock: vi.fn<() => number | undefined>()
+}));
+vi.mock("../../../../dist/node/runtime/node/community/local-community/between-cycles.js", () => ({
+    runChecksOfSleepingCommunity: checksBetweenCyclesMock,
+    nextTimeDrivenStepDueAtMs: nextStepDueAtMsMock
 }));
 vi.mock("../../../../dist/node/runtime/node/community/local-community/ipns-publishing.js", async (importOriginal) => {
     const actual = await importOriginal<Record<string, unknown>>();
@@ -47,6 +57,7 @@ function createIdleStartedCommunity() {
         _stopHasBeenCalled: false,
         _pendingEditProps: [],
         _blocksToRm: [],
+        _mfsPathsToRemove: new Set<string>(),
         _communityUpdateTriggerValue: false,
         _updateTriggerGeneration: 0,
         _wakePublishLoop: undefined,
@@ -76,6 +87,11 @@ describe("publish loop: sleeping between cycles", () => {
         syncIpnsWithDbMock.mockImplementation(async (community) => {
             community._communityUpdateTrigger = false;
         });
+        checksBetweenCyclesMock.mockReset();
+        checksBetweenCyclesMock.mockImplementation(async () => {});
+        // no step of the cycle will have work without a write
+        nextStepDueAtMsMock.mockReset();
+        nextStepDueAtMsMock.mockImplementation(() => undefined);
     });
     afterEach(() => {
         vi.useRealTimers();
@@ -94,8 +110,124 @@ describe("publish loop: sleeping between cycles", () => {
         expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
         expect(queryLatestPostCid.mock.calls.length + queryLatestCommentCid.mock.calls.length).to.equal(queriesBeforeSleeping);
 
+        // the interval has passed, and nothing asked for a record: the checks, and no cycle
+        await vi.advanceTimersByTimeAsync(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(1);
+        expect(
+            queryLatestPostCid.mock.calls.length + queryLatestCommentCid.mock.calls.length,
+            "a wake for the checks read the DB"
+        ).to.equal(queriesBeforeSleeping);
+
+        await endLoop(community, loop);
+    });
+
+    it("an idle community runs the checks every sync interval, and a cycle only for the record that is due every 15 minutes", async () => {
+        const { community } = createIdleStartedCommunity();
+        const publishedAt = community.updatedAt!;
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        const tooOldAtMs = (publishedAt + 15 * 60) * 1000 + 500;
+        const intervalsBefore = Math.floor((tooOldAtMs - Date.now() - 1) / SYNC_INTERVAL_MS);
+        await vi.advanceTimersByTimeAsync(tooOldAtMs - Date.now() - 1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(intervalsBefore);
+
         await vi.advanceTimersByTimeAsync(1);
         expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+
+        await endLoop(community, loop);
+    });
+
+    it("runs a cycle at the moment a step of the cycle is due, and not before", async () => {
+        const { community } = createIdleStartedCommunity();
+        // e.g. a disapproved comment whose retention ends in 50 seconds
+        const dueAtMs = Date.now() + 50_000;
+        nextStepDueAtMsMock.mockImplementation(() => dueAtMs);
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(50_000 - 1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(2); // at 20 and at 40 seconds
+
+        // the cycle does the step, and nothing else is due after it
+        nextStepDueAtMsMock.mockImplementation(() => undefined);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS * 3);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+
+        await endLoop(community, loop);
+    });
+
+    // A step the cycle could not do (a windowed sort whose post awaits approval) stays due. That community runs a
+    // cycle every sync interval, as every community did before: no sooner, or the loop would spin
+    it("a step that is still due right after a cycle gets its next cycle one sync interval later", async () => {
+        const { community } = createIdleStartedCommunity();
+        nextStepDueAtMsMock.mockImplementation(() => Date.now() - 1000);
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS - 1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+        expect(checksBetweenCyclesMock).not.toHaveBeenCalled();
+
+        await endLoop(community, loop);
+    });
+
+    it("a check between cycles that asks for a record gets a cycle 100ms later", async () => {
+        const { community } = createIdleStartedCommunity();
+        // a challenge package was replaced in the registry: community.challenges changed
+        checksBetweenCyclesMock.mockImplementationOnce(async (checked) => {
+            checked._communityUpdateTrigger = true;
+        });
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+
+        await endLoop(community, loop);
+    });
+
+    it("a check between cycles that fails is reported, and the next wake is a whole cycle", async () => {
+        const { community, errorListener } = createIdleStartedCommunity();
+        checksBetweenCyclesMock.mockImplementationOnce(async () => {
+            throw new Error("kubo refused the subscribe");
+        });
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS);
+        expect(errorListener).toHaveBeenCalledTimes(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+
+        await endLoop(community, loop);
+    });
+
+    it("paths the last cycle could not remove from MFS get a cycle one sync interval later", async () => {
+        const { community } = createIdleStartedCommunity();
+        community._mfsPathsToRemove.add("/a/path/kubo/would/not/remove");
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
+        expect(checksBetweenCyclesMock).not.toHaveBeenCalled();
 
         await endLoop(community, loop);
     });
@@ -241,6 +373,7 @@ describe("publish loop: sleeping between cycles", () => {
         await settle();
         expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(2);
 
+        // that cycle failed too, and is tried again one interval later
         await vi.advanceTimersByTimeAsync(SYNC_INTERVAL_MS);
         expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(3);
 
