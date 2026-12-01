@@ -26,7 +26,7 @@ import {
     getCommunityNameFromWire
 } from "../publications/publication-community.js";
 import { sha256 } from "js-sha256";
-import type { LRUCache } from "lru-cache";
+import type { LRUCache } from "../lru-cache.js";
 import type { BaseClientsManager } from "../clients/base-client-manager.js";
 import { parseJsonWithPKCErrorIfFails, parsePageIpfsSchemaWithPKCErrorIfItFails } from "../schema/schema-util.js";
 import type { CommunityIpfsType } from "../community/types.js";

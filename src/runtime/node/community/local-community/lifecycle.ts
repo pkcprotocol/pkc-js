@@ -1,6 +1,6 @@
 import { clone, keys } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "../../../../lru-cache.js";
 import { PKCError } from "../../../../pkc-error.js";
 import env from "../../../../version.js";
 import { pubsubTopicToDhtKey, removeMfsFilesSafely, sleepUntilTimeoutOrAbort } from "../../../../util.js";

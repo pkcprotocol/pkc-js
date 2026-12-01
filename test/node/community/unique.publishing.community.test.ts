@@ -3,7 +3,7 @@ import { ensurePublicationIsSigned, generateMockPost, mockPKC, publishWithExpect
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { messages } from "../../../dist/node/errors.js";
 import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
-import { LRUCache } from "lru-cache";
+import { LRUCache } from "../../../dist/node/lru-cache.js";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
