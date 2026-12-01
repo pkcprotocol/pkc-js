@@ -64,7 +64,8 @@
 //   BENCH_DB_CLOSE (unset)   set to 1 to measure, after the windows of the largest count, what the open SQLite
 //                            connection of each community holds (issue #607). In one synchronous run, so that no
 //                            community does anything in between: the cached prepared statements of every
-//                            community are dropped, then every connection is closed, then every one is opened
+//                            community are dropped, then each connection is told to free its page cache (PRAGMA
+//                            shrink_memory), then every connection is closed, then every one is opened
 //                            again, with node's memory and file descriptors read after each step. glibc keeps
 //                            freed memory in its arena, so a close gives little back and the reopen takes it
 //                            again: a last step opens a second connection per community next to the first, whose
@@ -590,6 +591,9 @@ const measureDbClose = () => {
         handler._preparedStatements.clear();
     }
     steps.statementsDropped = read();
+    // the page cache of each connection, which SQLite otherwise keeps for as long as the connection is open
+    for (const handler of handlers) handler._db.pragma("shrink_memory");
+    steps.memoryShrunk = read();
     for (const handler of handlers) handler._db.close();
     steps.connectionsClosed = read();
     // what initDbIfNeeded does, without its awaits
@@ -626,9 +630,13 @@ const measureDbClose = () => {
                 rss: perCommunityKb("before", "statementsDropped", "rssMb"),
                 brkHeap: perCommunityKb("before", "statementsDropped", "brkHeapMb")
             },
+            memoryShrunk: {
+                rss: perCommunityKb("statementsDropped", "memoryShrunk", "rssMb"),
+                brkHeap: perCommunityKb("statementsDropped", "memoryShrunk", "brkHeapMb")
+            },
             connectionsClosed: {
-                rss: perCommunityKb("statementsDropped", "connectionsClosed", "rssMb"),
-                brkHeap: perCommunityKb("statementsDropped", "connectionsClosed", "brkHeapMb")
+                rss: perCommunityKb("memoryShrunk", "connectionsClosed", "rssMb"),
+                brkHeap: perCommunityKb("memoryShrunk", "connectionsClosed", "brkHeapMb")
             },
             connectionsReopened: {
                 rss: perCommunityKb("connectionsClosed", "connectionsReopened", "rssMb"),
