@@ -32,6 +32,7 @@ import {
     updateInstanceStateWithDbState
 } from "./db-state.js";
 import { calculateLatestUpdateTrigger, msUntilLastPublishIsTooOld, syncIpnsWithDb } from "./ipns-publishing.js";
+import { nextTimeDrivenStepDueAtMs, runChecksOfSleepingCommunity } from "./between-cycles.js";
 import { getPersistedAnchorRecordBytes, reprovideAnchorRecordIfDue, reprovideAnchorRecordIfNeeded } from "./anchor-publishing.js";
 import { cancelKuboIpnsPubsubSubscriptions } from "../../../../clients/kubo-ipns-pubsub.js";
 import type { CommunityState, CommunityUpdatingState } from "../../../../community/types.js";
@@ -84,28 +85,54 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
     // write), the trigger's setter calls _wakePublishLoop, and so does stop(). A community on which nothing happens
     // costs one timer per interval here (issue #576; it used to be a 100ms interval running two queries per tick).
     //
+    // What it wakes for is a cycle only when one is due: a record was asked for, the last record is 15 minutes old,
+    // a step of the cycle has work because time passed, or the last cycle failed or left something undone. Any other
+    // wake runs the checks of between-cycles.ts and nothing else (issue #643; it used to be a whole cycle).
+    //
     // A failed cycle leaves the update trigger set, so waking on it would retry at once and emit the same error over
     // and over (issue #430). After a failure the loop wakes only for a new request for a record (an edit, a new
     // publication: each one sets the trigger again, which is what calls _wakePublishLoop), and otherwise waits the
     // full sync interval.
-    const waitUntilNextSync = async ({ lastSyncFailed }: { lastSyncFailed: boolean }) => {
-        // What the cycle left behind and no write will announce: a block it could not remove, an edit that is still
-        // pending, a record that is now too old. After a failure this is the state the failed cycle tried to publish,
-        // not a new request, and the trigger is already set, so it changes nothing.
-        await readUpdateTriggerRidingOutDbFaults();
-        if (shouldStopPublishLoop()) return;
+    // When a step of the cycle next has work because time passed (see between-cycles.ts). Read after every cycle.
+    let stepDueAtMs: number | undefined;
+    const readWhenAStepIsNextDue = () => {
+        try {
+            stepDueAtMs = nextTimeDrivenStepDueAtMs(community);
+        } catch (error) {
+            // not known: as if it were due, which is one cycle per sync interval
+            log.error(`_publishLoop: Failed to read when the next cycle of community (${community.address}) is due`, error);
+            stepDueAtMs = Date.now();
+        }
+        const inOneInterval = Date.now() + syncIntervalMs;
+        // A step that is still due right after the cycle is one the cycle could not do. It gets a cycle per sync
+        // interval, which is what every community got before, and no sooner: the loop would spin.
+        if (stepDueAtMs !== undefined && stepDueAtMs <= Date.now()) stepDueAtMs = inOneInterval;
+        // paths the cycle could not remove from MFS are tried again by the next one
+        if (community._mfsPathsToRemove.size > 0) stepDueAtMs = Math.min(stepDueAtMs ?? inOneInterval, inOneInterval);
+    };
+    const msUntilACycleIsDue = () =>
+        Math.min(msUntilLastPublishIsTooOld(community), stepDueAtMs === undefined ? Infinity : stepDueAtMs - Date.now());
+
+    // Sleeps, and returns whether the wake is for a cycle (true) or for the checks between cycles alone.
+    const waitUntilNextSync = async ({ lastSyncFailed, ranCycle }: { lastSyncFailed: boolean; ranCycle: boolean }): Promise<boolean> => {
+        if (ranCycle) {
+            // What the cycle left behind and no write will announce: a block it could not remove, an edit that is
+            // still pending, a record that is now too old. After a failure this is the state the failed cycle tried to
+            // publish, not a new request, and the trigger is already set, so it changes nothing.
+            await readUpdateTriggerRidingOutDbFaults();
+            if (shouldStopPublishLoop()) return true;
+            readWhenAStepIsNextDue();
+        } else if (shouldStopPublishLoop()) return true;
         const recordAlreadyRequested = !lastSyncFailed && community._communityUpdateTrigger;
         // No cycle starts sooner than this after the last one ended. One publication writes several times in a row
         // and each write asks for a record: without the pause each write got a cycle and a published record of its
         // own, where the 100ms tick of the old loop took them together. It also keeps a cycle that always leaves the
         // trigger set (a block that never gets removed) from spinning.
         const minPauseMs = Math.min(MIN_MS_BETWEEN_PUBLISH_CYCLES, syncIntervalMs);
-        // With nothing requested the loop sleeps the sync interval, but not past the moment the last record gets too
-        // old: no write announces that, and a publish interval above 15 minutes would sleep through it. Not after a
-        // failure, which waits the interval out whatever the age of the record (issue #430).
-        const idleSleepMs = lastSyncFailed
-            ? syncIntervalMs
-            : Math.min(syncIntervalMs, Math.max(minPauseMs, msUntilLastPublishIsTooOld(community)));
+        // With nothing requested the loop sleeps the sync interval, but not past the moment a cycle is due: no write
+        // announces that, and a publish interval above 15 minutes would sleep through the record that is due by then.
+        // Not after a failure, which waits the interval out whatever is due (issue #430).
+        const idleSleepMs = lastSyncFailed ? syncIntervalMs : Math.min(syncIntervalMs, Math.max(minPauseMs, msUntilACycleIsDue()));
         const sleepingSince = Date.now();
         await new Promise<void>((resolve) => {
             let timer: ReturnType<typeof setTimeout>;
@@ -123,6 +150,9 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
             timer = setTimeout(endSleep, recordAlreadyRequested ? minPauseMs : idleSleepMs);
             community._wakePublishLoop = wake;
         });
+        // A failed cycle, or a failed check, is followed by a cycle. So is stop(): a record that carries a pending
+        // edit goes out before the community goes down.
+        return lastSyncFailed || community._stopHasBeenCalled || community._communityUpdateTrigger || msUntilACycleIsDue() <= 0;
     };
 
     // reports when the main thread is held up, for as long as any community of this process is running
@@ -135,6 +165,8 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
     log("_publishLoop: Stopping the publishing loop of community", community.address);
 
     async function runCyclesUntilStopped() {
+        // the first pass after start() is a cycle
+        let wakeIsForACycle = true;
         while (!shouldStopPublishLoop()) {
             // Two instances publishing one community would each sign records under the same key, with the same sequence
             // numbers. start() can't let that happen, so this is a second line: whatever took this instance's claim from
@@ -161,7 +193,12 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
                 break;
             }
             let lastSyncFailed = false;
+            const runCycle = wakeIsForACycle;
             try {
+                if (!runCycle) {
+                    await runChecksOfSleepingCommunity(community);
+                    continue; // to the finally below, which sleeps
+                }
                 await syncIpnsWithDb(community);
                 // Re-announce browser-dialable (WSS/WebRTC) addresses to HTTP routers when they rotate, so browsers
                 // don't hit NoValidAddressesError against stale addresses. Throttled internally; runs inside the
@@ -180,7 +217,7 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
                 if (community._stopHasBeenCalled) syncFailedSinceStop = true;
                 community.emit("error", e as Error);
             } finally {
-                await waitUntilNextSync({ lastSyncFailed });
+                wakeIsForACycle = await waitUntilNextSync({ lastSyncFailed, ranCycle: runCycle });
             }
         }
     }
