@@ -664,10 +664,11 @@ export class DbHandler {
                     ".backup_before_migration",
                     `${path.basename(dbPath)}.${currentDbVersion}.${timestamp()}`
                 );
-                log(`createOrMigrateTablesIfNeeded: Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`);
                 if (!fs.existsSync(path.dirname(backupDbPath))) await fs.promises.mkdir(path.dirname(backupDbPath), { recursive: true });
                 // Through the open connection, which is not closed: start() migrates on the connection it runs on
-                await this._db.backup(backupDbPath);
+                await this._timeMigrationStep(`Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`, () =>
+                    this._db.backup(backupDbPath!)
+                );
             }
             this._db.exec("PRAGMA foreign_keys = OFF");
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
@@ -705,16 +706,20 @@ export class DbHandler {
                 log(`createOrMigrateTablesIfNeeded: Table ${tableName} does not exist. Will create schema`);
                 createTableFunctions[i](tableName);
             } else if (tableExists && needToMigrate) {
-                log(`createOrMigrateTablesIfNeeded: Migrating table ${tableName} to new schema`);
-                this._db.exec(`DROP TABLE IF EXISTS ${tempTableName}`);
-                createTableFunctions[i](tempTableName);
-                await this._copyTable(tableName, tempTableName, currentDbVersion);
-                // One commit, so a crash leaves either the old table or its migrated copy under the table's name, never
-                // neither (user_version is only bumped after every table, so the next start migrates again)
-                this._db.transaction(() => {
-                    this._db.exec(`DROP TABLE ${tableName}`);
-                    this._db.exec(`ALTER TABLE ${tempTableName} RENAME TO ${tableName}`);
-                })();
+                await this._timeMigrationStep(
+                    `Migrating table ${tableName} (${this._countRows(tableName)} rows) to new schema`,
+                    async () => {
+                        this._db.exec(`DROP TABLE IF EXISTS ${tempTableName}`);
+                        createTableFunctions[i](tempTableName);
+                        await this._copyTable(tableName, tempTableName, currentDbVersion);
+                        // One commit, so a crash leaves either the old table or its migrated copy under the table's name,
+                        // never neither (user_version is only bumped after every table, so the next start migrates again)
+                        this._db.transaction(() => {
+                            this._db.exec(`DROP TABLE ${tableName}`);
+                            this._db.exec(`ALTER TABLE ${tempTableName} RENAME TO ${tableName}`);
+                        })();
+                    }
+                );
             }
         }
 
@@ -724,9 +729,19 @@ export class DbHandler {
         if (needToMigrate) {
             // v50, before the sweeps below so they do not verify rows that are about to go
             if (currentDbVersion < 50) this._purgePublicationsSignedForAnEthName();
-            await this._purgeCommentsWithInvalidSchemaOrSignature();
-            await this._purgeCommentEditsWithInvalidSchemaOrSignature();
-            await this._purgePublicationTablesWithDuplicateSignatures();
+            // Each sweep is logged with its size and duration, so a long migration on a large community does not look like a
+            // hung one (issue #652)
+            await this._timeMigrationStep(`Verifying the schema and signature of ${this._countRows(TABLES.COMMENTS)} comments`, () =>
+                this._purgeCommentsWithInvalidSchemaOrSignature()
+            );
+            await this._timeMigrationStep(
+                `Verifying the schema and signature of ${this._countRows(TABLES.COMMENT_EDITS)} comment edits`,
+                () => this._purgeCommentEditsWithInvalidSchemaOrSignature()
+            );
+            await this._timeMigrationStep(
+                `Purging duplicate signatures among ${this._countRows(TABLES.COMMENTS)} comments, ${this._countRows(TABLES.COMMENT_EDITS)} comment edits and ${this._countRows(TABLES.COMMENT_MODERATIONS)} comment moderations`,
+                () => this._purgePublicationTablesWithDuplicateSignatures()
+            );
             if (currentDbVersion < 29) this._backfillApprovedCommentNumbers();
             if (currentDbVersion < 31) this._backfillTargetAuthorSignerAddress();
             if (currentDbVersion < 32) this._backfillTargetAuthorDomain();
@@ -1003,6 +1018,18 @@ export class DbHandler {
         return columns.filter((column) => existing.includes(column));
     }
 
+    private _countRows(tableName: string): number {
+        return (this._db.prepare(`SELECT COUNT(*) AS rowCount FROM ${tableName}`).get() as { rowCount: number }).rowCount;
+    }
+
+    private async _timeMigrationStep<T>(description: string, step: () => T | Promise<T>): Promise<T> {
+        const startedAt = performance.now();
+        this._log(`createOrMigrateTablesIfNeeded: ${description}`);
+        const result = await step();
+        this._log(`createOrMigrateTablesIfNeeded: Done in ${Math.round(performance.now() - startedAt)} ms: ${description}`);
+        return result;
+    }
+
     private async _copyTable(srcTable: string, dstTable: string, currentDbVersion: number) {
         const log = this._log;
         const dstTableColumns = this._getColumnNames(dstTable);
@@ -1233,7 +1260,8 @@ export class DbHandler {
 
     private async _purgePublicationTablesWithDuplicateSignatures() {
         const log = this._log;
-        const publicationTables = [TABLES.COMMENTS, TABLES.COMMENT_EDITS, TABLES.COMMENT_MODERATIONS, TABLES.COMMENT_UPDATES] as const;
+        // commentUpdates is not swept: the migration drops it and recreates it empty before the sweeps run
+        const publicationTables = [TABLES.COMMENTS, TABLES.COMMENT_EDITS, TABLES.COMMENT_MODERATIONS] as const;
 
         for (const tableName of publicationTables) {
             const columnNames = this._getColumnNames(tableName);
@@ -1244,53 +1272,36 @@ export class DbHandler {
                 continue;
             }
 
-            const jsonValidExpr = (alias: string) => `json_valid(${alias}.signature) = 1`;
-            const signatureExtractExpr = (alias: string) => `json_extract(${alias}.signature, '$.signature')`;
-
+            // One pass: number the rows of each signature.signature by rowid and return all but the first, so the lowest
+            // rowid of each signature survives. A correlated EXISTS over the earlier rows grew with the square of the
+            // table, since nothing indexes the signature, and froze the process for hours on a large community (issue #652)
+            const selectCid = tableName === TABLES.COMMENTS ? ", cid" : "";
             const duplicateRows = this._db
                 .prepare(
                     `
-                        SELECT newer.rowid AS rowid
-                        FROM ${tableName} AS newer
-                        WHERE ${jsonValidExpr("newer")}
-                          AND ${signatureExtractExpr("newer")} IS NOT NULL
-                          AND EXISTS (
-                              SELECT 1
-                              FROM ${tableName} AS older
-                              WHERE ${jsonValidExpr("older")}
-                                AND ${signatureExtractExpr("older")} = ${signatureExtractExpr("newer")}
-                                AND older.rowid < newer.rowid
-                          )
+                        SELECT rowid${selectCid}
+                        FROM (
+                            SELECT rowid${selectCid}, ROW_NUMBER() OVER (
+                                PARTITION BY json_extract(signature, '$.signature') ORDER BY rowid
+                            ) AS signatureOccurrence
+                            FROM ${tableName}
+                            WHERE json_valid(signature) = 1
+                              AND json_extract(signature, '$.signature') IS NOT NULL
+                        )
+                        WHERE signatureOccurrence > 1
                     `
                 )
-                .all() as { rowid: number }[];
+                .all() as { rowid: number; cid?: string }[];
 
             if (duplicateRows.length === 0) continue;
 
             if (tableName === TABLES.COMMENTS) {
-                const duplicateCids = this._db
-                    .prepare(
-                        `
-                            SELECT cid
-                            FROM ${TABLES.COMMENTS} AS newer
-                            WHERE ${jsonValidExpr("newer")}
-                              AND ${signatureExtractExpr("newer")} IS NOT NULL
-                              AND EXISTS (
-                                  SELECT 1
-                                  FROM ${TABLES.COMMENTS} AS older
-                                  WHERE ${jsonValidExpr("older")}
-                                    AND ${signatureExtractExpr("older")} = ${signatureExtractExpr("newer")}
-                                    AND older.rowid < newer.rowid
-                              )
-                        `
-                    )
-                    .all() as { cid: string }[];
-                for (const { cid } of duplicateCids) {
-                    const purgedRows = this.purgeComment(cid);
+                for (const { cid } of duplicateRows) {
+                    const purgedRows = this.purgeComment(cid!);
                     for (const row of purgedRows) addAllCidsUnderPurgedCommentToBeRemoved(this._community, row);
                 }
                 log(
-                    `_purgePublicationTablesWithDuplicateSignatures: Purged ${duplicateCids.length} duplicate comment row(s) based on signature.signature with higher rowid values.`
+                    `_purgePublicationTablesWithDuplicateSignatures: Purged ${duplicateRows.length} duplicate comment row(s) based on signature.signature with higher rowid values.`
                 );
                 continue;
             }
