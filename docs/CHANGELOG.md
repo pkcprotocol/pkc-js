@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.172](https://github.com/pkcprotocol/pkc-js/compare/v0.0.171...v0.0.172) (2026-12-04)
+
+### Bug Fixes
+
+* **deps:** compute CIDv0 with ipfs-unixfs-importer 17, dropping ipfs-only-hash and protobufjs 6 ([#659](https://github.com/pkcprotocol/pkc-js/issues/659)) ([429d1c3](https://github.com/pkcprotocol/pkc-js/commit/429d1c3e2889b70b0994ff9d0cce5be10bd4bfe9)), closes [#658](https://github.com/pkcprotocol/pkc-js/issues/658)
+
 ## [0.0.171](https://github.com/pkcprotocol/pkc-js/compare/v0.0.170...v0.0.171) (2026-12-01)
 
 ### ⚠ BREAKING CHANGES
