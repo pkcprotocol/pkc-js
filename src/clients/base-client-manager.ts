@@ -35,7 +35,7 @@ import { concat as uint8ArrayConcat } from "uint8arrays/concat";
 import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 import all from "it-all";
 import { keys } from "remeda";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../ipfs-cid.js";
 import { CidPathSchema } from "../schema/schema.js";
 import { isKeyAddress } from "../key-address.js";
 import { CID } from "multiformats/cid"; // re-sourced from kubo-rpc-client (identical class) to keep kubo off the eager import path

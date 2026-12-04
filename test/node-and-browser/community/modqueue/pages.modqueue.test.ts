@@ -8,7 +8,7 @@ import { itSkipIfRpc } from "../../../helpers/conditional-tests.js";
 
 import validModQueuePage from "../../../fixtures/valid_modqueue_page.json" with { type: "json" };
 
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../dist/node/ipfs-cid.js";
 import { Buffer } from "buffer";
 import { messages } from "../../../../dist/node/errors.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";

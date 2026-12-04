@@ -9,7 +9,7 @@ import { convertBase32ToBase58btc } from "../../dist/node/signer/util.js";
 import signers from "../fixtures/signers.js";
 import http from "http";
 import path from "path";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../dist/node/ipfs-cid.js";
 import { generateKeyPair } from "@libp2p/crypto/keys";
 import { createIPNSRecord, marshalIPNSRecord } from "ipns";
 import tcpPortUsed from "tcp-port-used";

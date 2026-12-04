@@ -4,7 +4,7 @@
 // round-trips verbatim. Reads need no special handling: parseDbResponses parses JSON columns
 // generically and deriveCommentIpfsFromCommentTableRow picks by keys(CommentIpfsSchema.shape).
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
     mockPKC,

@@ -3,7 +3,7 @@
 // filter must never publish a row that this verification rejects, so these cases pin the client rule down.
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { mockPKCNoDataPathWithOnlyKuboClient } from "../../../dist/node/test/test-util.js";
 import { signCommentUpdate, verifyPageComment } from "../../../dist/node/signer/signatures.js";

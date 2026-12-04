@@ -5,7 +5,7 @@ import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.
 import { calculateNewCommentUpdate } from "../../../dist/node/runtime/node/community/local-community/comment-updates.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { createSigner } from "../../../dist/node/signer/index.js";
-import { of as calculateIpfsCidV0Lib } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsCidV0Lib } from "../../../dist/node/ipfs-cid.js";
 import type {
     CommentUpdateType,
     DbRepliesFormat,

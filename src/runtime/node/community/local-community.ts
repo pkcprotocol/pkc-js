@@ -17,7 +17,7 @@ import type {
 import { LRUCache } from "../../../lru-cache.js";
 import { PageGenerator } from "./page-generator.js";
 import { DbHandler } from "./db-handler.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../ipfs-cid.js";
 import {
     utf8ByteLength,
     hideClassPrivateProps,

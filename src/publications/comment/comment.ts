@@ -21,7 +21,7 @@ import { signComment, verifyCommentIpfs, verifyCommentPubsubMessage, verifyComme
 import assert from "assert";
 import { FailedToFetchCommentIpfsFromGatewaysError, PKCError } from "../../pkc-error.js";
 import { difference, isDeepEqual, keys, omit, pick } from "remeda";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../ipfs-cid.js";
 
 import type {
     CommentIpfsType,

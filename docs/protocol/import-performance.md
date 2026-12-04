@@ -230,7 +230,7 @@ were consolidated into it).
         that rolldown would hoist), and `typestub-ipfs-only-hash` (legacy CJS graph with nested
         `uint8arrays` 2.x/3.x copies that break when rewritten to the root ESM-only v5, plus a
         protobufjs `eval("require")` hazard — and it computes CIDs for signatures, so correctness
-        wins). `kubo-rpc-client` (~371 modules, the largest remaining graph) and
+        wins; since removed, see #658). `kubo-rpc-client` (~371 modules, the largest remaining graph) and
         `ipfs-unixfs-importer` ARE inlined.
 
     The zod audit came out safe: zod v4 `instanceof` is structural (`Symbol.hasInstance` checks

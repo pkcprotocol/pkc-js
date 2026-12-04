@@ -11,7 +11,7 @@ import {
 import { itSkipIfRpc } from "../../../../helpers/conditional-tests.js";
 import { POST_REPLIES_SORT_TYPES, REPLY_REPLIES_SORT_TYPES } from "../../../../../dist/node/pages/util.js";
 import signers from "../../../../fixtures/signers.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../../dist/node/ipfs-cid.js";
 import { messages } from "../../../../../dist/node/errors.js";
 import { testCommentFieldsInPageJson } from "../../../pages/pages-test-util.js";
 import { describe, it, beforeAll, afterAll, expect } from "vitest";

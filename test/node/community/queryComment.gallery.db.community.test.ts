@@ -2,7 +2,7 @@
 
 import { mockPKC, publishRandomPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { deriveCommentIpfsFromCommentTableRow } from "../../../dist/node/runtime/node/util.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { it, beforeAll, afterAll, expect } from "vitest";

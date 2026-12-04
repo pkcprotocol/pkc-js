@@ -4,7 +4,7 @@
 // chain, and the author of every other publication type. Each case is reached the way a hostile author reaches it:
 // a record signed verbatim with the key inside, so the signature is valid and only the key can fail it.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { mockRemotePKC, generateMockPost } from "../../../dist/node/test/test-util.js";
 import { verifyCommentPubsubMessage, verifyVote } from "../../../dist/node/signer/signatures.js";

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { mockGatewayPKC } from "../../../dist/node/test/test-util.js";
 import { nativeFunctions, setNativeFunctions } from "../../../dist/node/runtime/node/util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
