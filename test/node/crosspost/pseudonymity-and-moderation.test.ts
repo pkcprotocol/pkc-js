@@ -10,7 +10,7 @@
 // mods act on the crossposting comment as if it were any other comment, without touching the
 // referenced one.
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
     mockPKC,

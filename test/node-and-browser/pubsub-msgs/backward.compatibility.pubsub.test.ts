@@ -9,7 +9,7 @@ import {
     getAvailablePKCConfigsToTestAgainst
 } from "../../../dist/node/test/test-util.js";
 import validCommentUpdateFixture from "../../fixtures/signatures/comment/commentUpdate/valid_comment_update.json" with { type: "json" };
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { keys, omit } from "remeda";
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 

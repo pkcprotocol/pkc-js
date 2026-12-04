@@ -13,7 +13,7 @@ import {
 import { POSTS_SORT_TYPES } from "../../../../dist/node/pages/util.js";
 import { testPageCommentsIfSortedCorrectly } from "../../../node-and-browser/pages/pages-test-util.js";
 import { groupBy } from "remeda";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../dist/node/ipfs-cid.js";
 import { describe, it, beforeAll, afterAll } from "vitest";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";

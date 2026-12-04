@@ -12,7 +12,7 @@
 // pass while covering only transport. The cid re-derivations below are the independent check: they
 // prove the bytes came through untouched whether or not verification is on.
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
     mockPKC,

@@ -1,7 +1,7 @@
 import { mockPKC } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { it, vi, expect } from "vitest";
-import { of as calculateIpfsCidV0Lib } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsCidV0Lib } from "../../../dist/node/ipfs-cid.js";
 import { randomUUID } from "node:crypto";
 import env from "../../../dist/node/version.js";
 import * as cborg from "cborg";

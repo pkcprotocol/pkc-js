@@ -34,7 +34,7 @@ import { DecryptedChallengeRequestPublicationSchema } from "./pubsub-messages/sc
 import EventEmitter from "events";
 import { RemoteCommunity } from "./community/remote-community.js";
 import pTimeout from "p-timeout";
-import { of as calculateIpfsCidV0Lib } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid } from "./ipfs-cid.js";
 import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 import { sha256 } from "js-sha256";
 import { base32 } from "multiformats/bases/base32";
@@ -857,7 +857,7 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
 }
 
 export function calculateIpfsCidV0(content: string) {
-    return calculateIpfsCidV0Lib(content);
+    return calculateIpfsCid(content);
 }
 
 /**

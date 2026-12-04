@@ -15,7 +15,7 @@ import {
 } from "../../../../../dist/node/test/test-util.js";
 import { itSkipIfRpc } from "../../../../helpers/conditional-tests.js";
 import { signComment } from "../../../../../dist/node/signer/signatures.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../../dist/node/ipfs-cid.js";
 import type { PKCError } from "../../../../../dist/node/pkc-error.js";
 import type {
     CommentIpfsWithCidDefined,

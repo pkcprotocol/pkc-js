@@ -13,7 +13,7 @@ import { itSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { testCommentFieldsInPageJson, testPageCommentsIfSortedCorrectly } from "../../pages/pages-test-util.js";
 import signers from "../../../fixtures/signers.js";
 import { clone } from "remeda";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../dist/node/ipfs-cid.js";
 import { Buffer } from "buffer";
 import { messages } from "../../../../dist/node/errors.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";

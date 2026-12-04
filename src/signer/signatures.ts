@@ -94,7 +94,7 @@ import {
     communityListHasNoDuplicateEntryPublicKeys
 } from "../community-list/schema.js";
 import type { CommunityListIpfsType } from "../community-list/types.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { RemoteCommunity } from "../community/remote-community.js";
 import { getAuthorNameFromWire } from "../publications/publication-author.js";

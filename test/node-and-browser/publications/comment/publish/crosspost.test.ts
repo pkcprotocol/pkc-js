@@ -17,7 +17,7 @@ import {
 import { messages } from "../../../../../dist/node/errors.js";
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import { clone } from "remeda";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import type { PKC } from "../../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../../dist/node/publications/comment/comment.js";

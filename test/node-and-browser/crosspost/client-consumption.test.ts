@@ -7,7 +7,7 @@
 // the CID hashes the entire record, a valid update is that community attesting to exactly these
 // bytes, unsigned extras included. See docs/protocol/crossposts.md.
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import signers from "../../fixtures/signers.js";
 import {

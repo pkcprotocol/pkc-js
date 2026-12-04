@@ -3,7 +3,7 @@ import Logger from "@pkcprotocol/pkc-logger";
 import { describe, it, beforeAll, afterAll } from "vitest";
 import { mockGatewayPKC, mockPKC, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { signCommunity } from "../../../dist/node/signer/signatures.js";
-import { of as calculateIpfsHash } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsHash } from "../../../dist/node/ipfs-cid.js";
 import { messages } from "../../../dist/node/errors.js";
 import { convertBase58IpnsNameToBase36Cid } from "../../../dist/node/signer/util.js";
 

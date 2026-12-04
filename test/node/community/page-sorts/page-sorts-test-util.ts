@@ -1,6 +1,6 @@
 import { mockPKC } from "../../../../dist/node/test/test-util.js";
 import { vi } from "vitest";
-import { of as calculateIpfsCidV0Lib } from "typestub-ipfs-only-hash";
+import { calculateIpfsCid as calculateIpfsCidV0Lib } from "../../../../dist/node/ipfs-cid.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { updateCommentsThatNeedToBeUpdated } from "../../../../dist/node/runtime/node/community/local-community/comment-updates.js";
