@@ -37,14 +37,21 @@ export class OperationQueue<Kind extends string> {
             if (left > 0) this._countByKind.set(kind, left);
             else this._countByKind.delete(kind);
         };
-        const start = async () => operation({ giveUpKind }); // async, so a throw before its first await rejects too
-        const result = this._runningOrWaiting === 0 ? start() : this._lastSettled.then(start);
+        // In the queue before it starts: an operation called from inside this one's first turn (by a listener of an event
+        // it emits before its first await) must find it running, and wait for it
+        const previousSettled = this._lastSettled;
+        const startsNow = this._runningOrWaiting === 0;
         this._runningOrWaiting++;
+        let markSettled!: () => void;
+        this._lastSettled = new Promise<void>((resolve) => (markSettled = resolve));
+        const start = async () => operation({ giveUpKind }); // async, so a throw before its first await rejects too
+        const result = startsNow ? start() : previousSettled.then(start);
         const settle = () => {
             giveUpKind();
             this._runningOrWaiting--;
+            markSettled();
         };
-        this._lastSettled = result.then(settle, settle);
+        result.then(settle, settle);
         return result;
     }
 }

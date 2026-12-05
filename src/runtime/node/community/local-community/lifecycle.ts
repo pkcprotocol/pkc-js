@@ -630,8 +630,24 @@ export async function stop(community: LocalCommunity) {
     // of it launches ends at its first check. The publish loop of a running community is not woken here: it goes on
     // while an edit is pending, and an edit() ahead of this stop() is pending only once it has stored itself. Woken
     // before that, the loop ended without publishing the edit.
+    const isStartingOrUpdating = () => community._operations.has("start") || community._operations.has("update");
+    // A stop() of a community that is neither running nor about to run has nothing to stop: it takes its turn and that
+    // is all, so stop() followed by start() leaves the community started
+    const hadSomethingToStop = community.state !== "stopped" || isStartingOrUpdating();
     community._stopHasBeenCalled = true;
-    await community._operations.run("stop", () => stopWithinOperation(community));
+    // A start() or update() called while this stop() waited for its turn runs after it, so one turn does not stop it: a
+    // "stopped" listener calls start() during the teardown of the failed start() this stop() was waiting for. The
+    // caller asked for the community to be stopped, so this stop() takes another turn, behind that start(), until no
+    // start() came in while it waited. A start() called once a turn is running is not stopped: it was called after
+    // the stop, as a restart is.
+    let startedWhileWaiting: boolean;
+    do {
+        startedWhileWaiting = false;
+        await community._operations.run("stop", async () => {
+            startedWhileWaiting = hadSomethingToStop && isStartingOrUpdating();
+            await stopWithinOperation(community);
+        });
+    } while (startedWhileWaiting);
 }
 
 // The operations called before this stop have run by now. A start() or update() is done setting up, so this tears down

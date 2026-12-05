@@ -147,6 +147,24 @@ describe("OperationQueue", () => {
         expect(queue.has("start")).to.equal(false);
     });
 
+    it("an operation called from the first turn of one that started at once waits for it", async () => {
+        // update() emits its "updating" statechange before its first await, and a listener of it may call stop()
+        const queue = new OperationQueue<Kind>();
+        const events: string[] = [];
+        let nested!: Promise<void>;
+        const outer = queue.run("start", async () => {
+            nested = queue.run("stop", async () => {
+                events.push("nested starts");
+            });
+            events.push("outer goes on");
+            await flushMicrotasks();
+            events.push("outer ends");
+        });
+        expect(queue.has("stop")).to.equal(true);
+        await Promise.all([outer, nested]);
+        expect(events).to.deep.equal(["outer goes on", "outer ends", "nested starts"]);
+    });
+
     it("an operation called from inside another one waits for it, so it must not be awaited there", async () => {
         const queue = new OperationQueue<Kind>();
         const events: string[] = [];

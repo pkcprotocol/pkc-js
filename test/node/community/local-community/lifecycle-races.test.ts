@@ -757,7 +757,7 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
         await community.start();
         const refused = community.edit({ title: 5 as unknown as string });
         const accepted = community.edit({ title: "accepted" });
-        await expect(refused).rejects.toMatchObject({ code: "ERR_INVALID_COMMUNITY_EDIT_OPTIONS_SCHEMA" });
+        await expect(refused).rejects.toMatchObject({ code: "ERR_COMMUNITY_EDIT_OPTIONS_SCHEMA" });
         await expect(accepted).resolves.to.equal(community);
         expect(community.title).to.equal("accepted");
         await community.stop();
@@ -832,14 +832,18 @@ describeSkipIfRpc("operations called while a delete() is running or waiting (iss
             const { community } = await createOfflineCommunity();
             if (startFirst) await community.start();
 
+            // all called in the turn the delete was called in, before it has stopped or removed anything
             const deletePromise = community.delete();
             // an edit that ran next to the delete, or after it, worked on a DB that was being moved away
-            await expect(community.edit({ title: "edited while being deleted" })).rejects.toMatchObject({
-                code: "ERR_COMMUNITY_IS_BEING_DELETED"
-            });
-            await expect(community.update()).rejects.toMatchObject({ code: "ERR_COMMUNITY_IS_BEING_DELETED" });
-            await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_IS_BEING_DELETED" });
-            await expect(community.stop()).resolves.to.equal(undefined); // allowed: there is nothing left to stop
+            const refused = [community.edit({ title: "edited while being deleted" }), community.update(), community.start()];
+            const stopPromise = community.stop(); // allowed: it finds nothing left to stop
+            const codes = (await Promise.allSettled(refused)).map((result) =>
+                result.status === "rejected" ? (result.reason as PKCError).code : "fulfilled"
+            );
+            // update() and start() of a community the delete has not stopped yet are refused as those of a started one are
+            const whileStarted = startFirst ? "ERR_COMMUNITY_ALREADY_STARTED" : "ERR_COMMUNITY_IS_BEING_DELETED";
+            expect(codes).to.deep.equal(["ERR_COMMUNITY_IS_BEING_DELETED", whileStarted, whileStarted]);
+            await expect(stopPromise).resolves.to.equal(undefined);
             await deletePromise;
             expect(community.state).to.equal("stopped");
         });
