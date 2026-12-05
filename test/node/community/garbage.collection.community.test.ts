@@ -11,6 +11,7 @@ import type { CommentUpdatesRow, CommentsTableRow } from "../../../dist/node/pub
 import type { AddResult } from "kubo-rpc-client";
 import { CID } from "kubo-rpc-client";
 import { TrackedInstanceRegistry } from "../../../dist/node/pkc/tracked-instance-registry.js";
+import { OperationQueue } from "../../../dist/node/runtime/node/community/operation-queue.js";
 import {
     addAllCidsUnderPurgedCommentToBeRemoved,
     rmUnneededMfsPaths,
@@ -393,6 +394,7 @@ describe("local community garbage collection", () => {
             address: "test-sub-delete",
             publicKey: "mock-public-key",
             state: "stopped",
+            _operations: new OperationQueue(), // delete() takes its turn in the instance's operation queue (issue #654)
             signer: { ipnsKeyName: "key-name", address: "12D3KooMock" },
             _pkc: {
                 _startedCommunities: new TrackedInstanceRegistry(),
