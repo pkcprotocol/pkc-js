@@ -175,6 +175,17 @@ The idempotent verification rebuilds the record with `deriveCommentIpfsFromComme
 
 Every wait in this flow is bounded by one value, `CHALLENGE_EXCHANGE_TTL_MS` (10 minutes, `src/runtime/node/community/local-community/defaults.ts`): it is the ttl of the per-exchange caches (ongoing exchanges, answer promises, the replay allowance), the bound on waiting for an author's challenge answer, and the backstop on waiting for an in-flight exchange. An exchange whose author never answers fails with `ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER` when the ttl passes, which releases the signature so a request waiting on it runs its own exchange.
 
+## Exchanges Ended By An Edit Or A Stop
+
+A community ends every exchange it is still deciding when an edit of it is accepted and when it is stopped (issue #656). Still deciding means its challenges are running or it is waiting for the author's answer. The author receives a failed `ChallengeVerification`:
+
+| Cause | `reason` | What the author can do |
+| --- | --- | --- |
+| An accepted edit: `community.edit()`, a rename, an admin's CommunityEdit | `ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE` | Publish again. The same signed publication gets a fresh exchange on the edited community |
+| `stop()` or `delete()` | `ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE` | Publish again once the community is running |
+
+An exchange that already has its verdict finishes: its publication is stored and its verification published. An edit that is refused ends nothing. `stop()` waits for the failed verifications to go out before it leaves the challenge topic. For what a challenge sees, see "When the community is edited or stopped during an exchange" in [challenge-authoring.md](challenge-authoring.md).
+
 ## Community Challenge Configuration
 
 The community owner configures challenges privately via `community.settings.challenges[]`. Only sanitized metadata is published publicly to `community.challenges[]`, the `options` field (containing answers, passwords, address lists) is always stripped. See [challenge-settings.md](challenge-settings.md) for the full private/public boundary.

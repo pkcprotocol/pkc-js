@@ -491,6 +491,7 @@ type TestServerSubs = {
     subForEditContent: LocalCommunity;
     subForLocked: LocalCommunity;
     subForPageSorts: LocalCommunity;
+    subForCommunityEdit: LocalCommunity;
 };
 
 // The name the keyword no-bump fixture is registered under on the test server's PKC (pkc.settings.pageSorts) and the
@@ -679,6 +680,20 @@ export async function startCommunities(props: {
 
     const subForPageSorts = await _startPageSortsCommunity(props.signers[12], pkc);
 
+    // For the tests that edit a community through CommunityEdit publications, and for nothing else: an edit ends every
+    // challenge exchange the community is still deciding (issue #656), so on a community other suites publish to it
+    // fails their publications at random.
+    const subForCommunityEdit = (await createSubWithNoChallenge({ signer: props.signers[13] }, pkc)) as LocalCommunity;
+    await subForCommunityEdit.edit({
+        roles: {
+            [props.signers[1].address]: { role: "owner" },
+            [props.signers[2].address]: { role: "admin" },
+            [props.signers[3].address]: { role: "moderator" }
+        }
+    });
+    await subForCommunityEdit.start();
+    await new Promise((resolve) => subForCommunityEdit.once("update", resolve));
+
     return {
         onlineSub: onlineSub,
         mathSub: mathSub,
@@ -692,7 +707,8 @@ export async function startCommunities(props: {
         subForChainProviders: subForChainProviders,
         subForEditContent: subForEditContent,
         subForLocked: subForLocked,
-        subForPageSorts: subForPageSorts
+        subForPageSorts: subForPageSorts,
+        subForCommunityEdit: subForCommunityEdit
     };
 }
 
