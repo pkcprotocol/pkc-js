@@ -660,6 +660,8 @@ describeSkipIfRpc("edit() on a started community", () => {
 // queue, in the order they were called.
 
 const NO_PSEUDONYMITY = "test-no-pseudonymity";
+// Called each time the challenge below has accepted a community: an edit that adds it has validated by then
+let onNoPseudonymityChallengeAccepted: (() => void) | undefined;
 const noPseudonymityChallenge = (): ChallengeFileInput => ({
     type: "text/plain",
     description: "Refuses a community that aliases its authors.",
@@ -667,26 +669,31 @@ const noPseudonymityChallenge = (): ChallengeFileInput => ({
     validateChallengeSettings: ({ community }) => {
         if (community.features?.pseudonymityMode)
             throw Error(`${NO_PSEUDONYMITY} cannot work with features.pseudonymityMode (${community.features.pseudonymityMode})`);
+        onNoPseudonymityChallengeAccepted?.();
     }
 });
 
-// Holds the next call that asks for the community's DB connection until it is released. For an edit() that is the step
-// before its write: it has validated by then and has stored nothing yet.
-function holdNextDbConnectionRequest(community: LocalCommunity): { held: Deferred; release: Deferred } {
+// Holds the next call that asks for the community's DB connection until it is released. For an edit() of a title that is
+// the step before its write. `arm` is for an edit that asks for the connection before that: armed once the edit has
+// validated, the hold is the step before its write for it too. The edit has stored nothing yet either way.
+function holdNextDbConnectionRequest(
+    community: LocalCommunity,
+    { armed } = { armed: true }
+): { held: Deferred; release: Deferred; arm: () => void } {
     const dbHandler = community._dbHandler;
     const initDbIfNeeded = dbHandler.initDbIfNeeded.bind(dbHandler);
     const held = deferred();
     const release = deferred();
     let holding = false;
     dbHandler.initDbIfNeeded = async (...args) => {
-        if (!holding) {
+        if (armed && !holding) {
             holding = true;
             held.resolve();
             await release.promise;
         }
         return initDbIfNeeded(...args);
     };
-    return { held, release };
+    return { held, release, arm: () => (armed = true) };
 }
 
 // What the next start() of the community would load
@@ -710,11 +717,14 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
 
             // Each edit is valid on the community as it is, and they are not valid together: the challenge refuses a
             // community that aliases its authors. Both used to validate against the same state and both were stored.
-            const { held, release } = holdNextDbConnectionRequest(community);
+            // The first edit is held once it has validated, before its write.
+            const { held, release, arm } = holdNextDbConnectionRequest(community, { armed: false });
+            onNoPseudonymityChallengeAccepted = arm;
             const addChallenge = community.edit({ settings: { ...community.settings, challenges: [{ name: NO_PSEUDONYMITY }] } });
             await held.promise;
+            onNoPseudonymityChallengeAccepted = undefined;
             const enablePseudonymity = community.edit({ features: { pseudonymityMode: "per-post" } });
-            // room for an edit that does not wait for the first one to validate and store itself
+            // room for an edit that does not wait for the first one to store and apply itself
             await Promise.race([enablePseudonymity.catch(() => {}), sleep(500)]);
             release.resolve();
             const [addResult, enableResult] = await Promise.allSettled([addChallenge, enablePseudonymity]);
