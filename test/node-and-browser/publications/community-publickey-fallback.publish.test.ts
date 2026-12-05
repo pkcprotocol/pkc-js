@@ -13,6 +13,10 @@ import type { SignerType } from "../../../dist/node/signer/types.js";
 
 const communityName = "plebbit.bso";
 const communityPublicKey = signers[3].address;
+// The CommunityEdit goes to the test server's named community for CommunityEdit publications, which no other suite
+// publishes to. An edit ends every challenge exchange a community is still deciding (issue #656), so it must not land
+// on plebbit.bso, which other suites publish to.
+const communityToEdit = { name: "community-edit.bso", publicKey: signers[14].address };
 
 type SpyWithCalls = {
     mock: {
@@ -26,26 +30,26 @@ type WirePublication = Record<string, unknown> & {
     communityAddress?: string;
 };
 
-function expectCreateCommunityFallbackArgs(pkcSpy: SpyWithCalls) {
+function expectCreateCommunityFallbackArgs(pkcSpy: SpyWithCalls, community = { name: communityName, publicKey: communityPublicKey }) {
     expect(pkcSpy.mock.calls.length).to.be.greaterThan(0);
 
     for (const call of pkcSpy.mock.calls) {
         expect(call[0]).to.include({
-            name: communityName,
-            publicKey: communityPublicKey
+            name: community.name,
+            publicKey: community.publicKey
         });
 
         if (typeof call[0] === "object" && call[0] !== null && "address" in call[0] && call[0].address !== undefined) {
-            expect(call[0].address).to.equal(communityName);
+            expect(call[0].address).to.equal(community.name);
         }
     }
 }
 
-function expectWireCommunityFields(publication: Publication) {
+function expectWireCommunityFields(publication: Publication, community = { name: communityName, publicKey: communityPublicKey }) {
     expect(publication.raw.pubsubMessageToPublish).to.exist;
     const wirePublication = publication.raw.pubsubMessageToPublish as WirePublication;
-    expect(wirePublication.communityName).to.equal(communityName);
-    expect(wirePublication.communityPublicKey).to.equal(communityPublicKey);
+    expect(wirePublication.communityName).to.equal(community.name);
+    expect(wirePublication.communityPublicKey).to.equal(community.publicKey);
     expect(wirePublication).to.not.have.property("subplebbitAddress");
 }
 
@@ -232,8 +236,8 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 }
             });
             const publication = await pkc.createCommunityEdit({
-                communityAddress: communityName,
-                communityPublicKey,
+                communityAddress: communityToEdit.name,
+                communityPublicKey: communityToEdit.publicKey,
                 communityEdit: {
                     description: `Community edit fallback ${Date.now()}`
                 },
@@ -244,8 +248,8 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             try {
                 await publishWithExpectedResult({ publication, expectedChallengeSuccess: true });
                 if (config.testConfigCode !== "remote-pkc-rpc") {
-                    expectCreateCommunityFallbackArgs(createCommunitySpy);
-                    expectWireCommunityFields(publication);
+                    expectCreateCommunityFallbackArgs(createCommunitySpy, communityToEdit);
+                    expectWireCommunityFields(publication, communityToEdit);
                 }
             } finally {
                 createCommunitySpy.mockRestore();

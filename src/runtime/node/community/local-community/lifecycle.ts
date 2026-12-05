@@ -24,6 +24,7 @@ import { classifyDbFault, MAX_CONSECUTIVE_IO_ERRORS } from "./db-fault.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { syncPageSortsWithRegistry } from "./registry-sync.js";
 import { communityChallengePubsubTopic } from "./comment-updates.js";
+import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
 import { repinCommentUpdateIfNeeded, unpinStaleCids } from "./cleanup.js";
@@ -261,52 +262,42 @@ async function emitChallengeSettingsValidationErrors(community: LocalCommunity, 
     }
 }
 
-// Marks the start() or update() that is still setting this instance up until it settles. stop() waits for it, so it tears
-// down what the call set up rather than racing it: a stop() that ran during start() used to leave a "stopped" community
-// subscribed to challenge requests, and one that ran during update()'s first load left it in the updating registry.
-async function runAsStartOrUpdateInFlight({
-    community,
-    setUp
-}: {
-    community: LocalCommunity;
-    setUp: (releaseMark: () => void) => Promise<void>;
-}) {
-    let settle!: () => void;
-    const inFlight = new Promise<void>((resolve) => (settle = resolve));
-    community._startOrUpdateInFlight = inFlight;
-    // Clears this call's own mark only. A start() that began once the mark was released (from a "stopped" listener during a
-    // failed start()'s own stop()) has set its own mark by then, and clearing that one let a stop() skip waiting for it.
-    const releaseMark = () => {
-        if (community._startOrUpdateInFlight === inFlight) community._startOrUpdateInFlight = undefined;
-    };
-    try {
-        await setUp(releaseMark);
-    } finally {
-        releaseMark();
-        settle();
-    }
-}
+// start(), update(), stop() and delete() take their turn in the instance's operation queue (operation-queue.ts, issue
+// #654), with edit(): each runs once the ones called before it are done, so it finds the instance as they left it. A
+// stop() called during a start() tears down what that start set up, one called during update()'s first load finds the
+// instance in the updating registry it has to leave, and a start() called during an edit of the stopped community runs
+// on what the edit left, under the new address after a rename.
+//
+// The *WithinOperation forms do not queue. They are for an operation that runs another one of the same instance from
+// inside its own turn (a rename stops and starts the community, a failed start() stops it, delete() stops it): queued,
+// that call would wait for the operation that is making it.
 
 export async function start(community: LocalCommunity) {
-    if (community.state === "updating")
+    // Refused before anything on the instance changes, and without waiting: the community is updating, or an update()
+    // of it is waiting for its turn
+    if (community.state === "updating" || community._operations.has("update"))
         throw new PKCError("ERR_NEED_TO_STOP_UPDATING_COMMUNITY_BEFORE_STARTING", { address: community.address });
-    // Refused before anything on the instance changes: this instance is running, still stopping (stop() keeps the state
-    // "started" until its teardown is done) or already starting. Clearing _stopHasBeenCalled under a stop() in flight kept
-    // the publish loop it waits for running forever, and a second start() tore the first one down once it lost the lock.
-    if (community.state === "started" || community._startOrUpdateInFlight)
+    // This instance is running, still stopping (stop() keeps the state "started" until its teardown is done) or already
+    // starting. Clearing _stopHasBeenCalled under a stop() that is tearing down kept the publish loop it waits for
+    // running forever, and a second start() tore the first one down once it lost the lock.
+    if (community.state === "started" || community._operations.has("start"))
         throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
-    // A start() let through here would take the start lock on the connection the delete() is about to close, and run
-    // on a DB that is being moved away (see deleteCommunity)
-    if (community._deleteInFlight) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
-    await runAsStartOrUpdateInFlight({ community, setUp: (releaseMark) => startCommunity({ community, releaseMark }) });
+    // A start() let through here would run on a DB that the delete() has moved away (see deleteCommunity)
+    if (community._operations.has("delete")) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
+    await community._operations.run("start", ({ giveUpKind }) => startWithinOperation(community, giveUpKind));
 }
 
-async function startCommunity({ community, releaseMark }: { community: LocalCommunity; releaseMark: () => void }) {
+// `giveUpKind` is that of the queued start() (see OperationHandle). A start run by another operation has none to give up.
+export async function startWithinOperation(community: LocalCommunity, giveUpKind: () => void = () => {}) {
+    // What the operations that ran before this one left: a rename that started the community again, say
+    if (community.state === "updating")
+        throw new PKCError("ERR_NEED_TO_STOP_UPDATING_COMMUNITY_BEFORE_STARTING", { address: community.address });
+    if (community.state === "started") throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
+    await startCommunity({ community, giveUpKind });
+}
+
+async function startCommunity({ community, giveUpKind }: { community: LocalCommunity; giveUpKind: () => void }) {
     const log = community._log;
-    // An edit of this instance as a stopped community is still running: it may be closing the DB connection and
-    // renaming the DB (see editPropsOnNotStartedCommunity). Waited for under this start's own mark, so nothing else
-    // starts or edits meanwhile; the start then runs on what the edit left, under the new address after a rename.
-    while (community._stoppedEditsInFlight.size > 0) await Promise.allSettled([...community._stoppedEditsInFlight]);
     community._stopHasBeenCalled = false;
     community._startTakenByAnotherInstance = false;
     // Re-baseline address-change re-provide for this run (start() provides everything fresh below).
@@ -399,14 +390,15 @@ async function startCommunity({ community, releaseMark }: { community: LocalComm
         community._pageSortFactories = undefined;
         await syncPageSortsWithRegistry(community);
     } catch (e) {
-        // Released first, so this failed start's own stop() does not wait for it, and a start() called during that stop()
-        // (from a "stopped" statechange listener) is not refused. A stop() that was already waiting for this start() resumes
-        // only when it settles, after this teardown, so the two never tear the community down at the same time.
-        releaseMark();
-        await community.stop(); // Make sure to reset the community state
-        // A start() that failed before entering the started state (it lost the race for the start lock, say) leaves stop()
-        // nothing to tear down, but initBeforeStarting() opened the DB. A start() or update() begun since owns the connection.
-        if (community.state === "stopped" && !community._startOrUpdateInFlight) community._dbHandler.destoryConnection();
+        // The start is over, so a start() called during the teardown below (from a "stopped" statechange listener) is not
+        // refused. It waits in the queue for this teardown, as does a stop() that was already waiting for this start(),
+        // so the community is never torn down twice at the same time.
+        giveUpKind();
+        await stopWithinOperation(community); // Make sure to reset the community state
+        // A start() that failed before entering the started state (it lost the race for the start lock, say) leaves the
+        // teardown nothing to do, but initBeforeStarting() opened the DB. A start() or update() called since is still
+        // waiting in the queue, and opens its own connection.
+        if (community.state === "stopped") community._dbHandler.destoryConnection();
         //@ts-expect-error
         e.details = { ...e.details, communityAddress: community.address };
         throw e;
@@ -607,52 +599,66 @@ export async function updateLoop(community: LocalCommunity) {
 }
 
 export async function update(community: LocalCommunity) {
+    // a start() that is running or waiting for its turn has not entered the started state yet
+    if (community.state === "started" || community._operations.has("start"))
+        throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
+    if (community.state === "updating" || community._operations.has("update")) return;
+    // It would load, and then follow, a DB that the delete() has moved away
+    if (community._operations.has("delete")) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
+    await community._operations.run("update", () => updateWithinOperation(community));
+}
+
+async function updateWithinOperation(community: LocalCommunity) {
+    // What the operations that ran before this one left
     if (community.state === "started") throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
     if (community.state === "updating") return;
-    // a start() still in flight: it has not entered the started state yet
-    if (community._startOrUpdateInFlight) throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
-
-    await runAsStartOrUpdateInFlight({
-        community,
-        setUp: async () => {
-            // Marked in flight before the "updating" statechange, so a stop() that a listener of it calls waits too
-            community._stopHasBeenCalled = false;
-            community._setState("updating");
-            try {
-                await updateOnce(community);
-            } catch (e) {
-                community.emit("error", e as PKCError | Error);
-            }
-            community._updateLoopAbortController = new AbortController();
-            community._updateLoopPromise = updateLoop(community);
-        }
-    });
+    // In the queue before the "updating" statechange, so a stop() that a listener of it calls waits for the first load
+    // below, and finds the instance in the updating registry it has to leave
+    community._stopHasBeenCalled = false;
+    community._setState("updating");
+    try {
+        await updateOnce(community);
+    } catch (e) {
+        community.emit("error", e as PKCError | Error);
+    }
+    community._updateLoopAbortController = new AbortController();
+    community._updateLoopPromise = updateLoop(community);
 }
 
 export async function stop(community: LocalCommunity) {
+    // Set before this stop() takes its place in the queue, so the publish or update loop that a start() or update() ahead
+    // of it launches ends at its first check. The publish loop of a running community is not woken here: it goes on
+    // while an edit is pending, and an edit() ahead of this stop() is pending only once it has stored itself. Woken
+    // before that, the loop ended without publishing the edit.
+    const isStartingOrUpdating = () => community._operations.has("start") || community._operations.has("update");
+    // A stop() of a community that is neither running nor about to run has nothing to stop: it takes its turn and that
+    // is all, so stop() followed by start() leaves the community started
+    const hadSomethingToStop = community.state !== "stopped" || isStartingOrUpdating();
     community._stopHasBeenCalled = true;
-    // Set above first, so the publish or update loop the start() or update() launches ends at its first check. Also waits
-    // for a start() begun while it waited (from a listener during a failed start()'s teardown), so it stops that one too.
-    // A stop() that is tearing down is waited for as well: two teardowns at once each released the start lock and closed
-    // the DB, also those of a start() that a "stopped" listener began once the first teardown was done.
-    // The DB write of an edit() of this started community is waited for too: the teardown closes the connection it uses.
-    while (community._startOrUpdateInFlight || community._stopInFlight || community._editStoresInFlight.size > 0) {
-        await (community._startOrUpdateInFlight ?? community._stopInFlight ?? Promise.allSettled([...community._editStoresInFlight]));
-        community._stopHasBeenCalled = true; // a start() begun meanwhile cleared it
-    }
-    // The publish loop sleeps between cycles and has to see _stopHasBeenCalled now. Woken only here, after the edits
-    // whose DB write was running: such an edit is pending once its write is done, and the loop, which goes on while an
-    // edit is pending, ended without publishing it when it was woken before that.
+    // A start() or update() called while this stop() waited for its turn runs after it, so one turn does not stop it: a
+    // "stopped" listener calls start() during the teardown of the failed start() this stop() was waiting for. The
+    // caller asked for the community to be stopped, so this stop() takes another turn, behind that start(), until no
+    // start() came in while it waited. A start() called once a turn is running is not stopped: it was called after
+    // the stop, as a restart is.
+    let startedWhileWaiting: boolean;
+    do {
+        startedWhileWaiting = false;
+        await community._operations.run("stop", async () => {
+            startedWhileWaiting = hadSomethingToStop && isStartingOrUpdating();
+            await stopWithinOperation(community);
+        });
+    } while (startedWhileWaiting);
+}
+
+// The operations called before this stop have run by now. A start() or update() is done setting up, so this tears down
+// what it set up. An edit() is stored and on the instance, so the teardown, which closes the DB connection, does not
+// close it under the edit. An earlier stop() is done, so two teardowns never release the start lock and close the DB
+// at the same time.
+export async function stopWithinOperation(community: LocalCommunity) {
+    community._stopHasBeenCalled = true; // a start() or update() that ran before this stop cleared it
+    // The publish loop sleeps between cycles and has to see _stopHasBeenCalled now
     community._wakePublishLoop?.();
-    let settle!: () => void;
-    const stopInFlight = new Promise<void>((resolve) => (settle = resolve));
-    community._stopInFlight = stopInFlight;
-    try {
-        await stopCommunity(community);
-    } finally {
-        if (community._stopInFlight === stopInFlight) community._stopInFlight = undefined;
-        settle();
-    }
+    await stopCommunity(community);
 }
 
 // The names this community publishes through kubo: its own, and its anchor's when it is delegated.
@@ -673,6 +679,12 @@ async function stopCommunity(community: LocalCommunity) {
 
     if (community.state === "started") {
         log("stop: Stopping running community", community.address);
+        // Nothing is left to decide the challenge exchanges that are still running, so each is failed with a
+        // verification that says the community was stopped (issue #656): its author would otherwise hear nothing and
+        // wait out their timeout. Waited for, and before the unsubscribe below, so the verifications go out while the
+        // community is still on its challenge topic. A verification that fails to publish is logged by its exchange's
+        // own handler and does not keep the community up.
+        await Promise.allSettled(endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE"));
         try {
             // Unsubscribe regardless of settings.disablePubsubChallengeExchange — the setting may have
             // been toggled on after we subscribed, and unsubscribing a topic we never joined is a no-op.
@@ -767,27 +779,18 @@ async function stopCommunity(community: LocalCommunity) {
 // How many comments delete() reads, queues and unpins at a time (issue #389). 5,000 cids is a few hundred KB.
 export const DELETE_UNPIN_SLICE_SIZE = 5000;
 
-// Marked for its whole run, from before its first await: start() refuses while the mark is set. The delete closes the
-// community's DB connection and moves the DB away, and a start() that ran meanwhile had the community started on that
-// connection: the close was refused (see DbHandler.destoryConnection), the DB went all the same, and the community
-// stayed started on a file that was no longer there.
+// In the queue from the moment it is called: start(), update() and edit() ask the queue, and refuse while a delete() is
+// running or waiting. The delete closes the community's DB connection and moves the DB away. A start() that ran
+// meanwhile had the community started on that connection: the close was refused (see DbHandler.destoryConnection), the
+// DB went all the same, and the community stayed started on a file that was no longer there. An edit() that ran after
+// the delete opened a new DB for a community that was gone.
 export async function deleteCommunity(community: LocalCommunity) {
-    let settle!: () => void;
-    const inFlight = new Promise<void>((resolve) => (settle = resolve));
-    community._deleteInFlight = inFlight;
-    try {
-        await deleteCommunityWhileMarked(community);
-    } finally {
-        if (community._deleteInFlight === inFlight) community._deleteInFlight = undefined;
-        settle();
-    }
+    await community._operations.run("delete", () => deleteCommunityWithinOperation(community));
 }
 
-async function deleteCommunityWhileMarked(community: LocalCommunity) {
+async function deleteCommunityWithinOperation(community: LocalCommunity) {
     const log = community._log;
-    // A start() or update() still setting this instance up: its state is "stopped" until it is done, so the stop below
-    // would be skipped and the delete would run next to it. Waited for, as stop() and edit() do, then stopped below.
-    while (community._startOrUpdateInFlight) await community._startOrUpdateInFlight;
+    // A start() or update() called before this delete has set the instance up by now, so it is stopped below
     log.trace(`delete: Attempting to stop the community (${community.address}) before deleting, if needed`);
 
     const startedCommunity = <LocalCommunity | undefined>(
@@ -795,12 +798,12 @@ async function deleteCommunityWhileMarked(community: LocalCommunity) {
             findProcessStartedCommunity(community))
     );
     if (startedCommunity && startedCommunity !== community) {
-        await startedCommunity.delete();
-        await community.stop();
+        await startedCommunity.delete(); // another instance: the delete takes its turn in that instance's queue
+        await stopWithinOperation(community);
         return;
     }
 
-    if (community.state === "updating" || community.state === "started") await community.stop();
+    if (community.state === "updating" || community.state === "started") await stopWithinOperation(community);
 
     const kuboClient = community._clientsManager.getDefaultKuboRpcClient();
     if (!kuboClient) throw Error("Ipfs client is not defined");

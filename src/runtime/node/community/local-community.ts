@@ -84,8 +84,17 @@ import {
     shouldResolveDomainForVerification,
     updateCommunityIpnsIfNeeded
 } from "./local-community/ipns-publishing.js";
-import { deleteCommunity, start as lifecycleStart, stop as lifecycleStop, update as lifecycleUpdate } from "./local-community/lifecycle.js";
-import { edit as editCommunity } from "./local-community/editing.js";
+import {
+    deleteCommunity,
+    start as lifecycleStart,
+    startWithinOperation as lifecycleStartWithinOperation,
+    stop as lifecycleStop,
+    stopWithinOperation as lifecycleStopWithinOperation,
+    update as lifecycleUpdate
+} from "./local-community/lifecycle.js";
+import { edit as editCommunity, editWithinOperation as editCommunityWithinOperation } from "./local-community/editing.js";
+import { OperationQueue, type LocalCommunityOperationKind } from "./operation-queue.js";
+import type { ChallengeExchangeBeingDecided } from "./local-community/exchange-end.js";
 import {
     cancelExportEmbedded,
     cloneExportRecord,
@@ -124,6 +133,9 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // signature. A second request for the same signed publication (a client retry under a new
     // challengeRequestId, issue #228) waits on this promise instead of running its own exchange.
     _inFlightPublicationExchanges: Map<string, Promise<void>> = new Map();
+    // The challenge exchanges that are still being decided, by challengeRequestId. An edit or a stop of the community
+    // ends them (issue #656, see exchange-end.ts).
+    _challengeExchangesBeingDecided: Map<string, ChallengeExchangeBeingDecided> = new Map();
     // Tail of the per-alias-key chain of comment stores, keyed by pseudonymityAliasLockKey. A comment
     // whose alias would be shared (per-post, per-author) waits here until the previous store under the
     // same key has inserted its alias row, so the author's concurrent first publications resolve to
@@ -192,13 +204,11 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     _stopHasBeenCalled: boolean; // we use this to track if community.stop() has been called after community.start() or community.update()
     _publishLoopPromise?: Promise<void> = undefined;
     _updateLoopPromise?: Promise<void> = undefined;
-    _startOrUpdateInFlight?: Promise<void> = undefined; // settles once start() or update() is done setting up, stop() waits for it
-    _stopInFlight?: Promise<void> = undefined; // settles once stop() is done tearing down, a stop() or edit() called meanwhile waits for it
-    _deleteInFlight?: Promise<void> = undefined; // settles once delete() is done, a start() called meanwhile is refused
-    _stoppedEditsInFlight = new Set<Promise<void>>(); // edits of this instance as a stopped community, a start() called meanwhile waits for them
-    _editStoresInFlight = new Set<Promise<unknown>>(); // the DB writes of edit() calls on this started community, stop() waits for them
-    // The props of edit() calls on this started community that are in the DB and not on this instance yet. A writer of the
-    // whole record builds it from the instance, and adds these so it does not write the record over such an edit.
+    // start(), update(), stop(), edit() and delete() of this instance run one at a time, in the order they were called
+    // (issue #654, see operation-queue.ts). The publish loop is not in it.
+    _operations = new OperationQueue<LocalCommunityOperationKind>();
+    // The props of an edit() of this started community that are in the DB and not on this instance yet. The publish cycle
+    // builds the whole record from the instance, and adds these so it does not write the record over such an edit.
     _editsStoredNotApplied = new Set<Partial<InternalCommunityRecordBeforeFirstUpdateType | InternalCommunityRecordAfterFirstUpdateType>>();
     _updateLoopAbortController?: AbortController;
     _internalStateUpdateId: InternalCommunityRecordBeforeFirstUpdateType["_internalStateUpdateId"] = "";
@@ -554,6 +564,22 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
         return (await editCommunity(this, newCommunityOptions)) as typeof this;
     }
 
+    // The forms of start(), stop() and edit() that do not take a turn in the operation queue. Only for an operation that
+    // runs another one of this same instance from inside its own turn (a rename stops and starts the community, start()
+    // edits in the default challenges): queued, that call would wait for the operation that is making it. Called from
+    // anywhere else they run next to whatever the queue is running.
+    async _startWithinOperation(): Promise<void> {
+        return lifecycleStartWithinOperation(this);
+    }
+
+    async _stopWithinOperation(): Promise<void> {
+        return lifecycleStopWithinOperation(this);
+    }
+
+    async _editWithinOperation(newCommunityOptions: CommunityEditOptions): Promise<LocalCommunity> {
+        return editCommunityWithinOperation(this, newCommunityOptions);
+    }
+
     override get exports(): CommunityExportRecord[] {
         return this._exports.map(cloneExportRecord);
     }
@@ -568,9 +594,11 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
         try {
             return { moderations: this._dbHandler.queryAllCommentModerations(opts) };
         } finally {
-            // Don't leave a DB connection open on a community that isn't running. A start() in flight is still "stopped"
-            // and owns the connection, on which it holds the start lock once it has taken it
-            if (this.state === "stopped" && !this._startOrUpdateInFlight) this._dbHandler.destoryConnection();
+            // Don't leave a DB connection open on a community that isn't running. A start() or update() that is setting
+            // the instance up is still "stopped" and owns the connection, on which a start() holds the start lock once
+            // it has taken it
+            if (this.state === "stopped" && !this._operations.has("start") && !this._operations.has("update"))
+                this._dbHandler.destoryConnection();
         }
     }
 

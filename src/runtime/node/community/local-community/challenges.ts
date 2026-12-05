@@ -31,6 +31,7 @@ import {
 import { parseDecryptedChallengeAnswerWithPKCErrorIfItFails, parseJsonWithPKCErrorIfFails } from "../../../../schema/schema-util.js";
 import { GetChallengeAnswers, getChallengeVerification, type ChallengeResultAggregate } from "../challenges/index.js";
 import { challengeExchangeLog } from "./exchange-log.js";
+import type { ChallengeExchangeBeingDecided } from "./exchange-end.js";
 import type { Challenge } from "../../../../community/types.js";
 import type {
     ChallengeAnswerMessageType,
@@ -677,19 +678,28 @@ async function validatePublicationOrRespondWithFailure({
 }
 
 // Runs the challenge exchange (challenges -> answers) for the request, returning the verification result.
+// `exchangeEnded` settles once the request's handler has unwound, after the exchange's verification went out.
 async function runChallengeExchangeIfNeeded(
     community: LocalCommunity,
     parsed: ParsedChallengeRequest,
-    log: Logger
+    log: Logger,
+    exchangeEnded: Promise<void>
 ): Promise<(Awaited<ReturnType<typeof getChallengeVerification>> & { reason?: string }) | undefined> {
     const { decryptedRequestWithCommunityAuthor, authorIdentityMatcher } = parsed;
 
     const answerPromiseKey = decryptedRequestWithCommunityAuthor.challengeRequestId.toString();
+    // From here until the exchange has its verdict, an edit or a stop of the community ends it (issue #656, see
+    // exchange-end.ts): they abort this signal, and getChallengeVerification() rejects with its reason at once.
+    const abortController = new AbortController();
+    const exchangeBeingDecided: ChallengeExchangeBeingDecided = { abortController, ended: exchangeEnded };
+    community._challengeExchangesBeingDecided.set(answerPromiseKey, exchangeBeingDecided);
     const getChallengeAnswers: GetChallengeAnswers = async (challenges) => {
         // ...get challenge answers from user. e.g.:
         // step 1. community publishes challenge pubsub message with `challenges` provided in argument of `getChallengeAnswers`
         // step 2. community waits for challenge answer pubsub message with `challengeAnswers` and then returns `challengeAnswers`
         await publishChallenges(community, challenges, decryptedRequestWithCommunityAuthor);
+        // The exchange was ended while the challenges were being published: nothing waits for an answer to them
+        if (abortController.signal.aborted) throw abortController.signal.reason;
         // The ongoing-exchange entry was created when the request arrived and expires one ttl
         // later, but a request that waited on an in-flight exchange for the same signed
         // publication (issue #228) can have spent that whole ttl waiting. Refresh it now so the
@@ -705,6 +715,7 @@ async function runChallengeExchangeIfNeeded(
         // for the same signed publication) forever.
         const challengeAnswers = await pTimeout(challengeAnswerPromise, {
             milliseconds: community._challengeExchangeTtlMs,
+            signal: abortController.signal, // an exchange that is ended stops waiting, and its timer is cleared
             fallback: () => {
                 throw new PKCError("ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER", {
                     challengeRequestId: answerPromiseKey,
@@ -724,9 +735,19 @@ async function runChallengeExchangeIfNeeded(
             challengeRequestMessage: decryptedRequestWithCommunityAuthor,
             community,
             getChallengeAnswers,
-            authorIdentityMatcher
+            authorIdentityMatcher,
+            abortSignal: abortController.signal
         });
     } catch (e) {
+        if (abortController.signal.aborted) {
+            // The community was edited or stopped. Not a challenge bug and not the author's doing, so no error event:
+            // fail the exchange with why it was ended, so its author knows at once and its state is released.
+            const endReason = abortController.signal.reason as PKCError;
+            log("_publishChallengeVerification: The challenge exchange was ended, failing it", answerPromiseKey, endReason.code);
+            cleanUpChallengeAnswerPromise(community, answerPromiseKey);
+            challengeVerification = { challengeSuccess: false, reason: messages[endReason.code] };
+            return challengeVerification;
+        }
         if (e instanceof PKCError && e.code === "ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER") {
             // The author never answered. Not a challenge bug, so no error event: fail the exchange so
             // its state is released and a request waiting on it can run its own.
@@ -748,6 +769,12 @@ async function runChallengeExchangeIfNeeded(
             challengeSuccess: false,
             reason: `One of the community challenges is misconfigured: ${describeMisconfiguredChallenge(<Error>e)}`
         };
+    } finally {
+        // The exchange has its verdict, or was ended. What follows (storing the publication, publishing the
+        // verification) is not ended by an edit or a stop. Only this exchange's own entry: an edit or a stop that ended
+        // it has cleared the map, and a later start may have registered another exchange under the same id.
+        if (community._challengeExchangesBeingDecided.get(answerPromiseKey) === exchangeBeingDecided)
+            community._challengeExchangesBeingDecided.delete(answerPromiseKey);
     }
 
     return challengeVerification;
@@ -866,7 +893,7 @@ export async function handleChallengeRequest(community: LocalCommunity, request:
         });
         if (!parsed) return;
 
-        const challengeVerification = await runChallengeExchangeIfNeeded(community, parsed, log);
+        const challengeVerification = await runChallengeExchangeIfNeeded(community, parsed, log, inFlightExchange);
         if (!challengeVerification) return;
 
         await runVerificationAndStorePublication(community, parsed, challengeVerification);

@@ -247,7 +247,12 @@ export const GetChallengeArgsSchema = z.object({
     authorIdentityMatcher: z.custom<AuthorIdentityMatcher>().optional(),
     // The exchange's logger (issue #493): the community's child tagged with its publicKey and the publication's
     // signature and this challenge's challengeIndex, under the challenge's own namespace. Required (issue #625).
-    log: LoggerArgSchema
+    log: LoggerArgSchema,
+    // Aborted when the community ends this exchange before it is decided: the community was edited or stopped (issue
+    // #656). Its `reason` is the error. A challenge may pass it to its own slow work (a fetch) to stop early; one that
+    // ignores it is correct too, since the community discards whatever it returns after the abort. Optional so a
+    // challenge package written against an older core still type-checks; core always passes it.
+    abortSignal: z.custom<AbortSignal>().optional()
 });
 
 export const ValidateChallengeSettingsArgsSchema = z.object({

@@ -87,6 +87,9 @@ type ChallengeVerificationPending = {
     deferredChallenges?: DeferredChallenge[];
     partialResults?: (Challenge | ChallengeResult | undefined)[];
     communityChallenges?: CommunityChallenge[];
+    // The settings.challenges list this exchange started with, which every index above points into. Carried to the
+    // answer round-trip so a deferred challenge is loaded from this list and not from the community's current one.
+    challengeSettings?: CommunityChallengeSetting[];
     // Per challenge index: an exclude on that challenge would have excused this author but for a domain
     // identity the node could not verify. Travels back out with the pending challenges so it survives the
     // challenge answer round-trip: the author may yet solve the challenge, and only if they end up rejected
@@ -278,6 +281,27 @@ const loadChallengeFile = async ({
     return { challengeFile };
 };
 
+// A community ends a challenge exchange that is still being decided when it is edited or stopped (issue #656): it
+// aborts the exchange's signal, whose reason is the error the author is told. Every step of the exchange below goes
+// through these two, so nothing of an ended exchange runs on: no later challenge is called, and what a challenge
+// that was already running returns is dropped.
+const throwIfExchangeWasEnded = (abortSignal: AbortSignal | undefined): void => {
+    if (abortSignal?.aborted) throw abortSignal.reason;
+};
+
+// Settles as `promise` does, unless the signal aborts first: then it rejects with the signal's reason at once. The
+// promise itself goes on, since a challenge that does not look at the signal cannot be stopped, and what it settles
+// with is dropped. The listener is removed either way, so a call that settled leaves nothing on the signal.
+const untilExchangeIsEnded = <T>(promise: Promise<T>, abortSignal: AbortSignal | undefined): Promise<T> => {
+    if (!abortSignal) return promise;
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(abortSignal.reason);
+        if (abortSignal.aborted) onAbort();
+        else abortSignal.addEventListener("abort", onAbort, { once: true });
+        promise.then(resolve, reject).finally(() => abortSignal.removeEventListener("abort", onAbort));
+    });
+};
+
 // invoke getChallenge() with shared error handling and result validation
 const callGetChallenge = async ({
     challengeFile,
@@ -285,7 +309,8 @@ const callGetChallenge = async ({
     challengeRequestMessage,
     challengeIndex,
     community,
-    authorIdentityMatcher
+    authorIdentityMatcher,
+    abortSignal
 }: {
     challengeFile: ChallengeFile;
     communityChallengeSettings: CommunityChallengeSetting;
@@ -293,7 +318,9 @@ const callGetChallenge = async ({
     challengeIndex: number;
     community: LocalCommunity;
     authorIdentityMatcher: AuthorIdentityMatcher;
+    abortSignal: AbortSignal | undefined;
 }): Promise<{ challengeOrChallengeResult: Challenge | ChallengeResult }> => {
+    throwIfExchangeWasEnded(abortSignal); // before the challenge is called: an ended exchange calls no further one
     let challengeOrChallengeResult: Challenge | ChallengeResult;
     const challengeName = communityChallengeSettings.name || communityChallengeSettings.path;
     const startedAtMs = Date.now();
@@ -308,19 +335,24 @@ const callGetChallenge = async ({
     }, community._slowGetChallengeWarningMs);
     slowWarningTimer.unref?.();
     try {
-        challengeOrChallengeResult = await challengeFile.getChallenge({
-            challengeRequestMessage,
-            challengeIndex,
-            challengeAnswer: challengeRequestMessage.challengeAnswers?.[String(challengeIndex)],
-            community,
-            authorIdentityMatcher,
-            // the exchange's child (publicKey + signature tags) under the challenge's own namespace (issue #493),
-            // tagged with this challenge's index (issue #625)
-            log: challengeExchangeLog(community, challengeRequestMessage.challengeRequestId).child({
-                namespace: communityChallengeSettings.name || "path",
-                tags: { challengeIndex: String(challengeIndex) }
-            })
-        });
+        // async, so a challenge that throws before its first await is handled as one that rejects
+        const getChallengeCall = (async () =>
+            challengeFile.getChallenge({
+                challengeRequestMessage,
+                challengeIndex,
+                challengeAnswer: challengeRequestMessage.challengeAnswers?.[String(challengeIndex)],
+                community,
+                authorIdentityMatcher,
+                // the exchange's child (publicKey + signature tags) under the challenge's own namespace (issue #493),
+                // tagged with this challenge's index (issue #625)
+                log: challengeExchangeLog(community, challengeRequestMessage.challengeRequestId).child({
+                    namespace: communityChallengeSettings.name || "path",
+                    tags: { challengeIndex: String(challengeIndex) }
+                }),
+                abortSignal
+            }))();
+        challengeOrChallengeResult = await untilExchangeIsEnded(getChallengeCall, abortSignal);
+        throwIfExchangeWasEnded(abortSignal); // ended in the same turn the challenge returned in
         const elapsedMs = Date.now() - startedAtMs;
         if (elapsedMs >= community._slowGetChallengeWarningMs)
             community._log.error(
@@ -328,6 +360,8 @@ const callGetChallenge = async ({
             );
         validateChallengeOrChallengeResult({ challengeOrChallengeResult, challengeIndex, community });
     } catch (e) {
+        // The exchange was ended while the challenge ran. Not a fault of the challenge, whatever it threw since.
+        throwIfExchangeWasEnded(abortSignal);
         throw new PKCError("ERR_INVALID_RESULT_FROM_GET_CHALLENGE_FUNCTION", {
             communityChallengeSettings,
             challengeName: communityChallengeSettings.name || communityChallengeSettings.path,
@@ -455,13 +489,16 @@ const canFailedChallengeStillBeExcluded = (
 const getPendingChallengesOrChallengeVerification = async ({
     challengeRequestMessage,
     community,
-    authorIdentityMatcher
+    authorIdentityMatcher,
+    abortSignal
 }: {
     challengeRequestMessage: DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
     community: LocalCommunity;
     // Supplied by handleChallengeRequest so one matcher serves the whole exchange. Optional for standalone
     // callers (tests, a challenge author driving this directly), which get a matcher scoped to this call.
     authorIdentityMatcher?: AuthorIdentityMatcher;
+    // Aborted by the community when it ends the exchange (see throwIfExchangeWasEnded). Optional for standalone callers.
+    abortSignal?: AbortSignal;
 }): Promise<ChallengeVerificationSuccess | ChallengeVerificationPending | ChallengeVerificationFailure> => {
     const identityMatcher = authorIdentityMatcher ?? authorIdentityMatcherForRequest({ community, request: challengeRequestMessage });
     // if community has no challenges, no need to send a challenge
@@ -470,13 +507,18 @@ const getPendingChallengesOrChallengeVerification = async ({
             challengeSuccess: true,
             pendingApprovalSuccess: false
         };
-    const challengeCount = community.settings.challenges.length;
+    // The list this exchange runs on, taken once. Every index below points into it, and an edit replaces
+    // community.settings rather than changing it, so this stays the list the exchange started with. An edit also ends
+    // the exchange (issue #656); read from the community again, an index would name another challenge's entry in the
+    // meantime.
+    const challengeSettings = community.settings.challenges;
+    const challengeCount = challengeSettings.length;
     const results: (Challenge | ChallengeResult | undefined)[] = new Array(challengeCount);
     const decided: boolean[] = new Array(challengeCount).fill(false);
 
     // Phase 0: load CommunityChallenge records for every index in parallel.
     const communityChallenges = await Promise.all(
-        community.settings.challenges.map(
+        challengeSettings.map(
             async (s, challengeIndex) =>
                 (
                     await getCommunityChallengeFromCommunityChallengeSettings({
@@ -492,10 +534,11 @@ const getPendingChallengesOrChallengeVerification = async ({
     // Phase 0b: load challenge files (factories) for every index in parallel — needed for getChallenge calls
     // in phases 2/3. Loading them upfront avoids re-importing during the dependency-ordered loop.
     const challengeFiles = await Promise.all(
-        community.settings.challenges.map(
+        challengeSettings.map(
             async (s, i) => (await loadChallengeFile({ communityChallengeSettings: s, challengeIndex: i, community })).challengeFile
         )
     );
+    throwIfExchangeWasEnded(abortSignal);
 
     // Phase 1: request-only excludes (parallel). Indexes excluded here never reach getChallenge.
     // An exclude that would have excused this author but for a domain identity the node could not verify
@@ -528,6 +571,7 @@ const getPendingChallengesOrChallengeVerification = async ({
             identityNameFailureByIndex[i] = excludeResult.nameFailure;
         })
     );
+    throwIfExchangeWasEnded(abortSignal);
 
     // Phase 2 + 3: dependency-ordered resolution with incremental cycle-break.
     // `deferred[i] = true` means index i was decided but its result is not yet known — it will be
@@ -563,11 +607,12 @@ const getPendingChallengesOrChallengeVerification = async ({
                 results[i] = (
                     await callGetChallenge({
                         challengeFile: challengeFiles[i],
-                        communityChallengeSettings: community.settings.challenges[i],
+                        communityChallengeSettings: challengeSettings[i],
                         challengeRequestMessage,
                         challengeIndex: i,
                         community,
-                        authorIdentityMatcher: identityMatcher
+                        authorIdentityMatcher: identityMatcher,
+                        abortSignal
                     })
                 ).challengeOrChallengeResult;
                 decided[i] = true;
@@ -603,11 +648,12 @@ const getPendingChallengesOrChallengeVerification = async ({
         results[firstUndecided] = (
             await callGetChallenge({
                 challengeFile: challengeFiles[firstUndecided],
-                communityChallengeSettings: community.settings.challenges[firstUndecided],
+                communityChallengeSettings: challengeSettings[firstUndecided],
                 challengeRequestMessage,
                 challengeIndex: firstUndecided,
                 community,
-                authorIdentityMatcher: identityMatcher
+                authorIdentityMatcher: identityMatcher,
+                abortSignal
             })
         ).challengeOrChallengeResult;
         decided[firstUndecided] = true;
@@ -675,6 +721,7 @@ const getPendingChallengesOrChallengeVerification = async ({
         deferredChallenges: deferredChallenges.length > 0 ? deferredChallenges : undefined,
         partialResults: results,
         communityChallenges,
+        challengeSettings,
         identityNameFailureByIndex
     };
 };
@@ -687,7 +734,9 @@ const getChallengeVerificationFromChallengeAnswers = async ({
     deferredChallenges,
     partialResults,
     communityChallenges,
-    authorIdentityMatcher
+    challengeSettings: challengeSettingsOfExchange,
+    authorIdentityMatcher,
+    abortSignal
 }: {
     pendingChallenges: PendingChallenge[];
     challengeAnswers: DecryptedChallengeAnswer["challengeAnswers"];
@@ -696,19 +745,26 @@ const getChallengeVerificationFromChallengeAnswers = async ({
     deferredChallenges?: DeferredChallenge[];
     partialResults?: (Challenge | ChallengeResult | undefined)[];
     communityChallenges?: CommunityChallenge[];
+    // The list getPendingChallengesOrChallengeVerification ran this exchange on, as it returned it. A standalone caller
+    // that leaves it out gets the community's current list.
+    challengeSettings?: CommunityChallengeSetting[];
     // See getPendingChallengesOrChallengeVerification: production passes the request-scoped matcher.
     authorIdentityMatcher?: AuthorIdentityMatcher;
+    // See getPendingChallengesOrChallengeVerification
+    abortSignal?: AbortSignal;
 }): Promise<ChallengeVerificationSuccess | ChallengeVerificationFailure> => {
-    if (!Array.isArray(community.settings?.challenges)) throw Error("community.settings?.challenges is not defined");
+    const challengeSettings = challengeSettingsOfExchange ?? community.settings?.challenges;
+    if (!Array.isArray(challengeSettings)) throw Error("community.settings?.challenges is not defined");
     const identityMatcher =
         authorIdentityMatcher ??
         (challengeRequestMessage
             ? authorIdentityMatcherForRequest({ community, request: challengeRequestMessage })
             : // No request to derive an author from, so nothing can refer to them.
               NO_OP_AUTHOR_IDENTITY_MATCHER);
-    const challengeCount = community.settings.challenges.length;
+    const challengeCount = challengeSettings.length;
 
     // Run verify() for every pending challenge in parallel.
+    throwIfExchangeWasEnded(abortSignal);
     const verifyChallengePromises: Promise<ChallengeResult>[] = [];
     for (const pendingChallenge of pendingChallenges) {
         const challengeAnswer: string | undefined = challengeAnswers[String(pendingChallenge.index)];
@@ -720,7 +776,8 @@ const getChallengeVerificationFromChallengeAnswers = async ({
                 : Promise.resolve(pendingChallenge.verify(challengeAnswer))
         );
     }
-    const challengeResultsWithPendingIndexes = await Promise.all(verifyChallengePromises);
+    const challengeResultsWithPendingIndexes = await untilExchangeIsEnded(Promise.all(verifyChallengePromises), abortSignal);
+    throwIfExchangeWasEnded(abortSignal);
     for (const i in challengeResultsWithPendingIndexes) {
         validateChallengeResult({
             challengeResult: challengeResultsWithPendingIndexes[Number(i)],
@@ -742,7 +799,7 @@ const getChallengeVerificationFromChallengeAnswers = async ({
     const loadedCommunityChallenges =
         communityChallenges ??
         (await Promise.all(
-            community.settings.challenges.map(
+            challengeSettings.map(
                 async (s, challengeIndex) =>
                     (
                         await getCommunityChallengeFromCommunityChallengeSettings({
@@ -773,7 +830,7 @@ const getChallengeVerificationFromChallengeAnswers = async ({
             if (!challengeFilesByIndex[i]) {
                 challengeFilesByIndex[i] = (
                     await loadChallengeFile({
-                        communityChallengeSettings: community.settings!.challenges![i],
+                        communityChallengeSettings: challengeSettings[i],
                         challengeIndex: i,
                         community
                     })
@@ -806,11 +863,12 @@ const getChallengeVerificationFromChallengeAnswers = async ({
                     results[i] = (
                         await callGetChallenge({
                             challengeFile: file,
-                            communityChallengeSettings: community.settings!.challenges![i],
+                            communityChallengeSettings: challengeSettings[i],
                             challengeRequestMessage,
                             challengeIndex: i,
                             community,
-                            authorIdentityMatcher: identityMatcher
+                            authorIdentityMatcher: identityMatcher,
+                            abortSignal
                         })
                     ).challengeOrChallengeResult;
                     decided[i] = true;
@@ -846,11 +904,12 @@ const getChallengeVerificationFromChallengeAnswers = async ({
             results[firstUndecided] = (
                 await callGetChallenge({
                     challengeFile: file,
-                    communityChallengeSettings: community.settings!.challenges![firstUndecided],
+                    communityChallengeSettings: challengeSettings[firstUndecided],
                     challengeRequestMessage,
                     challengeIndex: firstUndecided,
                     community,
-                    authorIdentityMatcher: identityMatcher
+                    authorIdentityMatcher: identityMatcher,
+                    abortSignal
                 })
             ).challengeOrChallengeResult;
             decided[firstUndecided] = true;
@@ -906,13 +965,18 @@ const getChallengeVerification = async ({
     challengeRequestMessage,
     community,
     getChallengeAnswers,
-    authorIdentityMatcher
+    authorIdentityMatcher,
+    abortSignal
 }: {
     challengeRequestMessage: DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
     community: LocalCommunity;
     getChallengeAnswers: GetChallengeAnswers;
     // See getPendingChallengesOrChallengeVerification: production passes the request-scoped matcher.
     authorIdentityMatcher?: AuthorIdentityMatcher;
+    // Aborted by the community to end this exchange before it is decided (an edit or a stop, issue #656). The call then
+    // rejects with the signal's reason at once, whatever it was waiting for: a challenge, the author's answer. Each
+    // challenge receives the signal too. Optional for standalone callers.
+    abortSignal?: AbortSignal;
 }): Promise<GetChallengeVerificationResult> => {
     if (!challengeRequestMessage) {
         throw Error(`getChallengeVerification invalid challengeRequestMessage argument '${challengeRequestMessage}'`);
@@ -925,12 +989,18 @@ const getChallengeVerification = async ({
     }
     if (!Array.isArray(community.settings?.challenges)) throw Error("community.settings?.challenges is not defined");
 
+    // the list this exchange runs on, see getPendingChallengesOrChallengeVerification
+    const challengeSettings = community.settings.challenges;
     const identityMatcher = authorIdentityMatcher ?? authorIdentityMatcherForRequest({ community, request: challengeRequestMessage });
-    const res = await getPendingChallengesOrChallengeVerification({
-        challengeRequestMessage,
-        community,
-        authorIdentityMatcher: identityMatcher
-    });
+    const res = await untilExchangeIsEnded(
+        getPendingChallengesOrChallengeVerification({
+            challengeRequestMessage,
+            community,
+            authorIdentityMatcher: identityMatcher,
+            abortSignal
+        }),
+        abortSignal
+    );
     let pendingApprovalSuccess = "pendingApprovalSuccess" in res ? res.pendingApprovalSuccess : false;
     // Captured before the challenge answer round-trip below, which builds a fresh aggregate and would
     // otherwise drop it. Applied at the end, and only to a failure. Issue #353.
@@ -940,8 +1010,13 @@ const getChallengeVerification = async ({
     // was able to verify without asking author for challenges
     let postAnswerAuthorIdentityMatcher: AuthorIdentityMatcher | undefined;
     if ("pendingChallenges" in res) {
-        const challengeAnswers = await getChallengeAnswers(
-            Object.fromEntries(res.pendingChallenges.map((challenge) => [String(challenge.index), omit(challenge, ["index", "verify"])]))
+        const challengeAnswers = await untilExchangeIsEnded(
+            getChallengeAnswers(
+                Object.fromEntries(
+                    res.pendingChallenges.map((challenge) => [String(challenge.index), omit(challenge, ["index", "verify"])])
+                )
+            ),
+            abortSignal
         );
         // The round-trip is what makes the identity verdict stale, so the round-trip is what invalidates it.
         // `identityMatcher` memoised its maxAge-0 resolve before the challenge went out, and the author had
@@ -949,16 +1024,21 @@ const getChallengeVerification = async ({
         // theirs. Everything downstream of this line uses the fresh one; everything before it keeps the
         // single resolve that issue #354 exists to preserve, since no wall-clock time passed there.
         postAnswerAuthorIdentityMatcher = authorIdentityMatcherForRequest({ community, request: challengeRequestMessage });
-        const verificationFromPending = await getChallengeVerificationFromChallengeAnswers({
-            pendingChallenges: res.pendingChallenges,
-            challengeAnswers,
-            community,
-            challengeRequestMessage,
-            deferredChallenges: res.deferredChallenges,
-            partialResults: res.partialResults,
-            communityChallenges: res.communityChallenges,
-            authorIdentityMatcher: postAnswerAuthorIdentityMatcher
-        });
+        const verificationFromPending = await untilExchangeIsEnded(
+            getChallengeVerificationFromChallengeAnswers({
+                pendingChallenges: res.pendingChallenges,
+                challengeAnswers,
+                community,
+                challengeRequestMessage,
+                deferredChallenges: res.deferredChallenges,
+                partialResults: res.partialResults,
+                communityChallenges: res.communityChallenges,
+                challengeSettings: res.challengeSettings,
+                authorIdentityMatcher: postAnswerAuthorIdentityMatcher,
+                abortSignal
+            }),
+            abortSignal
+        );
         if ("pendingApprovalSuccess" in verificationFromPending) {
             pendingApprovalSuccess = pendingApprovalSuccess || verificationFromPending.pendingApprovalSuccess;
             challengeVerification = omit(verificationFromPending, ["pendingApprovalSuccess"]);
@@ -991,8 +1071,10 @@ const getChallengeVerification = async ({
     if (challengeVerification.challengeSuccess === false && decisiveNameFailure)
         challengeVerification.aggregatedReason = decisiveNameFailure.reason;
 
+    // An exchange that was ended has no verdict to count
+    throwIfExchangeWasEnded(abortSignal);
     // store the publication result and author address in mem cache for rateLimit exclude challenge settings
-    addToRateLimiter(community.settings?.challenges, challengeRequestMessage, challengeVerification.challengeSuccess, community.address);
+    addToRateLimiter(challengeSettings, challengeRequestMessage, challengeVerification.challengeSuccess, community.address);
 
     // scenarios:
     // - all required challenges pass without pendingApproval flag -> publish normally

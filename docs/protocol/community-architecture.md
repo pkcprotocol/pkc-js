@@ -62,6 +62,17 @@ verified against the terminal/minter name (`ipnsHops.at(-1)`). See
 - **Challenge Processing**: Receives encrypted challenge requests from pubsub, processes them
 - **Page Generation**: Rebuilds sorted/paginated pages when comments change (`src/runtime/node/community/page-generator.ts`)
 
+### One operation at a time
+
+`start()`, `update()`, `stop()`, `edit()` and `delete()` of one `LocalCommunity` instance run one at a time, in the order they were called (`community._operations`, `src/runtime/node/community/operation-queue.ts`, issue #654). Each finds the instance as the one before left it, so two edits never validate against the same state, and a `stop()` never tears the community down under a `start()` or an `edit()` that is still running.
+
+- **What a call refuses, it refuses at once, before it queues.** `start()` throws `ERR_COMMUNITY_ALREADY_STARTED` while the instance is started, stopping or starting. `start()`, `update()` and `edit()` throw `ERR_COMMUNITY_IS_BEING_DELETED` while a `delete()` is running or waiting.
+- **A `stop()` also stops a `start()` that came in while it waited**, when it had something to stop: it takes another turn behind that start. A `"stopped"` listener calls `start()` during the teardown of the failed start a `stop()` was waiting for, and the caller of `stop()` asked for a stopped community. A `start()` called once the stop's own turn is running is a restart, and is not stopped.
+- **The queue is per instance.** An `edit()` or `delete()` called on another instance of a started community is forwarded to the started instance and takes its turn there. Two instances of the same stopped community are not ordered against each other.
+- **An operation that runs another one of its own instance calls the unqueued form** (`_startWithinOperation()`, `_stopWithinOperation()`, `_editWithinOperation()`): a rename stops and starts the community, a failed start stops it, `start()` edits in the default challenges, `delete()` stops the community. Queued, that call would wait for the operation that is making it. A listener that calls `start()` from a `"stopped"` statechange uses the public method and runs after the stop.
+- **The publish loop is not in the queue.** A cycle can take minutes on a large board, and an edit must not wait for it. An edit that lands during a cycle is carried by `_editsStoredNotApplied` and published by the next one.
+- **An accepted edit and a stop end the challenge exchanges that are still being decided.** See "Exchanges Ended By An Edit Or A Stop" in [challenge-flow.md](challenge-flow.md).
+
 ## The communities registry
 
 Which local communities a data path holds, and which PKC instance has started each, is kept in two tables of `${dataPath}/storage.db` (`src/runtime/node/community/communities-registry.ts`, issue #585). `pkc.communities`, the local-or-remote decision of `pkc.createCommunity`, `community.started` and the RPC server's lookups all read it. None of them lists `dataPath/communities`.

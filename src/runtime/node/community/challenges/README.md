@@ -80,7 +80,7 @@ ChallengeFile { // the result of the function exported by the challenge file
   getChallenge: GetChallengeFunction
 }
 GetChallengeFunction {
-  (args: {challengeRequestMessage: ChallengeRequestMessage, challengeIndex: number, challengeAnswer?: string, community: LocalCommunity, log: Logger}): Challenge | ChallengeResult // this challenge's settings are community.settings.challenges[challengeIndex], or the challengeSettings the factory received. challengeAnswer is this challenge's own pre-answer from challengeRequestMessage.challengeAnswers[challengeIndex], undefined if the author sent none
+  (args: {challengeRequestMessage: ChallengeRequestMessage, challengeIndex: number, challengeAnswer?: string, community: LocalCommunity, log: Logger, abortSignal?: AbortSignal}): Challenge | ChallengeResult // this challenge's settings are community.settings.challenges[challengeIndex], or the challengeSettings the factory received. challengeAnswer is this challenge's own pre-answer from challengeRequestMessage.challengeAnswers[challengeIndex], undefined if the author sent none. abortSignal is aborted when the community ends the exchange before it is decided (it was edited or stopped): pass it to slow work, what the challenge returns after that is discarded
 }
 Challenge { // if the result of a challenge can't be optained by getChallenge(), return a challenge
   challenge: string // e.g. '2 + 2'

@@ -164,7 +164,7 @@ is answered with the stored result and its cid instead of a duplicate error, onc
 
 ## Deciding who the author is
 
-`getChallenge({ challengeRequestMessage, challengeIndex, challengeAnswer, community, authorIdentityMatcher, log })`.
+`getChallenge({ challengeRequestMessage, challengeIndex, challengeAnswer, community, authorIdentityMatcher, log, abortSignal })`.
 
 `getChallenge` takes no `challengeSettings` argument of its own (issue #650). Take your entry from one of two places:
 
@@ -173,11 +173,34 @@ is answered with the stored result and its cid instead of a duplicate error, onc
     value the factory captured stays the entry this exchange started with. The built-in challenges do this:
     `getChallenge: (args) => getChallenge({ ...args, challengeSettings })`.
 -   **`community.settings.challenges[challengeIndex]`, read once before your first `await`.** `community` is the
-    live instance, and `getChallenge` is async: an edit that lands while it waits (an RPC call, a payment lookup)
-    can replace or reorder the list, and the same index then names another challenge's entry, options and secrets
-    included. Never index into it after an `await`.
+    live instance. When your `getChallenge` begins, its list is the one the exchange started with: an edit ends the
+    exchange, and core calls no challenge of an exchange that was ended (see the next section). While your
+    `getChallenge` waits (an RPC call, a payment lookup) an edit can still replace or reorder the list, and the same
+    index then names another challenge's entry, options and secrets included. Never index into it after an `await`.
 
 `validateChallengeSettings` has no such hazard: it is synchronous and its `community` is a frozen copy.
+
+## When the community is edited or stopped during an exchange
+
+A challenge exchange runs on the community it started on. The community ends every exchange it is still deciding (one
+whose challenges are running, or that is waiting for the author's answer) when:
+
+-   **An edit is accepted**, whatever it changes: a rename and an admin's CommunityEdit publication included. Each
+    author receives a failed challenge verification whose `reason` is `ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE`,
+    and can publish again. The new exchange runs on the edited community. An edit that is refused ends nothing.
+-   **The community is stopped or deleted.** The `reason` is `ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE`. `stop()`
+    waits for these verifications to go out before it leaves the challenge topic.
+
+An exchange that already has its verdict is not ended: its publication is stored and its verification is published.
+
+What this means for a challenge (issue #656):
+
+-   Core calls no further `getChallenge` or `verify` of an exchange that was ended, and discards what a call that was
+    already running returns or throws. Your challenge has to do nothing for that to hold.
+-   `abortSignal` is aborted at that moment, with the error as its `reason`. Pass it to slow work so that work stops
+    early: `await fetch(url, { signal: abortSignal })`. It is the exchange's signal, so a `verify` can use the one its
+    `getChallenge` received.
+-   A side effect your challenge already had (a payment taken, a quota counted) is not undone.
 
 `challengeAnswer` is this challenge's own pre-answer: the string the author put under key `String(challengeIndex)` in `challengeRequestMessage.challengeAnswers`, or `undefined` when they sent none for it. Read it instead of indexing `challengeAnswers` yourself. An author who pre-answers only some challenges sends no key for the others, so `undefined` means "ask the author" (return a `challenge`), not "wrong".
 

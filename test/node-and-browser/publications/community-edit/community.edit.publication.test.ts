@@ -14,7 +14,9 @@ type ChallengeRequestWithCommunityEdit = {
     communityEdit: Record<string, unknown>;
 };
 
-const communityAddress = signers[0].address;
+// The test server's community for CommunityEdit publications, which no other suite publishes to. An edit ends every
+// challenge exchange a community is still deciding (issue #656), so these edits must not land on a shared community.
+const communityAddress = signers[13].address;
 const roles = [
     { role: "owner", signer: signers[1] },
     { role: "admin", signer: signers[2] },
