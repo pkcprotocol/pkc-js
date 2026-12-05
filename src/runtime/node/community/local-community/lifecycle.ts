@@ -24,6 +24,7 @@ import { classifyDbFault, MAX_CONSECUTIVE_IO_ERRORS } from "./db-fault.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { syncPageSortsWithRegistry } from "./registry-sync.js";
 import { communityChallengePubsubTopic } from "./comment-updates.js";
+import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
 import { repinCommentUpdateIfNeeded, unpinStaleCids } from "./cleanup.js";
@@ -662,6 +663,12 @@ async function stopCommunity(community: LocalCommunity) {
 
     if (community.state === "started") {
         log("stop: Stopping running community", community.address);
+        // Nothing is left to decide the challenge exchanges that are still running, so each is failed with a
+        // verification that says the community was stopped (issue #656): its author would otherwise hear nothing and
+        // wait out their timeout. Waited for, and before the unsubscribe below, so the verifications go out while the
+        // community is still on its challenge topic. A verification that fails to publish is logged by its exchange's
+        // own handler and does not keep the community up.
+        await Promise.allSettled(endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE"));
         try {
             // Unsubscribe regardless of settings.disablePubsubChallengeExchange — the setting may have
             // been toggled on after we subscribed, and unsubscribing a topic we never joined is a no-op.

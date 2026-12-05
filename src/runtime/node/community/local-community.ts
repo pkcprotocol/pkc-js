@@ -94,6 +94,7 @@ import {
 } from "./local-community/lifecycle.js";
 import { edit as editCommunity, editWithinOperation as editCommunityWithinOperation } from "./local-community/editing.js";
 import { OperationQueue, type LocalCommunityOperationKind } from "./operation-queue.js";
+import type { ChallengeExchangeBeingDecided } from "./local-community/exchange-end.js";
 import {
     cancelExportEmbedded,
     cloneExportRecord,
@@ -132,6 +133,9 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // signature. A second request for the same signed publication (a client retry under a new
     // challengeRequestId, issue #228) waits on this promise instead of running its own exchange.
     _inFlightPublicationExchanges: Map<string, Promise<void>> = new Map();
+    // The challenge exchanges that are still being decided, by challengeRequestId. An edit or a stop of the community
+    // ends them (issue #656, see exchange-end.ts).
+    _challengeExchangesBeingDecided: Map<string, ChallengeExchangeBeingDecided> = new Map();
     // Tail of the per-alias-key chain of comment stores, keyed by pseudonymityAliasLockKey. A comment
     // whose alias would be shared (per-post, per-author) waits here until the previous store under the
     // same key has inserted its alias row, so the author's concurrent first publications resolve to

@@ -22,6 +22,7 @@ import type { LocalCommunity } from "../local-community.js";
 import { isDefaultChallengeStructure } from "./defaults.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { updateDbInternalState, updateInstancePropsWithStartedCommunityOrDb } from "./db-state.js";
+import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
 import { setResolvedPageSorts } from "./registry-sync.js";
 import { communityIdentityPublicKey } from "./identity.js";
 import { removeFileRetryingWhileBusy } from "../../util.js";
@@ -428,6 +429,9 @@ export async function editPropsOnStartedCommunity(
         log(
             `editPropsOnStartedCommunity: Attempting to edit community.address from ${oldAddress} to ${newAddress}. We will stop community first`
         );
+        // A rename is an edit, so the challenge exchanges it ends are told that, and not that the community was stopped.
+        // Waited for: the stop below takes down the subscription their failed verifications go out on.
+        await Promise.allSettled(endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE"));
         await community._stopWithinOperation(); // not stop(): it would wait in the queue for this very edit
         // Moved before anything else changes, so a failed move leaves the community as it was
         try {
@@ -486,6 +490,12 @@ export async function editPropsOnStartedCommunity(
             }
         }
         community._pendingEditProps.push({ ...parsedEditOptions, editId: uniqueEditId });
+        // The edit is accepted and stored, and its values are about to be put on the instance. Every challenge exchange
+        // that is still being decided ends here, with a failed verification that says why (issue #656): it started on
+        // the community as it was, and a challenge of it that resumes below would read a community that is changing
+        // under it. Whatever the edit changes: a challenge is handed the whole community. An edit that was refused
+        // never gets here, and the exchanges are not waited for, since the community stays up to tell their authors.
+        endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE");
     }
 
     try {
