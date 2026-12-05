@@ -121,6 +121,8 @@ const defaultMockResolverRecords = new Map<string, string>([
     ["migrating.bso", "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR"],
     // Resolves to signers[3] but record has name "plebbit.bso" — used by name mismatch rejection test
     ["wrong-name.bso", "12D3KooWNMYPSuNadceoKsJ6oUQcxGcfiAsHNpVTt1RQ1zSrKKpo"],
+    // Resolves to signers[14], the test server's named community for CommunityEdit publications (subForCommunityEditWithName)
+    ["community-edit.bso", "12D3KooWFqRzwRprSHGM7b3izHktZfzJ93FCL6cZX4ZyZPBymhzq"],
     // Resolves to signers[4] — used by resolver tests where client signs with signers[6] but server resolves to a different key
     ["testgibbreish.bso", "12D3KooWJrsheZoiATwG4Z6EJpNqo1v11wpHLcnMECqa4mneZiho"]
 ]);
@@ -492,6 +494,7 @@ type TestServerSubs = {
     subForLocked: LocalCommunity;
     subForPageSorts: LocalCommunity;
     subForCommunityEdit: LocalCommunity;
+    subForCommunityEditWithName: LocalCommunity;
 };
 
 // The name the keyword no-bump fixture is registered under on the test server's PKC (pkc.settings.pageSorts) and the
@@ -694,6 +697,24 @@ export async function startCommunities(props: {
     await subForCommunityEdit.start();
     await new Promise((resolve) => subForCommunityEdit.once("update", resolve));
 
+    // The same, for a test that publishes a CommunityEdit to a community by its name. Named as plebbit.bso is: started
+    // under its key, then renamed.
+    const subForCommunityEditWithName = (await createSubWithNoChallenge(
+        { signer: await pkc.createSigner(props.signers[14]) },
+        pkc
+    )) as LocalCommunity;
+    await subForCommunityEditWithName.edit({
+        roles: {
+            [props.signers[1].address]: { role: "owner" },
+            [props.signers[2].address]: { role: "admin" },
+            [props.signers[3].address]: { role: "moderator" }
+        }
+    });
+    await subForCommunityEditWithName.start();
+    await subForCommunityEditWithName.edit({ address: "community-edit.bso" });
+    assert.equal(subForCommunityEditWithName.address, "community-edit.bso");
+    await new Promise((resolve) => subForCommunityEditWithName.once("update", resolve));
+
     return {
         onlineSub: onlineSub,
         mathSub: mathSub,
@@ -708,7 +729,8 @@ export async function startCommunities(props: {
         subForEditContent: subForEditContent,
         subForLocked: subForLocked,
         subForPageSorts: subForPageSorts,
-        subForCommunityEdit: subForCommunityEdit
+        subForCommunityEdit: subForCommunityEdit,
+        subForCommunityEditWithName: subForCommunityEditWithName
     };
 }
 
