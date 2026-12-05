@@ -7,6 +7,8 @@
 // An operation that calls another one of the same instance from inside its own run must call that one's unqueued form:
 // queued, it would wait for the operation that is calling it.
 
+export type LocalCommunityOperationKind = "start" | "update" | "stop" | "edit" | "delete";
+
 export type OperationHandle = {
     // Stops has() from counting this operation, while it keeps its place in the queue. For a start() that has failed
     // and is tearing down: the start is over, so another one may be called, and it runs after the teardown.
