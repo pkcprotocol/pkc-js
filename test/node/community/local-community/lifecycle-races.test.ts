@@ -20,6 +20,7 @@ import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../../dist/node/pkc-error.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
+import type { ChallengeFileInput } from "../../../../dist/node/community/types.js";
 
 vi.mock("../../../../dist/node/runtime/node/util.js", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../../../dist/node/runtime/node/util.js")>()),
@@ -650,6 +651,247 @@ describeSkipIfRpc("edit() on a started community", () => {
         await expect(community.edit({})).resolves.to.equal(community);
         await expect(community.edit({ roles: undefined })).resolves.to.equal(community); // parsed to {}
         expect(community.state).to.equal("started");
+        await community.stop();
+    });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// One operation at a time per instance (issue #654): start(), update(), stop(), edit() and delete() run through one
+// queue, in the order they were called.
+
+const NO_PSEUDONYMITY = "test-no-pseudonymity";
+const noPseudonymityChallenge = (): ChallengeFileInput => ({
+    type: "text/plain",
+    description: "Refuses a community that aliases its authors.",
+    getChallenge: async () => ({ success: true }),
+    validateChallengeSettings: ({ community }) => {
+        if (community.features?.pseudonymityMode)
+            throw Error(`${NO_PSEUDONYMITY} cannot work with features.pseudonymityMode (${community.features.pseudonymityMode})`);
+    }
+});
+
+// Holds the next call that asks for the community's DB connection until it is released. For an edit() that is the step
+// before its write: it has validated by then and has stored nothing yet.
+function holdNextDbConnectionRequest(community: LocalCommunity): { held: Deferred; release: Deferred } {
+    const dbHandler = community._dbHandler;
+    const initDbIfNeeded = dbHandler.initDbIfNeeded.bind(dbHandler);
+    const held = deferred();
+    const release = deferred();
+    let holding = false;
+    dbHandler.initDbIfNeeded = async (...args) => {
+        if (!holding) {
+            holding = true;
+            held.resolve();
+            await release.promise;
+        }
+        return initDbIfNeeded(...args);
+    };
+    return { held, release };
+}
+
+// What the next start() of the community would load
+async function readStoredState(community: LocalCommunity) {
+    const dbHandler = community._dbHandler;
+    await dbHandler.initDbIfNeeded();
+    try {
+        return await community._getDbInternalState();
+    } finally {
+        if (community.state === "stopped") dbHandler.destoryConnection();
+    }
+}
+
+// Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
+describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () => {
+    for (const startFirst of [true, false])
+        it(`validates the second edit against what the first one leaves (${startFirst ? "started" : "stopped"} community)`, async () => {
+            const { pkc, community } = await createOfflineCommunity();
+            pkc.settings.challenges = { [NO_PSEUDONYMITY]: noPseudonymityChallenge };
+            if (startFirst) await community.start();
+
+            // Each edit is valid on the community as it is, and they are not valid together: the challenge refuses a
+            // community that aliases its authors. Both used to validate against the same state and both were stored.
+            const { held, release } = holdNextDbConnectionRequest(community);
+            const addChallenge = community.edit({ settings: { ...community.settings, challenges: [{ name: NO_PSEUDONYMITY }] } });
+            await held.promise;
+            const enablePseudonymity = community.edit({ features: { pseudonymityMode: "per-post" } });
+            // room for an edit that does not wait for the first one to validate and store itself
+            await Promise.race([enablePseudonymity.catch(() => {}), sleep(500)]);
+            release.resolve();
+            const [addResult, enableResult] = await Promise.allSettled([addChallenge, enablePseudonymity]);
+
+            expect(addResult.status).to.equal("fulfilled");
+            expect(enableResult.status).to.equal("rejected");
+            expect(((enableResult as PromiseRejectedResult).reason as PKCError).code).to.equal(
+                "ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES"
+            );
+            expect(community.settings?.challenges).to.deep.equal([{ name: NO_PSEUDONYMITY }]);
+            expect(community.features?.pseudonymityMode).to.equal(undefined);
+            const storedState = await readStoredState(community);
+            expect(storedState.settings?.challenges).to.deep.equal([{ name: NO_PSEUDONYMITY }]);
+            expect(storedState.features?.pseudonymityMode).to.equal(undefined);
+            if (startFirst) await community.stop();
+        });
+
+    it("are applied in the order they were called, on the instance and in the DB", async () => {
+        const { community } = await createOfflineCommunity();
+        await community.start();
+
+        // The first edit is held before its write. The later ones used to run past it, and the first one then wrote
+        // its title over theirs.
+        const { held, release } = holdNextDbConnectionRequest(community);
+        const first = community.edit({ title: "first" });
+        await held.promise;
+        const second = community.edit({ title: "second" });
+        const third = community.edit({ title: "third" });
+        await Promise.race([Promise.all([second, third]), sleep(500)]);
+        release.resolve();
+        await Promise.all([first, second, third]);
+
+        expect(community.title).to.equal("third");
+        expect((await readStoredState(community)).title).to.equal("third");
+        await community.stop();
+    });
+
+    it("an edit that is refused does not hold up the one called after it", async () => {
+        const { community } = await createOfflineCommunity();
+        await community.start();
+        const refused = community.edit({ title: 5 as unknown as string });
+        const accepted = community.edit({ title: "accepted" });
+        await expect(refused).rejects.toMatchObject({ code: "ERR_INVALID_COMMUNITY_EDIT_OPTIONS_SCHEMA" });
+        await expect(accepted).resolves.to.equal(community);
+        expect(community.title).to.equal("accepted");
+        await community.stop();
+    });
+
+    it("an edit made through another instance takes its place in the started instance's order", async () => {
+        const { pkc, community } = await createOfflineCommunity();
+        await community.start();
+        const otherInstance = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
+        expect(otherInstance.state).to.equal("stopped");
+
+        const { held, release } = holdNextDbConnectionRequest(community);
+        const first = community.edit({ title: "first" });
+        await held.promise;
+        const forwarded = otherInstance.edit({ title: "forwarded" });
+        const last = community.edit({ title: "last" });
+        await Promise.race([Promise.all([forwarded, last]), sleep(500)]);
+        release.resolve();
+        await Promise.all([first, forwarded, last]);
+
+        expect(community.title).to.equal("last");
+        expect((await readStoredState(community)).title).to.equal("last");
+        await community.stop();
+    });
+});
+
+// Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
+describeSkipIfRpc("stop() behind an edit() that is still running (issue #654)", () => {
+    it("waits for the whole edit, not only for its write", async () => {
+        const { community } = await createOfflineCommunity();
+        await community.start();
+        const title = `edited ${uuidV4()}`;
+
+        // Hold edit() once it has stored the edit, before it puts it on the instance. A stop() called then used to wait
+        // for the write only: it tore the community down under the edit that was still running.
+        const applyEdit = community.initInternalCommunityBeforeFirstUpdateNoMerge.bind(community);
+        const editStored = deferred();
+        const releaseEdit = deferred();
+        let editHeld = false;
+        community.initInternalCommunityBeforeFirstUpdateNoMerge = async (...args) => {
+            if (!editHeld) {
+                editHeld = true;
+                editStored.resolve();
+                await releaseEdit.promise;
+            }
+            return applyEdit(...args);
+        };
+
+        const editPromise = community.edit({ title });
+        await editStored.promise;
+        let stopSettled = false;
+        const stopPromise = community.stop().then(() => {
+            stopSettled = true;
+        });
+        await Promise.race([stopPromise, sleep(500)]); // room for a stop() that does not wait for the edit
+        expect(stopSettled).to.equal(false);
+        expect(community.state).to.equal("started");
+        releaseEdit.resolve();
+        await expect(editPromise).resolves.to.equal(community);
+        await stopPromise;
+
+        expect(community.state).to.equal("stopped");
+        expect(community.title).to.equal(title);
+        expect((await readStoredState(community)).title).to.equal(title);
+    });
+});
+
+// Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
+describeSkipIfRpc("operations called while a delete() is running or waiting (issue #654)", () => {
+    for (const startFirst of [true, false])
+        it(`edit(), update() and start() are refused (${startFirst ? "started" : "stopped"} community)`, async () => {
+            const { community } = await createOfflineCommunity();
+            if (startFirst) await community.start();
+
+            const deletePromise = community.delete();
+            // an edit that ran next to the delete, or after it, worked on a DB that was being moved away
+            await expect(community.edit({ title: "edited while being deleted" })).rejects.toMatchObject({
+                code: "ERR_COMMUNITY_IS_BEING_DELETED"
+            });
+            await expect(community.update()).rejects.toMatchObject({ code: "ERR_COMMUNITY_IS_BEING_DELETED" });
+            await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_IS_BEING_DELETED" });
+            await expect(community.stop()).resolves.to.equal(undefined); // allowed: there is nothing left to stop
+            await deletePromise;
+            expect(community.state).to.equal("stopped");
+        });
+});
+
+// Each of these calls another operation of the same instance from inside one that is running. Such a call does not go
+// through the queue: it would wait there for the operation that is calling it.
+// Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
+describeSkipIfRpc("an operation that runs another one of the same instance (issue #654)", () => {
+    it("start() that edits the community to install its default challenges resolves", async () => {
+        const { community } = await createOfflineCommunity();
+        // not what the community has stored, so start() edits it in
+        community._defaultCommunityChallenges = [];
+        await community.start();
+        expect(community.state).to.equal("started");
+        expect(community.settings?.challenges).to.deep.equal([]);
+        await community.stop();
+    });
+
+    it("delete() of a started community, which stops it first, resolves", async () => {
+        const { community, subscribedTopics, isStartLocked } = await createOfflineCommunity();
+        const challengeTopic = communityChallengePubsubTopic(community);
+        await community.start();
+        await community.delete();
+        expect(community.state).to.equal("stopped");
+        expect(subscribedTopics()).to.not.include(challengeTopic);
+        expect(await isStartLocked()).to.equal(false);
+    });
+
+    it("delete() called on another instance of a started community stops and deletes the started one", async () => {
+        const { pkc, community } = await createOfflineCommunity();
+        await community.start();
+        const otherInstance = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
+        await otherInstance.delete();
+        expect(community.state).to.equal("stopped");
+        expect(otherInstance.state).to.equal("stopped");
+    });
+
+    it("a start() that a 'stopped' listener calls runs once the stop() is done", async () => {
+        const { community, isStartLocked } = await createOfflineCommunity();
+        await community.start();
+        const countUnlocks = countStartUnlocks(community);
+        let restart: Promise<void> | undefined;
+        community.on("statechange", (state) => {
+            if (state === "stopped" && !restart) restart = community.start();
+        });
+        await community.stop();
+        expect(restart).to.not.equal(undefined);
+        await restart;
+        expect(community.state).to.equal("started");
+        expect(await isStartLocked()).to.equal(true);
+        expect(countUnlocks()).to.equal(1); // the stop's teardown, and no other
         await community.stop();
     });
 });
