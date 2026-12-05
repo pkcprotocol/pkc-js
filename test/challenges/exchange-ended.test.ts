@@ -316,6 +316,37 @@ describe("a challenge exchange that the community ends (issue #656)", () => {
         expect(listeners).to.equal(0);
     });
 
+    it("an edit that replaces settings.challenges while the author answers does not change which deferred challenge runs", async () => {
+        // Case B of issue #656, without a signal (a standalone caller, whose exchange nothing ends). The second challenge
+        // is deferred until the first is answered. The list used to be read again after the answer, so with an entry put
+        // in front of the others, index 1 named the first challenge and that one ran in place of the deferred one.
+        const ran: string[] = [];
+        const community = fakeCommunity([{ name: "first" }, { name: "probe", exclude: [{ challenges: [0] }] }], {
+            first: async (): Promise<ChallengeInput> => {
+                ran.push("first");
+                return { challenge: "say the word", type: "text/plain", verify: async () => ({ success: false, error: "wrong" }) };
+            },
+            probe: async () => {
+                ran.push("probe");
+                return { success: true };
+            },
+            inserted: async () => {
+                ran.push("inserted");
+                return { success: true };
+            }
+        });
+        await getChallengeVerification({
+            challengeRequestMessage: request,
+            community,
+            getChallengeAnswers: async () => {
+                // what an owner's edit does while the author is answering
+                community.settings = { ...community.settings, challenges: [{ name: "inserted" }, ...community.settings!.challenges!] };
+                return { "0": "not the word" };
+            }
+        });
+        expect(ran).to.deep.equal(["first", "probe"]);
+    });
+
     it("an edit that replaces settings.challenges while a challenge runs does not change which entry the next one gets", async () => {
         // Without a signal nothing ends the exchange (a standalone caller), and it still runs on the list it started with
         const entered = deferred();
