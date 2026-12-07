@@ -242,7 +242,7 @@ describe(`large board publish e2e (issue #386): ${POSTS} posts, ${MIN_REPLIES}-$
                         elapsedMs: Math.round(performance.now() - deleteStart),
                         heapUsedMB: Math.round(usage.heapUsed / MB),
                         rssMB: Math.round(usage.rss / MB),
-                        cidsToUnPin: community._cidsToUnPin.size
+                        cidsQueuedForUnpin: community._dbHandler.countCidsQueuedForUnpin()
                     });
                 }, 15_000);
                 try {

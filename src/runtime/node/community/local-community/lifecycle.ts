@@ -742,6 +742,8 @@ async function stopCommunity(community: LocalCommunity, exchangeEndReason: Chall
             try {
                 // Bypass the unpin grace period: this is the process's last chance to unpin, and a
                 // community that never starts again would otherwise leak its queued pins forever.
+                // The loop has ended, so a pin it made and never named in a stored row or record is left for good
+                community._dbHandler.queuePinsLeftUnreferenced();
                 await unpinStaleCids(community, { bypassGracePeriod: true });
             } catch (e) {
                 log.error("stop: Failed to unpin stale cids and remove mfs paths before stopping", e);
@@ -857,25 +859,18 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
     // heap out before a single comment was unpinned (issue #389). The walk stays only for a board whose
     // internal state predates the recorded list.
     const lastPosts = community.raw?.communityIpfs?.posts;
-    if (community._postsAllPageCids) {
-        for (const cid of Object.values(community._postsAllPageCids).flat()) community._cidsToUnPin.add(cid);
-        for (const cid of Object.values(lastPosts?.pageCids ?? {})) community._cidsToUnPin.add(cid);
-    } else if (lastPosts) {
-        try {
-            await community._addOldPageCidsToCidsToUnpin(lastPosts, undefined);
-        } catch (e) {
-            log.error("delete: Failed to add old page cids from community.posts to be unpinned", e);
-        }
-    }
-    if (community.ipnsPubsubTopicRoutingCid) community._cidsToUnPin.add(community.ipnsPubsubTopicRoutingCid);
+    const cidsOfTheRecord: string[] = [];
+    if (community._postsAllPageCids)
+        cidsOfTheRecord.push(...Object.values(community._postsAllPageCids).flat(), ...Object.values(lastPosts?.pageCids ?? {}));
+    if (community.ipnsPubsubTopicRoutingCid) cidsOfTheRecord.push(community.ipnsPubsubTopicRoutingCid);
     // pubsubTopicRoutingCid only reflects the topic of the last published record, so derive the
     // configured topic's block too: a community whose exchange is disabled (issue #229), or whose topic
     // changed after the last publish, still has that block pinned from when it was being provided.
     const configuredChallengeTopic = communityChallengePubsubTopic(community);
-    if (configuredChallengeTopic) community._cidsToUnPin.add(pubsubTopicToDhtKey(configuredChallengeTopic));
-    if (community.pubsubTopicRoutingCid) community._cidsToUnPin.add(community.pubsubTopicRoutingCid);
-    if (community.updateCid) community._cidsToUnPin.add(community.updateCid);
-    if (community.statsCid) community._cidsToUnPin.add(community.statsCid);
+    if (configuredChallengeTopic) cidsOfTheRecord.push(pubsubTopicToDhtKey(configuredChallengeTopic));
+    if (community.pubsubTopicRoutingCid) cidsOfTheRecord.push(community.pubsubTopicRoutingCid);
+    if (community.updateCid) cidsOfTheRecord.push(community.updateCid);
+    if (community.statsCid) cidsOfTheRecord.push(community.statsCid);
 
     // Every comment and every reply page of the board, unpinned one slice at a time. The grace period is
     // bypassed throughout: the community is being deleted, nothing will ever run a later unpin pass for
@@ -885,11 +880,17 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
     try {
         await community.initDbHandlerIfNeeded();
         await community._dbHandler.initDbIfNeeded();
-        for (const slice of community._dbHandler.iterateCommentCidsAndTheirPageCids(DELETE_UNPIN_SLICE_SIZE)) {
-            for (const comment of slice) {
-                community._cidsToUnPin.add(comment.cid);
-                for (const pageCid of comment.allPageCids) community._cidsToUnPin.add(pageCid);
+        community._dbHandler.queuePinsLeftUnreferenced(); // what a cycle pinned and never named goes with the rest
+        community._dbHandler.queueCidsForUnpin(cidsOfTheRecord);
+        if (!community._postsAllPageCids && lastPosts) {
+            try {
+                await community._addOldPageCidsToCidsToUnpin(lastPosts, undefined);
+            } catch (e) {
+                log.error("delete: Failed to add old page cids from community.posts to be unpinned", e);
             }
+        }
+        for (const slice of community._dbHandler.iterateCommentCidsAndTheirPageCids(DELETE_UNPIN_SLICE_SIZE)) {
+            community._dbHandler.queueCidsForUnpin(slice.flatMap((comment) => [comment.cid, ...comment.allPageCids]));
             await unpinStaleCids(community, { bypassGracePeriod: true });
         }
     } catch (e) {

@@ -5,7 +5,7 @@
 //
 // Each scenario runs a community whose every page goes to its own block (nothing fits the preload
 // budget), records every cid the node was asked to pin, stops the community, and then checks each
-// recorded cid that is still pinned against the stopped community's database.
+// recorded cid that is still pinned against what the stopped community's database names.
 
 import { beforeAll, beforeEach, afterAll, expect } from "vitest";
 import Database from "better-sqlite3";
@@ -80,40 +80,48 @@ async function isPinned(client: KuboClient, cid: string): Promise<boolean> {
     }
 }
 
-// Every cid the stopped community's database accounts for: its comments, the reply pages its
-// CommentUpdate rows name, everything its stored state names (the record, stats, posts pages, topic
-// blocks and the cids queued for unpin), and the rows of the unreferenced-pins table once it exists.
-function cidsTheDatabaseAccountsFor(pkc: PKCType, address: string): Set<string> {
+// Every cid the stopped community's database names: its comments, the reply pages its CommentUpdate rows
+// name, and everything its stored state names (the record, stats, posts pages, topic blocks).
+function cidsTheDatabaseNames(db: Database.Database): Set<string> {
+    const named = new Set<string>();
+    const collect = (text: string | null | undefined) => {
+        for (const match of (text ?? "").matchAll(CID_PATTERN)) named.add(match[0]);
+    };
+    for (const row of db.prepare("SELECT cid FROM comments").all() as { cid: string }[]) named.add(row.cid);
+    for (const row of db.prepare("SELECT replies FROM commentUpdates WHERE replies IS NOT NULL").all() as { replies: string }[])
+        collect(row.replies);
+    for (const row of db.prepare("SELECT value FROM keyv").all() as { value: string }[]) collect(row.value);
+    return named;
+}
+
+// stop() unpins what is waiting to be unpinned without the grace period, so a stopped community has nothing left
+// in its unreferenced-pins table: neither a cid waiting, nor a pin of a cycle that never stored what names it
+function unreferencedPinsLeftInDatabase(db: Database.Database): { cid: string; unpinAfter: number | null }[] {
+    const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unreferencedPins'").get();
+    return hasTable
+        ? (db.prepare("SELECT cid, unpinAfter FROM unreferencedPins").all() as { cid: string; unpinAfter: number | null }[])
+        : [];
+}
+
+async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address: string; pinned: Map<string, string> }) {
     const db = new Database(path.join(pkc.dataPath!, "communities", address), { readonly: true, fileMustExist: true });
+    let named: Set<string>;
+    let leftInTable: { cid: string; unpinAfter: number | null }[];
     try {
-        const accounted = new Set<string>();
-        const collect = (text: string | null | undefined) => {
-            for (const match of (text ?? "").matchAll(CID_PATTERN)) accounted.add(match[0]);
-        };
-        for (const row of db.prepare("SELECT cid FROM comments").all() as { cid: string }[]) accounted.add(row.cid);
-        for (const row of db.prepare("SELECT replies FROM commentUpdates WHERE replies IS NOT NULL").all() as { replies: string }[])
-            collect(row.replies);
-        for (const row of db.prepare("SELECT value FROM keyv").all() as { value: string }[]) collect(row.value);
-        const hasUnreferencedPins = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unreferencedPins'").get();
-        if (hasUnreferencedPins)
-            for (const row of db.prepare("SELECT cid FROM unreferencedPins").all() as { cid: string }[]) accounted.add(row.cid);
-        return accounted;
+        named = cidsTheDatabaseNames(db);
+        leftInTable = unreferencedPinsLeftInDatabase(db);
     } finally {
         db.close();
     }
-}
-
-async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address: string; pinned: Map<string, string> }): Promise<string[]> {
-    const accounted = cidsTheDatabaseAccountsFor(pkc, address);
     const client = kuboClientOf(pkc);
     const leaked: string[] = [];
     for (const [cid, content] of pinned) {
         // The two pubsub topic blocks a community provides are derived from its key, not stored: a fixed
         // pair per community that a later start pins again and delete() unpins, so not a leak while it exists
         if (content.startsWith("floodsub:")) continue;
-        if (!accounted.has(cid) && (await isPinned(client, cid))) leaked.push(`${cid} ${content}`);
+        if (!named.has(cid) && (await isPinned(client, cid))) leaked.push(`${cid} ${content}`);
     }
-    return leaked;
+    return { leaked, leftInTable };
 }
 
 async function startCommunityWithPagesInBlocks(pkc: PKCType, address?: string): Promise<LocalCommunity> {
@@ -162,11 +170,12 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     beforeEach(() => pinned.clear());
 
     const expectNoLeakedPins = async (address: string) => {
-        const leaked = await findLeakedPins({ pkc, address, pinned });
+        const { leaked, leftInTable } = await findLeakedPins({ pkc, address, pinned });
         expect(
             leaked.length,
-            `of ${pinned.size} pinned cids, these are still pinned and unknown to the database:\n${leaked.join("\n")}\n`
+            `of ${pinned.size} pinned cids, these are still pinned and named by nothing in the database:\n${leaked.join("\n")}\n`
         ).to.equal(0);
+        expect(leftInTable, "rows left in unreferencedPins after stop()").to.deep.equal([]);
     };
 
     it("after several generations of pages", async () => {

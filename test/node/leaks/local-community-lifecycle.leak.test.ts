@@ -147,11 +147,10 @@ describeSkipIfRpc("leak: LocalCommunity lifecycle", () => {
     });
 
     // An updating instance of a community that is started elsewhere in the process mirrors the started
-    // instance's internal state on every update, including its unpin queue. The started instance drains
-    // that queue (after the #305 grace period); the mirror only ever adds to its own copy.
-    // it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
-    // starts failing once the leak is fixed: remove the .fails then.
-    it.fails(`an updating mirror of a started community does not keep cids the started instance already unpinned`, async () => {
+    // instance's internal state on every update. That state used to carry the unpin queue: the started
+    // instance drained its own (after the #305 grace period) while the mirror only ever added to its copy
+    // (#516). The queue is a table of the community's database now (#671), so there is no copy to grow.
+    it(`an updating mirror of a started community holds no copy of the unpin queue`, async () => {
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
         const mirror = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
@@ -165,17 +164,14 @@ describeSkipIfRpc("leak: LocalCommunity lifecycle", () => {
                 await vote.stop();
                 await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.updatedAt! > updatedAtBefore });
             }
-            expect(mirror._cidsToUnPin.size).toBeGreaterThan(0); // the mirror did follow the queue
+            expect(community._dbHandler.countCidsQueuedForUnpin()).toBeGreaterThan(0); // the cycles did supersede cids
             await unpinStaleCids(community, { bypassGracePeriod: true });
-            const queuedOnStarted = community._cidsToUnPin.size;
             // One more record, so the mirror takes the started instance's state again
             const updatedAtBefore = community.updatedAt!;
             await community.edit({ description: "after the unpin" });
             await resolveWhenConditionIsTrue({ toUpdate: mirror, predicate: async () => mirror.updatedAt! > updatedAtBefore });
-            expect({ queuedOnStarted, mirrorHoldsNoMoreThanStarted: mirror._cidsToUnPin.size <= community._cidsToUnPin.size }).toEqual({
-                queuedOnStarted: 0,
-                mirrorHoldsNoMoreThanStarted: true
-            });
+            expect("_cidsToUnPin" in mirror, "the mirror keeps an unpin queue of its own").toBe(false);
+            expect(mirror.toJSONInternalAfterFirstUpdate()).not.toHaveProperty("_cidsToUnPin");
         } finally {
             await mirror.stop();
             await community.stop();

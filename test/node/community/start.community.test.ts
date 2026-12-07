@@ -439,10 +439,13 @@ describe(`Start lock`, async () => {
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
         await publishRandomPost({ communityAddress: community.address, pkc: pkc });
-        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community._cidsToUnPin.size > 0 });
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community._dbHandler.countCidsQueuedForUnpin() > 0
+        });
         await community.stop();
         const recreatedCommunity = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
-        expect(recreatedCommunity._cidsToUnPin.size).to.equal(0);
+        expect(recreatedCommunity._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
         expect(recreatedCommunity._mfsPathsToRemove.size).to.equal(0);
     });
 });

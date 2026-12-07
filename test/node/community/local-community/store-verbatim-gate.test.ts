@@ -81,7 +81,7 @@ describeSkipIfRpc("Issue #387: store-time verbatim gate", () => {
         const details = error.details as { cid: string; storedValidity: { valid: boolean } };
         expect(details.storedValidity.valid).toBe(false);
         // the IPFS add happened before the DB insert, so the orphaned block is queued for unpinning
-        expect(community._cidsToUnPin.has(details.cid)).toBe(true);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).toContain(details.cid);
     });
 
     it("rejects a comment whose content the row cannot keep (lone surrogate in a TEXT column)", async () => {

@@ -1,4 +1,5 @@
 import { hideClassPrivateProps, retryKuboIpfsAddAndProvide, timestamp } from "../../../util.js";
+import { calculateIpfsCid } from "../../../ipfs-cid.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import v8 from "node:v8";
 import { Buffer } from "buffer";
@@ -300,6 +301,7 @@ export class PageGenerator {
                     sortName,
                     pageNum: i
                 });
+            this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
             const addRes = await retryKuboIpfsAddAndProvide({
                 ipfsClient: ipfsClient._client,
                 log: this._log,
@@ -392,6 +394,9 @@ export class PageGenerator {
                 sortName,
                 pageNum
             });
+        // Before the pin: a cycle that fails or a process that dies before storing what names this page leaves the row
+        // behind, and the next cycle unpins it (issue #671)
+        this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
         const addRes = await retryKuboIpfsAddAndProvide({
             ipfsClient: this._community._clientsManager.getDefaultKuboRpcClient()._client,
             log: this._log,
@@ -813,7 +818,9 @@ export class PageGenerator {
         return { comment: commentIpfs, commentUpdate };
     }
 
-    async generateModQueuePages(): Promise<(CommunityIpfsType["modQueue"] & { combinedHashOfCids: string }) | undefined> {
+    async generateModQueuePages(): Promise<
+        (CommunityIpfsType["modQueue"] & { combinedHashOfCids: string; allPageCids: string[] }) | undefined
+    > {
         const firstPageSizeBytes = 1024 * 1024;
         const commentsPendingApproval = this._community._dbHandler.queryCommentsPendingApproval();
         if (commentsPendingApproval.length === 0) return undefined;
@@ -828,7 +835,7 @@ export class PageGenerator {
 
         const pages = await this.addQueuedCommentChunksToIpfs(chunkedQueuedComments, "pendingApproval");
 
-        return { pageCids: { pendingApproval: pages.cids[0] }, combinedHashOfCids };
+        return { pageCids: { pendingApproval: pages.cids[0] }, combinedHashOfCids, allPageCids: pages.cids };
     }
 
     // Reply pages of one comment. Flat sorts (flattened descendant subtree) are generated for post replies only:

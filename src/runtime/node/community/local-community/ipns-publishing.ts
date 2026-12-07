@@ -4,6 +4,7 @@ import * as cborg from "cborg";
 import { sha256 } from "js-sha256";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
+    calculateIpfsCidV0,
     getIpnsRecordInLocalKuboNode,
     removeBlocksFromKuboNode,
     retryKuboIpfsAddAndProvide,
@@ -31,7 +32,13 @@ import {
     updateCommentsThatNeedToBeUpdated,
     writePostUpdatesToMfs
 } from "./comment-updates.js";
-import { cleanUpIpfsRepoIfDue, purgeDisapprovedCommentsOlderThan, rmUnneededMfsPaths, unpinStaleCids } from "./cleanup.js";
+import {
+    cleanUpIpfsRepoIfDue,
+    purgeDisapprovedCommentsOlderThan,
+    rmUnneededMfsPaths,
+    unpinPinsLeftUnreferenced,
+    unpinStaleCids
+} from "./cleanup.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
@@ -135,10 +142,8 @@ export async function addOldPageCidsToCidsToUnpin(
             pages: curPages,
             clientManager: community._clientsManager
         });
-        allPageCidsUnderCurPages.forEach((cid) => {
-            community._cidsToUnPin.add(cid);
-            if (addToBlockRm) community._blocksToRm.push(cid);
-        });
+        community._dbHandler.queueCidsForUnpin(allPageCidsUnderCurPages);
+        if (addToBlockRm) community._blocksToRm.push(...allPageCidsUnderCurPages);
     } else if (curPages && newPages) {
         // need to find cids for both, and compare them and only keep ones in newPages
         const allPageCidsUnderCurPages = await iterateOverPageCidsToFindAllCids({
@@ -153,10 +158,8 @@ export async function addOldPageCidsToCidsToUnpin(
         // current pages but once under the new pages would otherwise be unpinned despite still being
         // referenced. Set semantics (v1) is what we want here — only unpin cids absent from newPages.
         const cidsToUnpin = difference(unique(allPageCidsUnderCurPages), allPageCidsUnderNewPages);
-        cidsToUnpin.forEach((cid) => {
-            community._cidsToUnPin.add(cid);
-            if (addToBlockRm) community._blocksToRm.push(cid);
-        });
+        community._dbHandler.queueCidsForUnpin(cidsToUnpin);
+        if (addToBlockRm) community._blocksToRm.push(...cidsToUnpin);
     }
 }
 
@@ -199,17 +202,19 @@ async function calculateNextCommunityRecord(
 
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
+    const statsContent = deterministicStringify(stats);
+    community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(statsContent)]);
     const statsCid = (
         await retryKuboIpfsAddAndProvide({
             ipfsClient: kuboRpcClient._client,
             log,
-            content: deterministicStringify(stats),
+            content: statsContent,
             addOptions: { pin: true },
             provideOptions: { recursive: true },
             provideInBackground: true
         })
     ).path;
-    if (community.statsCid && statsCid !== community.statsCid) community._cidsToUnPin.add(community.statsCid);
+    if (community.statsCid && statsCid !== community.statsCid) community._dbHandler.queueCidsForUnpin([community.statsCid]);
 
     const currentTimestamp = timestamp();
     const updatedAt =
@@ -269,9 +274,7 @@ async function calculateNextCommunityRecord(
     {
         const oldCids = new Set(community._postsAllPageCids ? Object.values(community._postsAllPageCids).flat() : []);
         const newCids = new Set(newPostsAllPageCids ? Object.values(newPostsAllPageCids).flat() : []);
-        for (const cid of oldCids) {
-            if (!newCids.has(cid)) community._cidsToUnPin.add(cid);
-        }
+        community._dbHandler.queueCidsForUnpin([...oldCids].filter((cid) => !newCids.has(cid)));
     }
     community._postsAllPageCids = newPostsAllPageCids;
 
@@ -362,6 +365,7 @@ async function publishCommunityRecordToIpns(
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
     const contentToPublish = deterministicStringify(newCommunityRecord);
+    community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(contentToPublish)]);
     const file = await retryKuboIpfsAddAndProvide({
         ipfsClient: kuboRpcClient._client,
         log,
@@ -398,7 +402,7 @@ async function publishCommunityRecordToIpns(
     // guarantee extends to it, and queueing it after unpinStaleCids would leave it to sit out the
     // issue #305 grace period pinned. The new record is already added, pinned and IPNS-published
     // at this point, so the old cid is safely superseded.
-    if (community.updateCid && community.updateCid !== file.path) community._cidsToUnPin.add(community.updateCid);
+    if (community.updateCid && community.updateCid !== file.path) community._dbHandler.queueCidsForUnpin([community.updateCid]);
     await unpinStaleCids(community, { cycleStartedAtMs });
     if (community._blocksToRm.length > 0) {
         const removedBlocks = await removeBlocksFromKuboNode({
@@ -468,7 +472,16 @@ async function publishCommunityRecordToIpns(
     );
 
     // built inside the write transaction, so it keeps an edit stored meanwhile (see updateDbInternalState)
-    await community._updateDbInternalState(() => community.toJSONInternalAfterFirstUpdate());
+    await community._updateDbInternalState(() => {
+        // What this cycle pinned for the record, named by the state stored in this same transaction (issue #671)
+        community._dbHandler.forgetPinsNowReferenced([
+            file.path,
+            ...(community.statsCid ? [community.statsCid] : []),
+            ...Object.values(community._postsAllPageCids ?? {}).flat(),
+            ...(newModQueue?.allPageCids ?? [])
+        ]);
+        return community.toJSONInternalAfterFirstUpdate();
+    });
 
     community._changeStateEmitEventEmitStateChangeEvent({
         newStartedState: "succeeded",
@@ -582,6 +595,7 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         }
     };
     try {
+        await timed("unpinPinsLeftUnreferenced", () => unpinPinsLeftUnreferenced(community));
         await timed("listenToIncomingRequests", () => community._listenToIncomingRequests());
         await timed("providePubsubTopicRoutingCids", () => providePubsubTopicRoutingCidsIfNeeded(community));
         await timed("adjustPostUpdatesBuckets", () => adjustPostUpdatesBucketsIfNeeded(community));

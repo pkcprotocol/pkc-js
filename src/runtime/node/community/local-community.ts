@@ -167,7 +167,6 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // A field rather than the bare constant so tests can shorten it.
     _slowGetChallengeWarningMs: number = SLOW_GET_CHALLENGE_WARNING_MS;
 
-    _cidsToUnPin: Set<string> = new Set<string>();
     _mfsPathsToRemove: Set<string> = new Set<string>();
     // The cid MFS held for each postUpdates bucket the last time this process wrote to it or removed from it,
     // by bucket. The record build stats every bucket anyway, and a different cid means somebody else changed it.
@@ -306,7 +305,6 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
             updateCid: rpcJson.runtimeFields.updateCid,
             signer: pick(this.signer, ["privateKey", "type", "address", "shortAddress", "publicKey"]),
             _internalStateUpdateId: this._internalStateUpdateId,
-            _cidsToUnPin: [...this._cidsToUnPin],
             _mfsPathsToRemove: [...this._mfsPathsToRemove],
             _pendingEditProps: this._pendingEditProps,
             // rpcJson.community is the published record, which omits pubsubTopic entirely while

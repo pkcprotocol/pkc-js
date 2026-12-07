@@ -148,15 +148,8 @@ export async function calculateNewCommentUpdate(opts: {
     const allPageCids =
         generatedRepliesPages && !("singlePreloadedPage" in generatedRepliesPages) ? generatedRepliesPages.allPageCids : undefined;
 
-    // Unpin old page CIDs that are no longer in the new generation
-    {
-        const oldDbReplies = storedCommentUpdate?.replies as Record<string, DbRepliesSortEntry> | undefined;
-        const oldCids = new Set(oldDbReplies ? Object.values(oldDbReplies).flatMap((sort) => sort?.allPageCids ?? []) : []);
-        const newCids = new Set(allPageCids ? Object.values(allPageCids).flat() : []);
-        for (const cid of oldCids) {
-            if (!newCids.has(cid)) community._cidsToUnPin.add(cid);
-        }
-    }
+    // The reply pages this generation supersedes are queued for unpin where the row naming them is replaced
+    // (DbHandler.upsertCommentUpdates), not here: this cycle can still fail before it stores the row (issue #671)
 
     const newCommentUpdate: CommentUpdateType = {
         ...commentUpdatePriorToSigning,
