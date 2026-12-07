@@ -275,7 +275,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         "comment-update-ipfs": 2 * 60 * 1000, // 2 min
         "page-ipfs": 30 * 1000, // 30s for pages
         "generic-ipfs": 30 * 1000, // 30s generic ipfs
-        "resolve-author-name": 60 * 1000 // 1 min, for resolving author name domains (e.g. .eth, .bso)
+        "resolve-author-name": 60 * 1000 // 1 min, for resolving author name domains (e.g. .bso)
     }; // timeout in ms for each load type when we're loading from kubo/helia/gateway
 
     constructor(options: InputPKCOptions) {

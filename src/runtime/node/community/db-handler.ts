@@ -583,7 +583,7 @@ export class DbHandler {
                 aliasPrivateKey TEXT NOT NULL,
                 originalAuthorPublicKey TEXT NOT NULL,
                 originalAuthorSignerAddress TEXT NULLABLE, -- derived from originalAuthorPublicKey at insert, so an author's aliases are an indexed lookup (issue #351)
-                originalAuthorName TEXT NULLABLE, -- the original author's name (e.g., user.eth) if they used one
+                originalAuthorName TEXT NULLABLE, -- the original author's name (e.g., user.bso) if they used one
                 mode TEXT NOT NULL CHECK(mode IN ('per-post', 'per-reply', 'per-author')),
                 insertedAt INTEGER NOT NULL
             )

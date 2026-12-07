@@ -199,7 +199,7 @@ export class RpcLocalCommunity extends RpcRemoteCommunity {
     initRpcInternalCommunityAfterFirstUpdateNoMerge(newProps: RpcInternalCommunityRecordAfterFirstUpdateType) {
         this._replayAnchorIntoIpnsHops(newProps.localCommunity);
         super.initCommunityIpfsPropsNoMerge(newProps.community);
-        // Apply address from localCommunity — may differ from community record's name (e.g. .bso/.eth before ENS propagation)
+        // Apply address from localCommunity: it may differ from the community record's name (e.g. after a rename, before a record with the new name is published)
         if (newProps.localCommunity.address) this.setAddress(newProps.localCommunity.address);
 
         this.signer = newProps.localCommunity.signer;

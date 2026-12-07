@@ -514,7 +514,7 @@ export const CommunityEditOptionsSchema = CommunityIpfsSchema.pick({
     suggested: true
 })
     .extend({
-        address: CommunityAddressSchema.optional(), // backward compat for community.edit({ address: "domain.eth" })
+        address: CommunityAddressSchema.optional(), // backward compat for community.edit({ address: "domain.bso" })
         settings: CommunitySettingsSchema.optional(),
         roles: CommunityRolesToEditSchema.optional()
     })

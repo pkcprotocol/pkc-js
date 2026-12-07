@@ -230,7 +230,7 @@ use `authorIdentityMatcher` rather than comparing strings against `author.addres
 matcher, anyone can set `author.name` to a domain they do not own and match a list keyed on it (issue #267).
 
 ```typescript
-const outcome = await authorIdentityMatcher.matchesAnyIdentity(["mod.eth", "12D3Koo..."]);
+const outcome = await authorIdentityMatcher.matchesAnyIdentity(["mod.bso", "12D3Koo..."]);
 if (outcome.matched) {
     /* one of those really is this signer */
 }
