@@ -301,7 +301,9 @@ export class PageGenerator {
                     sortName,
                     pageNum: i
                 });
-            this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
+            // Not recorded as a pin about to be made, unlike a posts or replies page: the stored record names the
+            // first mod queue page only, so a later page left behind by a failed cycle could not be told from one the
+            // published queue still chains to, and unpinning that one is worse than keeping the other (issue #671)
             const addRes = await retryKuboIpfsAddAndProvide({
                 ipfsClient: ipfsClient._client,
                 log: this._log,
@@ -818,9 +820,7 @@ export class PageGenerator {
         return { comment: commentIpfs, commentUpdate };
     }
 
-    async generateModQueuePages(): Promise<
-        (CommunityIpfsType["modQueue"] & { combinedHashOfCids: string; allPageCids: string[] }) | undefined
-    > {
+    async generateModQueuePages(): Promise<(CommunityIpfsType["modQueue"] & { combinedHashOfCids: string }) | undefined> {
         const firstPageSizeBytes = 1024 * 1024;
         const commentsPendingApproval = this._community._dbHandler.queryCommentsPendingApproval();
         if (commentsPendingApproval.length === 0) return undefined;
@@ -835,7 +835,7 @@ export class PageGenerator {
 
         const pages = await this.addQueuedCommentChunksToIpfs(chunkedQueuedComments, "pendingApproval");
 
-        return { pageCids: { pendingApproval: pages.cids[0] }, combinedHashOfCids, allPageCids: pages.cids };
+        return { pageCids: { pendingApproval: pages.cids[0] }, combinedHashOfCids };
     }
 
     // Reply pages of one comment. Flat sorts (flattened descendant subtree) are generated for post replies only:

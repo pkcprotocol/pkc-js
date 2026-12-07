@@ -1332,8 +1332,38 @@ export class DbHandler {
 
     // The pins of a cycle that did not get to store what names them: every row still without a time when the next
     // cycle starts. Never published, so no reader holds them and they are due at once. Returns how many there were.
+    // A page serializes to the same cid whenever its content is the same, so a cycle that failed can have recorded a
+    // cid a stored row or record already names. Those are checked against everything stored and forgotten instead:
+    // unpinning one would take a page the community is publishing away from its readers. The check reads every
+    // CommentUpdate row, which is why it runs only when a cycle did leave something behind.
     queuePinsLeftUnreferenced(): number {
-        return this._prepareCached(`UPDATE ${UNREFERENCED_PINS_TABLE} SET unpinAfter = 0 WHERE unpinAfter IS NULL`).run().changes;
+        return this.runInWriteTransaction(() => {
+            const left = new Set(
+                (this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NULL`).all() as { cid: string }[]).map(
+                    (row) => row.cid
+                )
+            );
+            if (left.size === 0) return 0;
+            const named: string[] = [];
+            const noteIfLeft = (cid: unknown) => {
+                if (typeof cid === "string" && left.delete(cid)) named.push(cid);
+            };
+            for (const row of this._db
+                .prepare(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE replies IS NOT NULL`)
+                .iterate() as Iterable<{ replies: string }>)
+                for (const cid of pageCidsOfStoredPages(row.replies)) noteIfLeft(cid);
+            const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+            const state = this.keyvHas(stateKey)
+                ? this.keyvGet<{ updateCid?: unknown; statsCid?: unknown; posts?: unknown }>(stateKey)
+                : undefined;
+            if (state) {
+                noteIfLeft(state.updateCid);
+                noteIfLeft(state.statsCid);
+                for (const cid of pageCidsOfStoredPages(state.posts)) noteIfLeft(cid);
+            }
+            this.forgetPinsNowReferenced(named);
+            return this._prepareCached(`UPDATE ${UNREFERENCED_PINS_TABLE} SET unpinAfter = 0 WHERE unpinAfter IS NULL`).run().changes;
+        });
     }
 
     // The queued cids whose time has passed, or every queued cid when no time is given
@@ -1535,6 +1565,17 @@ export class DbHandler {
 
         const commentsOrderedByASC = this._db.prepare(`SELECT * FROM ${TABLES.COMMENTS} ORDER BY rowid ASC`).all() as CommentsTableRow[];
         const alreadyPurgedCids = new Set<string>();
+        // A purged comment, and every comment purged with it, leaves the pin on its CommentIpfs behind. Its rows are
+        // gone, so the queue written here is the only record of it left: without it the pin stayed for good, as it
+        // did for 4,546 comments one node purged in a migration (issue #671). The reply pages were queued before the
+        // migration dropped commentUpdates. Unpinned, the blocks go at the node's next garbage collection.
+        const purgeAndQueueForUnpin = (cid: string) => {
+            const purged = this.purgeComment(cid);
+            for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+            this.queueCidsForUnpin(
+                purged.flatMap((p) => [p.commentTableRow.cid, ...pageCidsOfStoredPages(p.commentUpdateTableRow?.replies)])
+            );
+        };
 
         for (const rawCommentRecord of commentsOrderedByASC) {
             if (alreadyPurgedCids.has(rawCommentRecord.cid)) continue;
@@ -1544,8 +1585,7 @@ export class DbHandler {
                 commentRecord = this._parseCommentsTableRow(rawCommentRecord);
             } catch (error) {
                 if (error instanceof ZodError) {
-                    const purged = this.purgeComment(rawCommentRecord.cid);
-                    for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                    purgeAndQueueForUnpin(rawCommentRecord.cid);
                     continue;
                 }
                 throw error;
@@ -1558,8 +1598,7 @@ export class DbHandler {
                     `_purgeCommentsWithInvalidSchema: Comment (${commentRecord.cid}) in DB has an invalid schema, will be purged.`,
                     e
                 );
-                const purged = this.purgeComment(commentRecord.cid);
-                for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                purgeAndQueueForUnpin(commentRecord.cid);
                 continue;
             }
             const validRes = await verifyCommentIpfs({
@@ -1572,8 +1611,7 @@ export class DbHandler {
                 log.error(
                     `_purgeCommentsWithInvalidSchema: Comment ${commentRecord.cid} in DB has invalid signature due to ${validRes.reason}. Will be purged.`
                 );
-                const purged = this.purgeComment(commentRecord.cid);
-                for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                purgeAndQueueForUnpin(commentRecord.cid);
             }
         }
     }

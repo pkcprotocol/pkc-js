@@ -214,7 +214,6 @@ async function calculateNextCommunityRecord(
             provideInBackground: true
         })
     ).path;
-    if (community.statsCid && statsCid !== community.statsCid) community._dbHandler.queueCidsForUnpin([community.statsCid]);
 
     const currentTimestamp = timestamp();
     const updatedAt =
@@ -270,13 +269,9 @@ async function calculateNextCommunityRecord(
         await community._updateDbInternalState({ posts: undefined }); // make sure db resets posts as well
     }
 
-    // Unpin old posts page CIDs using direct allPageCids comparison (no IPFS fetches needed)
-    {
-        const oldCids = new Set(community._postsAllPageCids ? Object.values(community._postsAllPageCids).flat() : []);
-        const newCids = new Set(newPostsAllPageCids ? Object.values(newPostsAllPageCids).flat() : []);
-        community._dbHandler.queueCidsForUnpin([...oldCids].filter((cid) => !newCids.has(cid)));
-    }
-    community._postsAllPageCids = newPostsAllPageCids;
+    // The stats and posts pages this record supersedes are queued for unpin once it is published
+    // (publishCommunityRecordToIpns), not here: until then the published record still names them, and a cycle that
+    // fails before publishing would otherwise unpin pages readers are being pointed at (issue #671)
 
     if (newModQueue) {
         newIpns.modQueue = { pageCids: newModQueue.pageCids };
@@ -402,7 +397,17 @@ async function publishCommunityRecordToIpns(
     // guarantee extends to it, and queueing it after unpinStaleCids would leave it to sit out the
     // issue #305 grace period pinned. The new record is already added, pinned and IPNS-published
     // at this point, so the old cid is safely superseded.
-    if (community.updateCid && community.updateCid !== file.path) community._dbHandler.queueCidsForUnpin([community.updateCid]);
+    // The stats and the posts pages of the superseded record go with it. _postsAllPageCids still lists the pages of
+    // the record stored in the DB at this point, so this is also what a restarted community supersedes (issue #671).
+    const newPostsPageCids = new Set(Object.values(build.newPostsAllPageCids ?? {}).flat());
+    community._dbHandler.queueCidsForUnpin([
+        ...(community.updateCid && community.updateCid !== file.path ? [community.updateCid] : []),
+        ...(community.statsCid && community.statsCid !== newCommunityRecord.statsCid ? [community.statsCid] : []),
+        ...Object.values(community._postsAllPageCids ?? {})
+            .flat()
+            .filter((cid) => !newPostsPageCids.has(cid))
+    ]);
+    community._postsAllPageCids = build.newPostsAllPageCids;
     await unpinStaleCids(community, { cycleStartedAtMs });
     if (community._blocksToRm.length > 0) {
         const removedBlocks = await removeBlocksFromKuboNode({
@@ -477,8 +482,7 @@ async function publishCommunityRecordToIpns(
         community._dbHandler.forgetPinsNowReferenced([
             file.path,
             ...(community.statsCid ? [community.statsCid] : []),
-            ...Object.values(community._postsAllPageCids ?? {}).flat(),
-            ...(newModQueue?.allPageCids ?? [])
+            ...Object.values(community._postsAllPageCids ?? {}).flat()
         ]);
         return community.toJSONInternalAfterFirstUpdate();
     });

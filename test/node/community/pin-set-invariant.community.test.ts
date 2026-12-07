@@ -15,6 +15,7 @@ import {
     createSubWithNoChallenge,
     publishRandomPost,
     publishRandomReply,
+    publishVote,
     resolveWhenConditionIsTrue,
     waitTillPostInCommunityPages,
     waitTillReplyInParentPages
@@ -115,13 +116,17 @@ async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address:
     }
     const client = kuboClientOf(pkc);
     const leaked: string[] = [];
+    const namedButNotPinned: string[] = [];
     for (const [cid, content] of pinned) {
         // The two pubsub topic blocks a community provides are derived from its key, not stored: a fixed
         // pair per community that a later start pins again and delete() unpins, so not a leak while it exists
         if (content.startsWith("floodsub:")) continue;
-        if (!named.has(cid) && (await isPinned(client, cid))) leaked.push(`${cid} ${content}`);
+        const stillPinned = await isPinned(client, cid);
+        if (!named.has(cid) && stillPinned) leaked.push(`${cid} ${content}`);
+        // The other direction: unpinning what the database names takes it away from readers at the next GC
+        if (named.has(cid) && !stillPinned) namedButNotPinned.push(`${cid} ${content}`);
     }
-    return { leaked, leftInTable };
+    return { leaked, leftInTable, namedButNotPinned };
 }
 
 async function startCommunityWithPagesInBlocks(pkc: PKCType, address?: string): Promise<LocalCommunity> {
@@ -170,7 +175,11 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     beforeEach(() => pinned.clear());
 
     const expectNoLeakedPins = async (address: string) => {
-        const { leaked, leftInTable } = await findLeakedPins({ pkc, address, pinned });
+        const { leaked, leftInTable, namedButNotPinned } = await findLeakedPins({ pkc, address, pinned });
+        expect(
+            namedButNotPinned.length,
+            `the database names these cids and they are not pinned anymore:\n${namedButNotPinned.join("\n")}\n`
+        ).to.equal(0);
         expect(
             leaked.length,
             `of ${pinned.size} pinned cids, these are still pinned and named by nothing in the database:\n${leaked.join("\n")}\n`
@@ -219,6 +228,73 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
 
         await community.stop();
         await expectNoLeakedPins(community.address);
+    });
+
+    // A page serializes to the same cid whenever its content is the same. Here the post is recalculated (a vote)
+    // while its replies are not, so the cycle generates the post's reply page again, byte for byte the one the
+    // stored row names. The cycle then fails, and what it pinned must not be mistaken for a pin nothing names.
+    it("after a failed cycle that generated a page identical to one a stored row names", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(community, pkc);
+
+        const dbHandler = community._dbHandler;
+        const upsertCommentUpdates = dbHandler.upsertCommentUpdates.bind(dbHandler);
+        let failedCycles = 0;
+        dbHandler.upsertCommentUpdates = (...args: Parameters<typeof upsertCommentUpdates>) => {
+            if (args[0].some((row) => row.cid === post.cid)) {
+                failedCycles++;
+                throw Error("pin-set invariant test: refusing to store the CommentUpdate row of the post");
+            }
+            return upsertCommentUpdates(...args);
+        };
+        community.on("error", () => {});
+
+        const vote = await publishVote({ commentCid: post.cid!, communityAddress: community.address, vote: 1, pkc });
+        await vote.stop();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => failedCycles > 0, eventName: "error" });
+
+        await community.stop();
+        await expectNoLeakedPins(community.address);
+    });
+
+    // A migration verifies every stored comment and purges the ones the current rules refuse. The cids it purged
+    // were queued for unpin in the memory of the instance that migrated, so a process that stopped before that
+    // instance published lost the queue: one production node kept the pins of 4,546 comments purged that way.
+    it("after a migration purged a comment and the process stopped before the community published", async () => {
+        const firstRun = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(firstRun, pkc);
+        const doomed = await publishRandomPost({ communityAddress: firstRun.address, pkc });
+        await waitTillPostInCommunityPages(doomed as never, pkc);
+        await firstRun.stop();
+
+        const db = new Database(path.join(pkc.dataPath!, "communities", firstRun.address));
+        // a signature the current rules refuse, on an older version: the next migration purges the comment
+        const { signature } = db.prepare("SELECT signature FROM comments WHERE cid = ?").get(doomed.cid) as { signature: string };
+        const forged = JSON.parse(signature) as { signature: string };
+        forged.signature = forged.signature.split("").reverse().join("");
+        db.prepare("UPDATE comments SET signature = ? WHERE cid = ?").run(JSON.stringify(forged), doomed.cid);
+        db.pragma(`user_version = ${env.DB_VERSION - 1}`);
+        db.close();
+
+        // The instance that migrates never starts, and what it holds in memory is gone with it
+        const migrating = (await pkc.createCommunity({ address: firstRun.address })) as LocalCommunity;
+        await migrating.initDbHandlerIfNeeded();
+        await migrating._dbHandler.initDbIfNeeded();
+        await migrating._dbHandler.createOrMigrateTablesIfNeeded();
+        const purged = new Database(path.join(pkc.dataPath!, "communities", firstRun.address), { readonly: true });
+        try {
+            expect(
+                purged.prepare("SELECT 1 FROM comments WHERE cid = ?").get(doomed.cid),
+                "the migration should purge the comment"
+            ).to.equal(undefined);
+        } finally {
+            purged.close();
+        }
+
+        await nextSecond();
+        const secondRun = await startCommunityWithPagesInBlocks(pkc, firstRun.address);
+        await secondRun.stop();
+        await expectNoLeakedPins(secondRun.address);
     });
 
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
