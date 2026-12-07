@@ -184,7 +184,14 @@ A community ends every exchange it is still deciding when an edit of it is accep
 | An accepted edit: `community.edit()`, a rename, an admin's CommunityEdit | `ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE` | Publish again. The same signed publication gets a fresh exchange on the edited community |
 | `stop()` or `delete()` | `ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE` | Publish again once the community is running |
 
-An exchange that already has its verdict finishes: its publication is stored and its verification published. An edit that is refused ends nothing. `stop()` waits for the failed verifications to go out before it leaves the challenge topic. For what a challenge sees, see "When the community is edited or stopped during an exchange" in [challenge-authoring.md](challenge-authoring.md).
+An exchange that already has its verdict finishes: its publication is stored and its verification published. An edit that is refused ends nothing.
+
+- **Each exchange answers on the topic its request arrived on.** An edit can move the community to another `pubsubTopic`, or turn `settings.disablePubsubChallengeExchange` on, while an exchange is running. The author sent the request to the old topic and listens there, so that is where the challenge and the verification go (`ChallengeRequestBeingHandled.pubsubTopic`).
+- **Once a stop has begun, no exchange begins.** A request that was still being validated, was waiting behind another request for the same signed publication, or arrives before the community has left its topic, is failed with the same `reason` when it gets to its exchange.
+- **`stop()` waits for the requests it is still handling**, so their failed verifications go out, for at most `MAX_MS_STOP_WAITS_FOR_CHALLENGE_REQUESTS` (5 seconds, `defaults.ts`). It does not wait for a request whose exchange passed and whose publication is being stored.
+- **`stop()` leaves the challenge topic last**, after its publish loop has ended. A publish cycle makes sure the community is subscribed, so a cycle that ran after the unsubscribe joined the topic again with the handler of the stopped instance, and the next instance to start did not add its own.
+
+For what a challenge sees, see "When the community is edited or stopped during an exchange" in [challenge-authoring.md](challenge-authoring.md).
 
 ## Community Challenge Configuration
 
