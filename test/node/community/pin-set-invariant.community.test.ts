@@ -1,0 +1,260 @@
+// The pin-set invariant (issue #671): every block a community pins in Kubo is either referenced by
+// what its database holds, or recorded there as waiting to be unpinned. A pin that is neither can
+// never be unpinned by anything, and Kubo's GC never collects a pinned block, so it stays on disk
+// for good. A production repo held 1,489,656 such pins (3.68 GB) out of 1,569,782.
+//
+// Each scenario runs a community whose every page goes to its own block (nothing fits the preload
+// budget), records every cid the node was asked to pin, stops the community, and then checks each
+// recorded cid that is still pinned against the stopped community's database.
+
+import { beforeAll, beforeEach, afterAll, expect } from "vitest";
+import Database from "better-sqlite3";
+import path from "node:path";
+import {
+    mockPKCV2,
+    createSubWithNoChallenge,
+    publishRandomPost,
+    publishRandomReply,
+    resolveWhenConditionIsTrue,
+    waitTillPostInCommunityPages,
+    waitTillReplyInParentPages
+} from "../../../dist/node/test/test-util.js";
+import env from "../../../dist/node/version.js";
+import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
+
+import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
+import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import type { CommentIpfsWithCidDefined } from "../../../dist/node/publications/comment/types.js";
+
+const CID_PATTERN = /\b(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z2-7]{56})\b/g;
+
+type KuboClient = PKCType["clients"]["kuboRpcClients"][string]["_client"];
+
+function kuboClientOf(pkc: PKCType): KuboClient {
+    return pkc.clients.kuboRpcClients[Object.keys(pkc.clients.kuboRpcClients)[0]]._client;
+}
+
+// Records the cid of every add and block.put that asked for a pin. The Kubo node is shared with every
+// other suite, so "all pins of the node" says nothing; "what this PKC pinned" is the set to judge.
+function trackPins(pkc: PKCType): Map<string, string> {
+    const pinned = new Map<string, string>(); // cid -> the start of what was pinned, to name a leak in the failure message
+    const startOf = (content: unknown) =>
+        (typeof content === "string" ? content : content instanceof Uint8Array ? new TextDecoder().decode(content) : String(content)).slice(
+            0,
+            90
+        );
+    const client = kuboClientOf(pkc);
+    const originalAdd = client.add.bind(client);
+    client.add = (async (...args: Parameters<KuboClient["add"]>) => {
+        const result = await originalAdd(...args);
+        if (args[1]?.pin) pinned.set(result.cid.toString(), startOf(args[0]));
+        return result;
+    }) as KuboClient["add"];
+    const originalBlockPut = client.block.put.bind(client.block);
+    client.block.put = (async (...args: Parameters<KuboClient["block"]["put"]>) => {
+        const cid = await originalBlockPut(...args);
+        if (args[1]?.pin) pinned.set(cid.toString(), startOf(args[0]));
+        return cid;
+    }) as KuboClient["block"]["put"];
+    return pinned;
+}
+
+// No page fits a one-byte preload budget, so every scope with comments publishes its pages as blocks
+function forceEveryPageIntoItsOwnBlock(community: LocalCommunity) {
+    const generator = community._pageGenerator;
+    const communityPosts = generator.generateCommunityPosts.bind(generator);
+    const postPages = generator.generatePostPages.bind(generator);
+    const replyPages = generator.generateReplyPages.bind(generator);
+    generator.generateCommunityPosts = () => communityPosts({ preloadedPageSizeBytes: 1 });
+    generator.generatePostPages = (comment) => postPages(comment, 1);
+    generator.generateReplyPages = (comment) => replyPages(comment, 1);
+}
+
+async function isPinned(client: KuboClient, cid: string): Promise<boolean> {
+    try {
+        for await (const _pin of client.pin.ls({ paths: cid, type: "recursive" })) return true;
+        return false;
+    } catch (e) {
+        if ((<Error>e).message.includes("is not pinned")) return false;
+        throw e;
+    }
+}
+
+// Every cid the stopped community's database accounts for: its comments, the reply pages its
+// CommentUpdate rows name, everything its stored state names (the record, stats, posts pages, topic
+// blocks and the cids queued for unpin), and the rows of the unreferenced-pins table once it exists.
+function cidsTheDatabaseAccountsFor(pkc: PKCType, address: string): Set<string> {
+    const db = new Database(path.join(pkc.dataPath!, "communities", address), { readonly: true, fileMustExist: true });
+    try {
+        const accounted = new Set<string>();
+        const collect = (text: string | null | undefined) => {
+            for (const match of (text ?? "").matchAll(CID_PATTERN)) accounted.add(match[0]);
+        };
+        for (const row of db.prepare("SELECT cid FROM comments").all() as { cid: string }[]) accounted.add(row.cid);
+        for (const row of db.prepare("SELECT replies FROM commentUpdates WHERE replies IS NOT NULL").all() as { replies: string }[])
+            collect(row.replies);
+        for (const row of db.prepare("SELECT value FROM keyv").all() as { value: string }[]) collect(row.value);
+        const hasUnreferencedPins = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unreferencedPins'").get();
+        if (hasUnreferencedPins)
+            for (const row of db.prepare("SELECT cid FROM unreferencedPins").all() as { cid: string }[]) accounted.add(row.cid);
+        return accounted;
+    } finally {
+        db.close();
+    }
+}
+
+async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address: string; pinned: Map<string, string> }): Promise<string[]> {
+    const accounted = cidsTheDatabaseAccountsFor(pkc, address);
+    const client = kuboClientOf(pkc);
+    const leaked: string[] = [];
+    for (const [cid, content] of pinned) {
+        // The two pubsub topic blocks a community provides are derived from its key, not stored: a fixed
+        // pair per community that a later start pins again and delete() unpins, so not a leak while it exists
+        if (content.startsWith("floodsub:")) continue;
+        if (!accounted.has(cid) && (await isPinned(client, cid))) leaked.push(`${cid} ${content}`);
+    }
+    return leaked;
+}
+
+async function startCommunityWithPagesInBlocks(pkc: PKCType, address?: string): Promise<LocalCommunity> {
+    const community = address
+        ? ((await pkc.createCommunity({ address })) as LocalCommunity)
+        : ((await createSubWithNoChallenge({}, pkc)) as LocalCommunity);
+    forceEveryPageIntoItsOwnBlock(community);
+    const updatedAtBeforeStart = community.updatedAt;
+    await community.start();
+    await resolveWhenConditionIsTrue({
+        toUpdate: community,
+        predicate: async () => typeof community.updatedAt === "number" && community.updatedAt !== updatedAtBeforeStart
+    });
+    return community;
+}
+
+// A post with a reply under it, both in pages: posts pages, the post's reply pages and the record all exist as pins
+async function publishPostWithReply(community: LocalCommunity, pkc: PKCType) {
+    const post = await publishRandomPost({ communityAddress: community.address, pkc });
+    await waitTillPostInCommunityPages(post as never, pkc);
+    const reply = await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+    await waitTillReplyInParentPages(reply as never, pkc);
+    return { post, reply };
+}
+
+// A page embeds its comments' CommentUpdates, whose updatedAt is in whole seconds: two generations
+// inside the same second can serialize to the same block and hide a leak behind an identical cid
+const nextSecond = () => new Promise((resolve) => setTimeout(resolve, 1100));
+
+// Can't run under RPC: the community then lives in the RPC server's process, where the test can
+// neither wrap the Kubo client that pins, nor fail a cycle, nor read the community's database.
+describeSkipIfRpc("pin-set invariant: a stopped community's pins are all accounted for by its database (issue #671)", () => {
+    let pkc: PKCType;
+    let pinned: Map<string, string>;
+
+    beforeAll(async () => {
+        pkc = await mockPKCV2();
+        pinned = trackPins(pkc);
+    });
+
+    afterAll(async () => {
+        await pkc.destroy();
+    });
+
+    // Each scenario judges only what was pinned during it, against its own community's database
+    beforeEach(() => pinned.clear());
+
+    const expectNoLeakedPins = async (address: string) => {
+        const leaked = await findLeakedPins({ pkc, address, pinned });
+        expect(
+            leaked.length,
+            `of ${pinned.size} pinned cids, these are still pinned and unknown to the database:\n${leaked.join("\n")}\n`
+        ).to.equal(0);
+    };
+
+    it("after several generations of pages", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(community, pkc);
+        for (let generation = 0; generation < 2; generation++) {
+            await nextSecond();
+            const reply = await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+            await waitTillReplyInParentPages(reply as never, pkc);
+        }
+        await community.stop();
+        await expectNoLeakedPins(community.address);
+    });
+
+    it("after a cycle that fails between generating its pages and storing the rows that name them", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(community, pkc);
+
+        // A cycle stores its rows deepest comments first, a slice at a time. The slice holding the post is refused for
+        // 1.5 seconds, by which time that cycle has generated and pinned the post's reply pages
+        const dbHandler = community._dbHandler;
+        const upsertCommentUpdates = dbHandler.upsertCommentUpdates.bind(dbHandler);
+        let failUntil: number | undefined;
+        let failedCycles = 0;
+        dbHandler.upsertCommentUpdates = (...args: Parameters<typeof upsertCommentUpdates>) => {
+            if (args[0].some((row) => row.cid === post.cid)) {
+                failUntil ??= Date.now() + 1500;
+                if (Date.now() < failUntil) {
+                    failedCycles++;
+                    throw Error("pin-set invariant test: refusing to store the CommentUpdate row of the post in this cycle");
+                }
+            }
+            return upsertCommentUpdates(...args);
+        };
+        const errors: unknown[] = [];
+        community.on("error", (error) => errors.push(error));
+
+        const reply = await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+        await waitTillReplyInParentPages(reply as never, pkc);
+        expect(failedCycles, "the test should have failed at least one cycle").to.be.greaterThan(0);
+
+        await community.stop();
+        await expectNoLeakedPins(community.address);
+    });
+
+    it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
+        const firstRun = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(firstRun, pkc);
+        await firstRun.stop();
+
+        await nextSecond();
+        const secondRun = await startCommunityWithPagesInBlocks(pkc, firstRun.address);
+        const reply = await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+        await waitTillReplyInParentPages(reply as never, pkc);
+        const secondPost = await publishRandomPost({ communityAddress: secondRun.address, pkc });
+        await waitTillPostInCommunityPages(secondPost as never, pkc);
+        await secondRun.stop();
+        await expectNoLeakedPins(secondRun.address);
+    });
+
+    it("after a database migration has rebuilt the CommentUpdate rows", async () => {
+        const beforeMigration = await startCommunityWithPagesInBlocks(pkc);
+        const { post, reply } = await publishPostWithReply(beforeMigration, pkc);
+        const replyOfReply = await publishRandomReply({ parentComment: reply as CommentIpfsWithCidDefined, pkc });
+        await waitTillReplyInParentPages(replyOfReply as never, pkc);
+        await beforeMigration.stop();
+
+        // An older version on disk is what makes the next start migrate: it drops commentUpdates and rebuilds it
+        const db = new Database(path.join(pkc.dataPath!, "communities", beforeMigration.address));
+        db.pragma(`user_version = ${env.DB_VERSION - 1}`);
+        db.close();
+
+        await nextSecond();
+        const afterMigration = await startCommunityWithPagesInBlocks(pkc, beforeMigration.address);
+        const secondReply = await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+        await waitTillReplyInParentPages(secondReply as never, pkc);
+        await afterMigration.stop();
+        await expectNoLeakedPins(afterMigration.address);
+    });
+
+    it("after delete(), nothing the community pinned is still pinned", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+        await community.delete();
+
+        const client = kuboClientOf(pkc);
+        const stillPinned: string[] = [];
+        for (const [cid, content] of pinned) if (await isPinned(client, cid)) stillPinned.push(`${cid} ${content}`);
+        expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
+    });
+});
