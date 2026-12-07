@@ -31,7 +31,7 @@ import {
 import { parseDecryptedChallengeAnswerWithPKCErrorIfItFails, parseJsonWithPKCErrorIfFails } from "../../../../schema/schema-util.js";
 import { GetChallengeAnswers, getChallengeVerification, type ChallengeResultAggregate } from "../challenges/index.js";
 import { challengeExchangeLog } from "./exchange-log.js";
-import type { ChallengeExchangeBeingDecided } from "./exchange-end.js";
+import type { ChallengeExchangeBeingDecided, ChallengeRequestBeingHandled } from "./exchange-end.js";
 import type { Challenge } from "../../../../community/types.js";
 import type {
     ChallengeAnswerMessageType,
@@ -65,6 +65,20 @@ const describeMisconfiguredChallenge = (e: Error): string =>
     e instanceof PKCError && e.code === "ERR_CHALLENGE_NOT_REGISTERED"
         ? `challenge "${e.details.challengeName}" is not registered on this node`
         : e.message;
+
+// The topic an exchange's messages go out on: the one the community ran its exchange on when the request arrived. Its
+// author sent the request there, and listens there. An edit can move the community to another pubsubTopic, or turn
+// settings.disablePubsubChallengeExchange on, while the exchange is running. The failed verification that tells the
+// author of that edit (issue #656) used to read the topic from the edited community: it went out on a topic the author
+// is not on, or not at all. A message for no request that is being handled (the failure a stray challenge answer
+// gets) goes out on the community's current topic.
+function pubsubTopicOfChallengeExchange(
+    community: LocalCommunity,
+    challengeRequestId: ChallengeRequestMessageType["challengeRequestId"]
+): string | undefined {
+    const requestBeingHandled = community._challengeRequestsBeingHandled?.get(challengeRequestId.toString());
+    return requestBeingHandled ? requestBeingHandled.pubsubTopic : challengeExchangePubsubTopic(community);
+}
 
 // The exchange's logger (_challengeExchangeLogs) is NOT cleaned up here: an interactive challenge reaches this as soon
 // as the answers arrive, before the verification is published, and the LRU's ttl expires the entry anyway.
@@ -121,7 +135,7 @@ export async function publishChallenges(
 
     // we only publish over pubsub if the challenge exchange is not ongoing for local publishers,
     // and only if the exchange isn't disabled (issue #229) — local publishers still get the emission below
-    const challengeTopic = challengeExchangePubsubTopic(community);
+    const challengeTopic = pubsubTopicOfChallengeExchange(community, request.challengeRequestId);
     if (challengeTopic && !community._challengeExchangesFromLocalPublishers[request.challengeRequestId.toString()])
         await community._clientsManager.pubsubPublish(challengeTopic, challengeMessage);
     log(
@@ -165,7 +179,7 @@ export async function publishFailedChallengeVerification(
     };
 
     community._clientsManager.updateKuboRpcPubsubStateIfProviderExists("publishing-challenge-verification");
-    const challengeTopic = challengeExchangePubsubTopic(community);
+    const challengeTopic = pubsubTopicOfChallengeExchange(community, challengeRequestId);
     log(
         `_publishFailedChallengeVerification: Will publish ${challengeVerification.type} over pubsub topic ${challengeTopic} on community ${community.address}:`,
         omit(toSignVerification, ["challengeRequestId"])
@@ -257,7 +271,7 @@ export async function publishIdempotentDuplicateVerification(
     };
 
     community._clientsManager.updateKuboRpcPubsubStateIfProviderExists("publishing-challenge-verification");
-    const challengeTopic = challengeExchangePubsubTopic(community);
+    const challengeTopic = pubsubTopicOfChallengeExchange(community, challengeRequestId);
     if (challengeTopic && !community._challengeExchangesFromLocalPublishers[challengeRequestId.toString()])
         await community._clientsManager.pubsubPublish(challengeTopic, challengeVerification);
     community._clientsManager.updateKuboRpcPubsubStateIfProviderExists("waiting-challenge-requests");
@@ -399,7 +413,7 @@ export async function publishChallengeVerification({
 
         community._clientsManager.updateKuboRpcPubsubStateIfProviderExists("publishing-challenge-verification");
 
-        const challengeTopic = challengeExchangePubsubTopic(community);
+        const challengeTopic = pubsubTopicOfChallengeExchange(community, request.challengeRequestId);
         if (challengeTopic && !community._challengeExchangesFromLocalPublishers[request.challengeRequestId.toString()])
             await community._clientsManager.pubsubPublish(challengeTopic, challengeVerification);
 
@@ -678,20 +692,27 @@ async function validatePublicationOrRespondWithFailure({
 }
 
 // Runs the challenge exchange (challenges -> answers) for the request, returning the verification result.
-// `exchangeEnded` settles once the request's handler has unwound, after the exchange's verification went out.
 async function runChallengeExchangeIfNeeded(
     community: LocalCommunity,
     parsed: ParsedChallengeRequest,
-    log: Logger,
-    exchangeEnded: Promise<void>
+    log: Logger
 ): Promise<(Awaited<ReturnType<typeof getChallengeVerification>> & { reason?: string }) | undefined> {
     const { decryptedRequestWithCommunityAuthor, authorIdentityMatcher } = parsed;
 
     const answerPromiseKey = decryptedRequestWithCommunityAuthor.challengeRequestId.toString();
+    // A stop of the community has ended the exchanges that were being decided, and none begins on it from then on.
+    // This request was still being validated, or was waiting for another request of the same signed publication
+    // (issue #228), when the stop ended them, or it arrived after that. It is failed as they were. Left to run, its
+    // challenges ran on a community that was going down, and its author heard nothing (issue #656).
+    const refusedWith = community._newChallengeExchangesRefusedWith;
+    if (refusedWith) {
+        log("_publishChallengeVerification: The community is being stopped, failing the challenge request", answerPromiseKey, refusedWith);
+        return { challengeSuccess: false, reason: messages[refusedWith] };
+    }
     // From here until the exchange has its verdict, an edit or a stop of the community ends it (issue #656, see
     // exchange-end.ts): they abort this signal, and getChallengeVerification() rejects with its reason at once.
     const abortController = new AbortController();
-    const exchangeBeingDecided: ChallengeExchangeBeingDecided = { abortController, ended: exchangeEnded };
+    const exchangeBeingDecided: ChallengeExchangeBeingDecided = { abortController };
     community._challengeExchangesBeingDecided.set(answerPromiseKey, exchangeBeingDecided);
     const getChallengeAnswers: GetChallengeAnswers = async (challenges) => {
         // ...get challenge answers from user. e.g.:
@@ -744,7 +765,10 @@ async function runChallengeExchangeIfNeeded(
             // fail the exchange with why it was ended, so its author knows at once and its state is released.
             const endReason = abortController.signal.reason as PKCError;
             log("_publishChallengeVerification: The challenge exchange was ended, failing it", answerPromiseKey, endReason.code);
-            cleanUpChallengeAnswerPromise(community, answerPromiseKey);
+            // Not cleanUpChallengeAnswerPromise(): it also forgets that the author is a local publisher, and the
+            // failed verification below was then sent to them over pubsub, and was lost when that publish failed
+            community._challengeAnswerPromises.delete(answerPromiseKey);
+            community._challengeAnswerResolveReject.delete(answerPromiseKey);
             challengeVerification = { challengeSuccess: false, reason: messages[endReason.code] };
             return challengeVerification;
         }
@@ -777,6 +801,10 @@ async function runChallengeExchangeIfNeeded(
             community._challengeExchangesBeingDecided.delete(answerPromiseKey);
     }
 
+    // In the turn the exchange stops being one that is being decided, so a stop always finds a request either there
+    // (and ends its exchange) or marked here (and does not wait for its publication to be stored)
+    const requestBeingHandled = community._challengeRequestsBeingHandled?.get(answerPromiseKey);
+    if (requestBeingHandled && challengeVerification.challengeSuccess) requestBeingHandled.accepted = true;
     return challengeVerification;
 }
 
@@ -811,12 +839,38 @@ async function runVerificationAndStorePublication(
 }
 
 export async function handleChallengeRequest(community: LocalCommunity, request: ChallengeRequestMessageType, isLocalPublisher: boolean) {
-    let log = community._log;
-
-    if (community._ongoingChallengeExchanges.has(request.challengeRequestId.toString())) {
-        log("handleChallengeRequest: Received a duplicate challenge request", request.challengeRequestId.toString());
+    const challengeRequestIdString = request.challengeRequestId.toString();
+    if (community._ongoingChallengeExchanges.has(challengeRequestIdString)) {
+        community._log("handleChallengeRequest: Received a duplicate challenge request", challengeRequestIdString);
         return; // This is a duplicate challenge request
     }
+    // Listed for as long as this handler runs (see ChallengeRequestBeingHandled). In the turn the request arrived in,
+    // so the topic is the one it arrived on, whatever an edit makes of the community while it is being handled.
+    let markHandled!: () => void;
+    const requestBeingHandled: ChallengeRequestBeingHandled = {
+        pubsubTopic: challengeExchangePubsubTopic(community),
+        accepted: false,
+        handled: new Promise<void>((resolve) => (markHandled = resolve))
+    };
+    const requestsBeingHandled = (community._challengeRequestsBeingHandled ??= new Map());
+    requestsBeingHandled.set(challengeRequestIdString, requestBeingHandled);
+    try {
+        await handleChallengeRequestThatIsNotADuplicate(community, request, isLocalPublisher);
+    } finally {
+        // Only this handler's entry: a request sent again under the same id, once its exchange is over, has its own
+        if (requestsBeingHandled.get(challengeRequestIdString) === requestBeingHandled)
+            requestsBeingHandled.delete(challengeRequestIdString);
+        markHandled();
+    }
+}
+
+async function handleChallengeRequestThatIsNotADuplicate(
+    community: LocalCommunity,
+    request: ChallengeRequestMessageType,
+    isLocalPublisher: boolean
+) {
+    let log = community._log;
+
     if (isLocalPublisher) {
         // we need to mark the challenge exchange as ongoing for local publishers and skip publishing it over pubsub
         log("handleChallengeRequest: Marking challenge exchange as ongoing for local publisher");
@@ -893,7 +947,7 @@ export async function handleChallengeRequest(community: LocalCommunity, request:
         });
         if (!parsed) return;
 
-        const challengeVerification = await runChallengeExchangeIfNeeded(community, parsed, log, inFlightExchange);
+        const challengeVerification = await runChallengeExchangeIfNeeded(community, parsed, log);
         if (!challengeVerification) return;
 
         await runVerificationAndStorePublication(community, parsed, challengeVerification);

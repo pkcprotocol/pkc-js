@@ -7,13 +7,25 @@ import type { LocalCommunity } from "../local-community.js";
 export type ChallengeExchangeBeingDecided = {
     // Aborted to end the exchange. getChallengeVerification() rejects with its reason, and each challenge receives it.
     abortController: AbortController;
-    // Settles once the request's handler has unwound, so after the exchange's verification went out
-    ended: Promise<void>;
 };
 
 export type ChallengeExchangeEndReason =
     | "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE"
     | "ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE";
+
+// A challenge request whose handler is still running: from the moment the request arrives until everything its
+// exchange sends has gone out. It is being validated, waiting for another request of the same signed publication
+// (issue #228), having its challenges decided, or having its verdict stored and published.
+export type ChallengeRequestBeingHandled = {
+    // The topic the community ran its challenge exchange on when the request arrived, undefined when the exchange was
+    // off (settings.disablePubsubChallengeExchange). Everything the exchange publishes goes out on it.
+    pubsubTopic: string | undefined;
+    // The exchange passed, and its publication is being stored. A stop does not wait for such a request: storing a
+    // CommunityEdit calls edit(), which waits in the operation queue behind that very stop.
+    accepted: boolean;
+    // Settles once the handler has unwound. Never rejects.
+    handled: Promise<void>;
+};
 
 // Ends every challenge exchange of the community that is still being decided (issue #656). Each of them fails with
 // `reason`, which its author receives in the failed challenge verification: no challenge of it is called from here on,
@@ -23,16 +35,40 @@ export type ChallengeExchangeEndReason =
 // settings.challenges list of that moment, and each receives the community, which it may have read anything from. A
 // stop ends them because nothing is left to decide them, and their authors would otherwise wait out their timeout.
 //
-// Returns, for each exchange it ended, the promise that settles once its failed verification went out. A caller that
-// is about to take the community down waits for these.
-export function endChallengeExchangesBeingDecided(community: LocalCommunity, reason: ChallengeExchangeEndReason): Promise<void>[] {
+// The failed verifications go out from each exchange's own handler, after this returns. A stop waits for those
+// handlers (waitForChallengeRequestsBeingHandled). An edit does not: the community stays up to tell the authors.
+export function endChallengeExchangesBeingDecided(community: LocalCommunity, reason: ChallengeExchangeEndReason): void {
     const exchanges = [...community._challengeExchangesBeingDecided.values()];
-    if (exchanges.length === 0) return [];
+    if (exchanges.length === 0) return;
     community._challengeExchangesBeingDecided.clear();
     community._log(
         `endChallengeExchangesBeingDecided: Ending ${exchanges.length} challenge exchange(s) of community (${community.address}) that were still being decided:`,
         reason
     );
     for (const { abortController } of exchanges) abortController.abort(new PKCError(reason, { communityAddress: community.address }));
-    return exchanges.map(({ ended }) => ended);
+}
+
+// Waits until the community is handling no challenge request any more, for at most
+// community._maxMsStopWaitsForChallengeRequests. Called by a stop, which has failed each of them (see stopCommunity),
+// so what is waited for is their failed verifications going out. A request that arrives during the wait is waited for
+// too. One whose exchange passed is not (see ChallengeRequestBeingHandled.accepted).
+export async function waitForChallengeRequestsBeingHandled(community: LocalCommunity): Promise<void> {
+    const notAccepted = () => [...(community._challengeRequestsBeingHandled?.values() ?? [])].filter((request) => !request.accepted);
+    const deadline = Date.now() + community._maxMsStopWaitsForChallengeRequests;
+    for (let waitingFor = notAccepted(); waitingFor.length > 0; waitingFor = notAccepted()) {
+        const msLeft = deadline - Date.now();
+        if (msLeft <= 0) {
+            community._log.error(
+                `waitForChallengeRequestsBeingHandled: ${waitingFor.length} challenge request(s) of community (${community.address}) are still being handled after ${community._maxMsStopWaitsForChallengeRequests}ms, not waiting for them any longer`
+            );
+            return;
+        }
+        await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, msLeft);
+            Promise.all(waitingFor.map((request) => request.handled)).then(() => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
 }

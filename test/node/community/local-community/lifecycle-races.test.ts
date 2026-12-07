@@ -363,6 +363,39 @@ describeSkipIfRpc("start() while stop() is in flight", () => {
 });
 
 // Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
+describeSkipIfRpc("stop() while a publish cycle is still running", () => {
+    it("leaves the challenge topic, though the cycle checks its subscription after the stop began", async () => {
+        const { community, subscribedTopics } = await createOfflineCommunity();
+        const challengeTopic = communityChallengePubsubTopic(community);
+
+        // Hold the first publish cycle open before the step every cycle begins with: making sure the community is still
+        // subscribed to its challenge topic
+        const cycleHeld = deferred();
+        const releaseCycle = deferred();
+        vi.mocked(syncIpnsWithDb).mockImplementationOnce(async (cycleCommunity) => {
+            cycleHeld.resolve();
+            await releaseCycle.promise;
+            await cycleCommunity._listenToIncomingRequests();
+        });
+        await community.start();
+        await cycleHeld.promise;
+        expect(subscribedTopics()).to.include(challengeTopic);
+
+        const stopPromise = community.stop();
+        // Room for a stop() that leaves the topic before its publish loop has ended. The cycle then found the topic gone
+        // and joined it again, with the handler of an instance that was stopped a moment later. The next instance of the
+        // community to start (each start() over RPC makes one) found the topic subscribed and did not add its own
+        // handler, so the community answered no publication.
+        await Promise.race([stopPromise, sleep(500)]);
+        releaseCycle.resolve();
+        await stopPromise;
+
+        expect(community.state).to.equal("stopped");
+        expect(subscribedTopics()).to.not.include(challengeTopic);
+    });
+});
+
+// Not over RPC: drives a LocalCommunity in this process with fake kubo and pubsub clients (see the header)
 describeSkipIfRpc("stop() while update() loads the community the first time", () => {
     it("leaves the stopped instance out of the updating registry", async () => {
         const { pkc, community } = await createOfflineCommunity();
@@ -696,6 +729,15 @@ function holdNextDbConnectionRequest(
     return { held, release, arm: () => (armed = true) };
 }
 
+// The titles the community's edits put on the instance, in the order they were applied: an edit emits "update" once it has
+function recordAppliedTitles(community: LocalCommunity): string[] {
+    const titles: string[] = [];
+    community.on("update", () => {
+        if (typeof community.title === "string" && titles[titles.length - 1] !== community.title) titles.push(community.title);
+    });
+    return titles;
+}
+
 // What the next start() of the community would load
 async function readStoredState(community: LocalCommunity) {
     const dbHandler = community._dbHandler;
@@ -749,6 +791,7 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
         // The first edit is held before its write. The later ones used to run past it, and the first one then wrote
         // its title over theirs.
         const { held, release } = holdNextDbConnectionRequest(community);
+        const appliedTitles = recordAppliedTitles(community);
         const first = community.edit({ title: "first" });
         await held.promise;
         const second = community.edit({ title: "second" });
@@ -757,6 +800,7 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
         release.resolve();
         await Promise.all([first, second, third]);
 
+        expect(appliedTitles).to.deep.equal(["first", "second", "third"]);
         expect(community.title).to.equal("third");
         expect((await readStoredState(community)).title).to.equal("third");
         await community.stop();
@@ -780,6 +824,7 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
         expect(otherInstance.state).to.equal("stopped");
 
         const { held, release } = holdNextDbConnectionRequest(community);
+        const appliedTitles = recordAppliedTitles(community);
         const first = community.edit({ title: "first" });
         await held.promise;
         const forwarded = otherInstance.edit({ title: "forwarded" });
@@ -788,6 +833,8 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
         release.resolve();
         await Promise.all([first, forwarded, last]);
 
+        // "last" alone does not show the order: it is the final title also when "forwarded" ran ahead of "first"
+        expect(appliedTitles).to.deep.equal(["first", "forwarded", "last"]);
         expect(community.title).to.equal("last");
         expect((await readStoredState(community)).title).to.equal("last");
         await community.stop();
@@ -857,6 +904,17 @@ describeSkipIfRpc("operations called while a delete() is running or waiting (iss
             await deletePromise;
             expect(community.state).to.equal("stopped");
         });
+
+    it("update() of a community that is updating already is refused too, and not passed over as one that has nothing to do", async () => {
+        const { community } = await createOfflineCommunity();
+        await community.update();
+        expect(community.state).to.equal("updating");
+
+        const deletePromise = community.delete();
+        await expect(community.update()).rejects.toMatchObject({ code: "ERR_COMMUNITY_IS_BEING_DELETED" });
+        await deletePromise;
+        expect(community.state).to.equal("stopped");
+    });
 });
 
 // Each of these calls another operation of the same instance from inside one that is running. Such a call does not go
@@ -887,9 +945,13 @@ describeSkipIfRpc("an operation that runs another one of the same instance (issu
         const { pkc, community } = await createOfflineCommunity();
         await community.start();
         const otherInstance = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
+        const dbPath = path.join(pkc.dataPath!, "communities", community.address);
+        expect(fs.existsSync(dbPath)).to.equal(true);
         await otherInstance.delete();
         expect(community.state).to.equal("stopped");
         expect(otherInstance.state).to.equal("stopped");
+        // stopped is not deleted: the community's DB is gone from where a start() would open it
+        expect(fs.existsSync(dbPath)).to.equal(false);
     });
 
     it("a start() that a 'stopped' listener calls runs once the stop() is done", async () => {

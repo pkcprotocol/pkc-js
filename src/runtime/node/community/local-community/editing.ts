@@ -429,10 +429,9 @@ export async function editPropsOnStartedCommunity(
         log(
             `editPropsOnStartedCommunity: Attempting to edit community.address from ${oldAddress} to ${newAddress}. We will stop community first`
         );
-        // A rename is an edit, so the challenge exchanges it ends are told that, and not that the community was stopped.
-        // Waited for: the stop below takes down the subscription their failed verifications go out on.
-        await Promise.allSettled(endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE"));
-        await community._stopWithinOperation(); // not stop(): it would wait in the queue for this very edit
+        // Not stop(): it would wait in the queue for this very edit. A rename is an edit, so the authors of the challenge
+        // exchanges this stop ends are told that, and not that the community was stopped.
+        await community._stopWithinOperation("ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE");
         // Moved before anything else changes, so a failed move leaves the community as it was
         try {
             await movePostUpdatesFolderToNewAddress(community, oldAddress, newAddress);
@@ -494,7 +493,9 @@ export async function editPropsOnStartedCommunity(
         // that is still being decided ends here, with a failed verification that says why (issue #656): it started on
         // the community as it was, and a challenge of it that resumes below would read a community that is changing
         // under it. Whatever the edit changes: a challenge is handed the whole community. An edit that was refused
-        // never gets here, and the exchanges are not waited for, since the community stays up to tell their authors.
+        // never gets here, and the exchanges are not waited for, since the community stays up to tell their authors:
+        // each failed verification goes out on the topic its request came in on, whatever this edit makes of the
+        // community's topic (see pubsubTopicOfChallengeExchange).
         endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE");
     }
 

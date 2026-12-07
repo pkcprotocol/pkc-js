@@ -284,10 +284,10 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
             .n;
     };
 
-    const publishIntoGate = async (publisher: PKCType): Promise<Exchange> => {
+    const publishIntoGate = async (publisher: PKCType, target: LocalCommunity = community): Promise<Exchange> => {
         gate = newGate();
         laterChallengeCalls = 0;
-        const exchange = listenToExchange(await generateMockPost({ communityAddress: community.address, pkc: publisher }));
+        const exchange = listenToExchange(await generateMockPost({ communityAddress: target.address, pkc: publisher }));
         await exchange.post.publish();
         await gate.entered;
         return exchange;
@@ -379,6 +379,115 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.startedState === "succeeded" });
     });
+
+    it("stop() also fails the request that was waiting behind the exchange it ended, and waits for both", async () => {
+        const verifiedByCommunity: string[] = [];
+        const recordVerification = (verification: DecryptedChallengeVerificationMessageType) =>
+            verifiedByCommunity.push(verification.reason ?? "no reason");
+        community.on("challengeverification", recordVerification);
+        const requestsBefore = community._ongoingChallengeExchanges.size;
+        const exchange = await publishIntoGate(pkc);
+        // The same signed publication under a new challengeRequestId, as a client sends it when it hears nothing (issue
+        // #228). It waits for the first exchange. When stop() ended that one, this request used to begin an exchange of
+        // its own on the community that was going down: its challenge ran, and its author was told nothing.
+        const retry = listenToExchange(await pkc.createComment(clonePublication(exchange.post.raw.pubsubMessageToPublish!)));
+        await retry.post.publish();
+        await waitFor(() => community._ongoingChallengeExchanges.size === requestsBefore + 2, "the second request never arrived");
+        try {
+            await community.stop();
+            // both verifications went out before stop() resolved
+            expect(verifiedByCommunity).to.deep.equal([STOPPED, STOPPED]);
+            expect(community._challengeExchangesBeingDecided.size).to.equal(0);
+            await expectEndedWith(exchange, STOPPED);
+            await expectEndedWith(retry, STOPPED);
+            expect(laterChallengeCalls).to.equal(0);
+        } finally {
+            community.off("challengeverification", recordVerification);
+            gate.release({ success: true });
+            await exchange.post.stop();
+            await retry.post.stop();
+            if (community.state === "stopped") await community.start();
+            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.startedState === "succeeded" });
+        }
+    });
+
+    it("stop() waits no longer than its limit for a verification whose publish never settles", async () => {
+        const exchange = await publishIntoGate(remotePublisher);
+        const clientsManager = community._clientsManager;
+        const pubsubPublish = clientsManager.pubsubPublish.bind(clientsManager);
+        let releaseStuckPublish!: () => void;
+        const stuckPublish = new Promise<void>((resolve) => (releaseStuckPublish = resolve));
+        clientsManager.pubsubPublish = () => stuckPublish;
+        const limit = community._maxMsStopWaitsForChallengeRequests;
+        community._maxMsStopWaitsForChallengeRequests = 300;
+        const stopPromise = community.stop();
+        try {
+            const outcome = await Promise.race([stopPromise.then(() => "stopped"), sleep(5000).then(() => "still waiting")]);
+            expect(outcome).to.equal("stopped");
+            expect(community.state).to.equal("stopped");
+        } finally {
+            community._maxMsStopWaitsForChallengeRequests = limit;
+            clientsManager.pubsubPublish = pubsubPublish;
+            releaseStuckPublish();
+            gate.release({ success: true });
+            await stopPromise;
+            await exchange.post.stop();
+            await community.start();
+            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.startedState === "succeeded" });
+        }
+    });
+
+    it("a local author's exchange is failed without a pubsub publish, so a pubsub that is down does not cost them the verification", async () => {
+        const exchange = await publishIntoGate(pkc);
+        const clientsManager = community._clientsManager;
+        const pubsubPublish = clientsManager.pubsubPublish.bind(clientsManager);
+        let publishes = 0;
+        clientsManager.pubsubPublish = async () => {
+            publishes++;
+            throw new Error("pubsub is down");
+        };
+        try {
+            await community.edit({ title: `edited ${uuidV4()}` });
+            await expectEndedWith(exchange, EDITED);
+            expect(publishes).to.equal(0);
+        } finally {
+            clientsManager.pubsubPublish = pubsubPublish;
+            gate.release({ success: true });
+            await exchange.post.stop();
+        }
+    });
+
+    // The author is another node. It sent its request to the topic the community was on, and that is where it listens.
+    const editsThatChangeTheChallengeTopic: [string, (edited: LocalCommunity) => Parameters<LocalCommunity["edit"]>[0]][] = [
+        ["moves the community to another pubsubTopic", () => ({ pubsubTopic: `exchange-ended-moved-${uuidV4()}` })],
+        [
+            "turns the pubsub challenge exchange off",
+            (edited) => ({ settings: { ...edited.settings, disablePubsubChallengeExchange: true } })
+        ]
+    ];
+    for (const [what, editOf] of editsThatChangeTheChallengeTopic)
+        it(`an edit that ${what} fails the exchange on the topic its request came in on`, async () => {
+            const edited = (await startCommunityWithChallenges(pkc, GATED)) as LocalCommunity;
+            const clientsManager = edited._clientsManager;
+            const pubsubPublish = clientsManager.pubsubPublish.bind(clientsManager);
+            const topicsPublishedTo: string[] = [];
+            try {
+                const topicOfRequest = edited.pubsubTopic ?? edited.address;
+                const exchange = await publishIntoGate(remotePublisher, edited);
+                clientsManager.pubsubPublish = async (topic, message) => {
+                    topicsPublishedTo.push(topic);
+                    return pubsubPublish(topic, message);
+                };
+                await edited.edit(editOf(edited));
+                await expectEndedWith(exchange, EDITED);
+                expect(topicsPublishedTo).to.deep.equal([topicOfRequest]);
+                gate.release({ success: true });
+                await exchange.post.stop();
+            } finally {
+                clientsManager.pubsubPublish = pubsubPublish;
+                await edited.delete();
+            }
+        });
 
     it("no exchange stays registered, whichever way it ends: accepted, refused, ended, or never answered", async () => {
         const registered = () => community._challengeExchangesBeingDecided.size;

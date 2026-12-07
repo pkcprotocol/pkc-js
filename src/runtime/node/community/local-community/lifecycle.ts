@@ -24,7 +24,11 @@ import { classifyDbFault, MAX_CONSECUTIVE_IO_ERRORS } from "./db-fault.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { syncPageSortsWithRegistry } from "./registry-sync.js";
 import { communityChallengePubsubTopic } from "./comment-updates.js";
-import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
+import {
+    endChallengeExchangesBeingDecided,
+    waitForChallengeRequestsBeingHandled,
+    type ChallengeExchangeEndReason
+} from "./exchange-end.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
 import { repinCommentUpdateIfNeeded, unpinStaleCids } from "./cleanup.js";
@@ -299,6 +303,7 @@ export async function startWithinOperation(community: LocalCommunity, giveUpKind
 async function startCommunity({ community, giveUpKind }: { community: LocalCommunity; giveUpKind: () => void }) {
     const log = community._log;
     community._stopHasBeenCalled = false;
+    community._newChallengeExchangesRefusedWith = undefined; // the stop before this start set it
     community._startTakenByAnotherInstance = false;
     // Re-baseline address-change re-provide for this run (start() provides everything fresh below).
     community._lastProvidedBrowserDialableSelfAddrs = undefined;
@@ -602,9 +607,10 @@ export async function update(community: LocalCommunity) {
     // a start() that is running or waiting for its turn has not entered the started state yet
     if (community.state === "started" || community._operations.has("start"))
         throw new PKCError("ERR_COMMUNITY_ALREADY_STARTED", { address: community.address });
-    if (community.state === "updating" || community._operations.has("update")) return;
-    // It would load, and then follow, a DB that the delete() has moved away
+    // It would load, and then follow, a DB that the delete() has moved away. Asked before the next line: a community
+    // that is updating already is about to be deleted too, and its caller is told so
     if (community._operations.has("delete")) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
+    if (community.state === "updating" || community._operations.has("update")) return;
     await community._operations.run("update", () => updateWithinOperation(community));
 }
 
@@ -654,11 +660,14 @@ export async function stop(community: LocalCommunity) {
 // what it set up. An edit() is stored and on the instance, so the teardown, which closes the DB connection, does not
 // close it under the edit. An earlier stop() is done, so two teardowns never release the start lock and close the DB
 // at the same time.
-export async function stopWithinOperation(community: LocalCommunity) {
+export async function stopWithinOperation(
+    community: LocalCommunity,
+    exchangeEndReason: ChallengeExchangeEndReason = "ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE"
+) {
     community._stopHasBeenCalled = true; // a start() or update() that ran before this stop cleared it
     // The publish loop sleeps between cycles and has to see _stopHasBeenCalled now
     community._wakePublishLoop?.();
-    await stopCommunity(community);
+    await stopCommunity(community, exchangeEndReason);
 }
 
 // The names this community publishes through kubo: its own, and its anchor's when it is delegated.
@@ -670,7 +679,7 @@ async function cancelIpnsPubsubSubscriptionsOfCommunity(community: LocalCommunit
     });
 }
 
-async function stopCommunity(community: LocalCommunity) {
+async function stopCommunity(community: LocalCommunity, exchangeEndReason: ChallengeExchangeEndReason) {
     const log = community._log;
     if (community._updateLoopAbortController) {
         community._updateLoopAbortController.abort();
@@ -681,10 +690,28 @@ async function stopCommunity(community: LocalCommunity) {
         log("stop: Stopping running community", community.address);
         // Nothing is left to decide the challenge exchanges that are still running, so each is failed with a
         // verification that says the community was stopped (issue #656): its author would otherwise hear nothing and
-        // wait out their timeout. Waited for, and before the unsubscribe below, so the verifications go out while the
-        // community is still on its challenge topic. A verification that fails to publish is logged by its exchange's
-        // own handler and does not keep the community up.
-        await Promise.allSettled(endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE"));
+        // wait out their timeout. From here on no exchange begins either: a request that was still being validated, or
+        // that arrives before the unsubscribe below, is failed the same way when it gets to its exchange (see
+        // runChallengeExchangeIfNeeded). The flag is set in the turn the exchanges are ended in, so none begins between.
+        community._newChallengeExchangesRefusedWith = exchangeEndReason;
+        endChallengeExchangesBeingDecided(community, exchangeEndReason);
+        // Waited for, so the failed verifications go out while the community is on its challenge topic and its clients
+        // are up. Not for longer than a limit, and a verification that fails to publish is logged by its own handler:
+        // neither keeps the community up.
+        await waitForChallengeRequestsBeingHandled(community);
+        // The publish loop ends before the community leaves its challenge topic. After stop() the loop runs one more
+        // cycle when an edit is pending, and every cycle makes sure the community is subscribed: a cycle that ran after
+        // the unsubscribe joined the topic again, with the handler of this instance, which was stopped a moment later.
+        // The next instance of the community to start (over RPC each start() makes one) found the topic subscribed, did
+        // not add its own handler, and the community answered no publication from then on.
+        if (community._publishLoopPromise) {
+            try {
+                await community._publishLoopPromise;
+            } catch (e) {
+                log.error(`stop: Failed to stop community publish loop`, e);
+            }
+            community._publishLoopPromise = undefined;
+        }
         try {
             // Unsubscribe regardless of settings.disablePubsubChallengeExchange — the setting may have
             // been toggled on after we subscribed, and unsubscribing a topic we never joined is a no-op.
@@ -701,14 +728,8 @@ async function stopCommunity(community: LocalCommunity) {
         } catch (e) {
             log.error("stop: Failed to unsubscribe from challenge exchange pubsub when stopping community", e);
         }
-        if (community._publishLoopPromise) {
-            try {
-                await community._publishLoopPromise;
-            } catch (e) {
-                log.error(`stop: Failed to stop community publish loop`, e);
-            }
-            community._publishLoopPromise = undefined;
-        }
+        // The requests that arrived while the publish loop was ending. Each was failed as it got to its exchange.
+        await waitForChallengeRequestsBeingHandled(community);
 
         // Not when another instance has taken the community over (the publish loop, which has ended by now, found it
         // so): the community's DB and its files in Kubo are that instance's. The record this one holds is older than
