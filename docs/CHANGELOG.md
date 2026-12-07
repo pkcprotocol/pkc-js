@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.0.173](https://github.com/pkcprotocol/pkc-js/compare/v0.0.172...v0.0.173) (2026-12-07)
+
+### ⚠ BREAKING CHANGES
+
+* **comment-update:** comment.pseudonymityAuthorTag and commentUpdate.pseudonymityAuthorTag are removed and communities stop publishing the tag. Clients that matched it to recognise an account's own posts on pseudonymous boards will find no matches from upgraded communities and should drop that check; account export and import carry own posts to a second device.
+
+### Features
+
+* **community:** queue lifecycle operations, abort challenge exchanges on edit or stop ([#660](https://github.com/pkcprotocol/pkc-js/issues/660)) ([7c6d298](https://github.com/pkcprotocol/pkc-js/commit/7c6d298ab345fb1a9cbd50acc4519409e58f23ba)), closes [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#654](https://github.com/pkcprotocol/pkc-js/issues/654) [#656](https://github.com/pkcprotocol/pkc-js/issues/656) [#656](https://github.com/pkcprotocol/pkc-js/issues/656)
+
+### Bug Fixes
+
+* **comment-update:** stop publishing pseudonymityAuthorTag and remove the field ([#662](https://github.com/pkcprotocol/pkc-js/issues/662)) ([d32e7b0](https://github.com/pkcprotocol/pkc-js/commit/d32e7b0338699121f80376f8b936ba7f7733752e)), closes [#661](https://github.com/pkcprotocol/pkc-js/issues/661)
+
 ## [0.0.172](https://github.com/pkcprotocol/pkc-js/compare/v0.0.171...v0.0.172) (2026-12-04)
 
 ### Bug Fixes
