@@ -323,6 +323,8 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
         community.on("error", onError);
         try {
             community._dbHandler.forceUpdateOnAllCommentsWithCid([postB.cid!]);
+            // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+            community._communityUpdateTrigger = true;
             await new Promise((resolve) => setTimeout(resolve, 5_000));
         } finally {
             community.off("error", onError);

@@ -13,6 +13,13 @@
 //   - the hourly re-provides, the repo GC and the re-provide after an address change are not asked: the record every
 //     15 minutes runs the whole cycle, which looks at each of them, and none of them is hurt by 15 minutes.
 // A step whose due time is computed wrong is therefore late by 15 minutes at most.
+//
+// One more thing gets a cycle without a request: comments the last cycle left flagged for an update. A publication
+// stored while a cycle runs, after the cycle read which comments to update, sets a trigger that is already set and
+// that the cycle then consumes; and a cycle that finds a postUpdates bucket gone from MFS marks its posts to be
+// written again. Both are rows in the DB and neither asks for a record. The cycle every publishInterval used to find
+// them, so the loop asks the DB after each cycle whether any comment is flagged, and if so runs the next cycle one
+// publishInterval later, as before. A wake for the checks alone still reads no DB.
 import type { LocalCommunity } from "../local-community.js";
 import { syncWithRegistries } from "./registry-sync.js";
 
@@ -26,7 +33,8 @@ export async function runChecksOfSleepingCommunity(community: LocalCommunity): P
 }
 
 // When the earliest of the DB-driven steps next has work, in ms since the epoch, or undefined when none of them
-// will without a write. Read after a cycle, which has done whatever was due until then.
+// will without a write. Read after a cycle, which has done whatever was due until then. A time in the past means
+// the cycle left work behind.
 export function nextTimeDrivenStepDueAtMs(community: LocalCommunity): number | undefined {
     const dueAtSeconds: number[] = [];
     const add = (dueAt: number | undefined) => {
@@ -36,5 +44,8 @@ export function nextTimeDrivenStepDueAtMs(community: LocalCommunity): number | u
     if (typeof retentionSeconds === "number") add(community._dbHandler.queryNextDisapprovedCommentPurgeAt(retentionSeconds));
     if (community.postUpdates) add(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
     add(community._dbHandler.queryNextWindowedReplySortChangeAt());
+    // Due now, which the loop turns into one publishInterval from now. Not asked when a record was requested since:
+    // the cycle that follows looks for itself, and this is asked again after it.
+    if (!community._communityUpdateTrigger && community._dbHandler.queryHasCommentsToBeUpdated()) add(0);
     return dueAtSeconds.length > 0 ? Math.min(...dueAtSeconds) * 1000 : undefined;
 }

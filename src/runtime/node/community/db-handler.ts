@@ -2301,6 +2301,13 @@ export class DbHandler {
         );
     }
 
+    // Whether any comment is flagged for an update, by the rules of _collectCommentsToBeUpdated. What the publish loop
+    // asks after a cycle: a publication stored while the cycle ran, or a post the cycle marked to be written again,
+    // is flagged here and nothing else says so (issue #643).
+    queryHasCommentsToBeUpdated(): boolean {
+        return this._withCommentsToBeUpdated(() => this._selectCommentsToBeUpdated().raw(true).get() !== undefined);
+    }
+
     // The same set as queryCommentsToBeUpdated, grouped by depth as plain arrays of cids in rowid order: what the update
     // cycle holds for the whole board is then one string per comment to update (3.1M comments: 250 MB against 750 MB
     // of {cid, depth} objects, and 2.7 GB of full rows before issue #355).
