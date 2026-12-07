@@ -18,6 +18,7 @@ import {
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { CommunityEditOptions } from "../../../../dist/node/community/types.js";
 import { PKCError } from "../../../../dist/node/pkc-error.js";
+import { createMockNameResolver } from "../../../../dist/node/test/test-util.js";
 import Logger from "@pkcprotocol/pkc-logger";
 
 // Local-community helpers log through community._log (issue #493); fakes get the process-default root
@@ -110,7 +111,8 @@ describe("editing: a name with an uppercase letter is rejected in the lists an o
             _log: testLog,
             address: "board.bso",
             _clientsManager: { resolveAuthorNameIfNeeded },
-            _pkc: { plugins: undefined, _timeouts: { "resolve-author-name": 1000 } }
+            // What "normalized" means comes from the resolver that can resolve the name (issue #673)
+            _pkc: { plugins: undefined, nameResolvers: [createMockNameResolver()], _timeouts: { "resolve-author-name": 1000 } }
         } as unknown as LocalCommunity;
         return { community, resolveAuthorNameIfNeeded };
     };
@@ -120,7 +122,7 @@ describe("editing: a name with an uppercase letter is rejected in the lists an o
             const { community, resolveAuthorNameIfNeeded } = communityWithResolver();
             const roles = { [roleName]: { role: "moderator" } } as unknown as NonNullable<CommunityEditOptions["roles"]>;
 
-            await expect(parseRolesToEdit(community, roles)).rejects.toMatchObject({ code: "ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER" });
+            await expect(parseRolesToEdit(community, roles)).rejects.toMatchObject({ code: "ERR_ROLE_ADDRESS_NAME_NOT_NORMALIZED" });
             expect(resolveAuthorNameIfNeeded).not.toHaveBeenCalled();
         });
 
@@ -144,7 +146,7 @@ describe("editing: a name with an uppercase letter is rejected in the lists an o
 
         await expect(
             parseChallengesToEdit(community, [{ name: "text-math", options: {}, exclude: [{ names: ["friend.bso", "Friend.bso"] }] }])
-        ).rejects.toMatchObject({ code: "ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER" });
+        ).rejects.toMatchObject({ code: "ERR_CHALLENGE_EXCLUDE_NAME_NOT_NORMALIZED" });
     });
 
     for (const challengeName of ["blacklist", "whitelist"])
@@ -153,7 +155,7 @@ describe("editing: a name with an uppercase letter is rejected in the lists an o
 
             await expect(
                 parseChallengesToEdit(community, [{ name: challengeName, options: { addresses: "ok.bso, Spammer.bso" } }])
-            ).rejects.toMatchObject({ code: "ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER" });
+            ).rejects.toMatchObject({ code: "ERR_CHALLENGE_ADDRESS_LIST_NAME_NOT_NORMALIZED" });
         });
 
     it("parseChallengesToEdit accepts lowercase names and keys with uppercase letters", async () => {
@@ -173,11 +175,14 @@ describe("editing: validateNewAddressBeforeEditing", () => {
         const community = {
             _log: testLog,
             address: "old.bso",
-            _pkc: { communities: [] },
+            _pkc: { communities: [], nameResolvers: [createMockNameResolver()] },
             _assertDomainResolvesCorrectly: vi.fn().mockResolvedValue(undefined)
         } as unknown as LocalCommunity;
 
-        await expect(validateNewAddressBeforeEditing(community, "MixedCase.bso", log)).rejects.toThrow(PKCError);
+        await expect(validateNewAddressBeforeEditing(community, "MixedCase.bso", log)).rejects.toMatchObject({
+            code: "ERR_COMMUNITY_NAME_NOT_NORMALIZED",
+            details: { normalizedName: "mixedcase.bso" }
+        });
     });
 
     it("rejects when an equivalent address already exists in pkc.communities", async () => {

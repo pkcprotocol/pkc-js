@@ -12,7 +12,6 @@ import {
     isLinkOfVideo,
     isLinkValid,
     isStringDomain,
-    doesDomainAddressHaveCapitalLetter,
     findMalformedUnicodeString,
     timestamp
 } from "../../../../util.js";
@@ -51,6 +50,7 @@ import type {
 import type { LocalCommunity } from "../local-community.js";
 import { publishFailedChallengeVerification } from "./challenges.js";
 import { communityIdentityPublicKey } from "./identity.js";
+import { findNameNormalizationProblem } from "../../../../name-normalization.js";
 
 export function isFlairInAllowedList(flair: Flair, allowedFlairs: Flair[]): boolean {
     return allowedFlairs.some((allowed) => isDeepEqual(allowed, flair));
@@ -211,11 +211,13 @@ async function checkAuthorIdentity(
         return messages.ERR_AUTHOR_NAME_MUST_BE_A_DOMAIN;
     }
 
-    // Same rule as a community name (ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER): one author is never spelled two ways on
-    // the wire. Checked before any resolve, so it costs nothing. Issue #447.
-    if (authorName && doesDomainAddressHaveCapitalLetter(authorName)) {
-        log("Rejecting publication: author.name has an uppercase letter", authorName);
-        return messages.ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER;
+    // Same rule as a community name (ERR_COMMUNITY_NAME_NOT_NORMALIZED): one author is never spelled two ways on the
+    // wire. A resolver answers for the normalized spelling only, so a variant that got past this could never be
+    // verified, but it must not reach the resolve either: bans and identity lists are matched on the exact name.
+    // Checked before any resolve, so it costs nothing. Issues #447, #673.
+    if (authorName && findNameNormalizationProblem({ name: authorName, nameResolvers: community._pkc.nameResolvers })) {
+        log("Rejecting publication: author.name is not in normalized form", authorName);
+        return messages.ERR_AUTHOR_NAME_NOT_NORMALIZED;
     }
 
     // Reject publications with author domains that can't be resolved or don't match the signer

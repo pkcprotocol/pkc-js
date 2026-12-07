@@ -8,7 +8,8 @@ import {
     publishWithExpectedResult,
     publishRandomPost,
     mockNameResolvers,
-    mockPKCV2
+    mockPKCV2,
+    mockNormalizeName
 } from "../../dist/node/test/test-util.js";
 import { itSkipIfRpc, describeSkipIfRpc } from "../helpers/conditional-tests.js";
 import type { PKC } from "../../dist/node/pkc/pkc.js";
@@ -184,6 +185,7 @@ describeSkipIfRpc(`nameResolver resolution`, async () => {
         pkc.nameResolvers = [
             {
                 key: "resolver-1",
+                normalize: mockNormalizeName,
                 canResolve: () => true,
                 resolve: async () => {
                     resolverCalls.push("resolver-1");
@@ -193,6 +195,7 @@ describeSkipIfRpc(`nameResolver resolution`, async () => {
             },
             {
                 key: "resolver-2",
+                normalize: mockNormalizeName,
                 canResolve: () => true,
                 resolve: async () => {
                     resolverCalls.push("resolver-2");
@@ -219,6 +222,7 @@ describeSkipIfRpc(`nameResolver resolution`, async () => {
         pkc.nameResolvers = [
             {
                 key: "failing-resolver",
+                normalize: mockNormalizeName,
                 canResolve: () => true,
                 resolve: async () => {
                     throw Error("failed to resolve");
@@ -227,6 +231,7 @@ describeSkipIfRpc(`nameResolver resolution`, async () => {
             },
             {
                 key: "working-resolver",
+                normalize: mockNormalizeName,
                 canResolve: () => true,
                 resolve: async () => ({ publicKey: expectedIpns }),
                 provider: "working-provider"
@@ -283,6 +288,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
                 nameResolvers: [
                     {
                         key: "skipped-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => false,
                         resolve: async () => {
                             resolverCalls.push("skipped-resolver");
@@ -292,6 +298,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
                     },
                     {
                         key: "active-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             resolverCalls.push("active-resolver");
@@ -321,6 +328,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
                 nameResolvers: [
                     {
                         key: "eth-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: ({ name }: { name: string }) => name.endsWith(".eth") || name.endsWith(".bso"),
                         resolve: async () => {
                             resolverCalls.push("eth-resolver");
@@ -330,6 +338,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
                     },
                     {
                         key: "ton-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: ({ name }: { name: string }) => name.endsWith(".ton"),
                         resolve: async () => {
                             resolverCalls.push("ton-resolver");
@@ -360,6 +369,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
                 nameResolvers: [
                     {
                         key: "eth-only-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: ({ name }: { name: string }) => name.endsWith(".eth"),
                         resolve: async () => ({ publicKey: "12D3KooWJJcSwxH2F3sFL7YCNDLD95kBczEfkHpPNdxcjZwR2X2Y" }),
                         provider: "eth-provider"
@@ -415,6 +425,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                 nameResolvers: [
                     {
                         key: "bad-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => ({ publicKey: "not-an-ipns-address" }),
                         provider: "bad-provider"
@@ -443,6 +454,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                 nameResolvers: [
                     {
                         key: "failing-1",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             throw Error("resolver 1 failed");
@@ -451,6 +463,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                     },
                     {
                         key: "failing-2",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             throw Error("resolver 2 failed");
@@ -485,6 +498,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                 nameResolvers: [
                     {
                         key: "failing-1",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             throw Error("resolver 1 failed");
@@ -493,6 +507,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                     },
                     {
                         key: "empty-1",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async (): Promise<undefined> => undefined,
                         provider: "provider-2"
@@ -515,12 +530,14 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
                 nameResolvers: [
                     {
                         key: "empty-1",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async (): Promise<undefined> => undefined,
                         provider: "provider-1"
                     },
                     {
                         key: "empty-2",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async (): Promise<undefined> => undefined,
                         provider: "provider-2"
@@ -546,6 +563,7 @@ describeSkipIfRpc(`nameResolver abortSignal support`, async () => {
                 nameResolvers: [
                     {
                         key: `signal-resolver-${uuidv4()}`,
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async ({ abortSignal }: { name: string; abortSignal?: AbortSignal }) => {
                             receivedSignal = abortSignal;
@@ -576,6 +594,7 @@ describeSkipIfRpc(`nameResolver resolution behavior`, async () => {
                 nameResolvers: [
                     {
                         key: "should-not-be-called",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             resolverCalled = true;
@@ -602,6 +621,7 @@ describeSkipIfRpc(`nameResolver resolution behavior`, async () => {
                 nameResolvers: [
                     {
                         key: "resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => ({ publicKey: "12D3KooWJJcSwxH2F3sFL7YCNDLD95kBczEfkHpPNdxcjZwR2X2Y" }),
                         provider: "provider"
@@ -635,6 +655,7 @@ describeSkipIfRpc(`nameResolver resolution behavior`, async () => {
                 nameResolvers: [
                     {
                         key: "counting-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => {
                             callCount++;
@@ -672,6 +693,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
         const result = NameResolverSchema.safeParse({
             key: "test",
             resolve: "not-a-function",
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: "provider"
         });
@@ -682,6 +704,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
         const result = NameResolverSchema.safeParse({
             key: "test",
             resolve: async () => ({ publicKey: "test" }),
+            normalize: mockNormalizeName,
             canResolve: "not-a-function",
             provider: "provider"
         });
@@ -692,6 +715,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
         const result = NameResolverSchema.safeParse({
             key: "",
             resolve: async () => ({ publicKey: "test" }),
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: "provider"
         });
@@ -702,6 +726,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
         const result = NameResolverSchema.safeParse({
             key: "test",
             resolve: async () => ({ publicKey: "test" }),
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: ""
         });
@@ -711,6 +736,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
     it(`Rejects nameResolver with missing key`, () => {
         const result = NameResolverSchema.safeParse({
             resolve: async () => ({ publicKey: "test" }),
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: "provider"
         });
@@ -721,6 +747,7 @@ describeSkipIfRpc(`nameResolver schema validation`, async () => {
         const result = NameResolverSchema.safeParse({
             key: "valid-resolver",
             resolve: async () => ({ publicKey: "test" }),
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: "valid-provider"
         });
@@ -758,6 +785,7 @@ describeSkipIfRpc(`nameResolver returning extra properties`, async () => {
                 nameResolvers: [
                     {
                         key: "extra-props-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => ({
                             publicKey: expectedIpns,
@@ -790,6 +818,7 @@ describeSkipIfRpc(`nameResolver runtime modification`, async () => {
                 nameResolvers: [
                     {
                         key: "original-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         resolve: async () => ({ publicKey: firstIpns }),
                         provider: "original-provider"
@@ -805,6 +834,7 @@ describeSkipIfRpc(`nameResolver runtime modification`, async () => {
         pkc.nameResolvers = [
             {
                 key: "new-resolver",
+                normalize: mockNormalizeName,
                 canResolve: () => true,
                 resolve: async () => ({ publicKey: secondIpns }),
                 provider: "new-provider"
@@ -827,6 +857,7 @@ describeSkipIfRpc(`nameResolver runtime modification`, async () => {
                 nameResolvers: [
                     {
                         key: "eth-resolver",
+                        normalize: mockNormalizeName,
                         canResolve: ({ name }: { name: string }) => name.endsWith(".eth") || name.endsWith(".bso"),
                         resolve: async () => ({ publicKey: ethIpns }),
                         provider: "eth-provider"
@@ -848,6 +879,7 @@ describeSkipIfRpc(`nameResolver runtime modification`, async () => {
             ...pkc.nameResolvers!,
             {
                 key: "ton-resolver",
+                normalize: mockNormalizeName,
                 canResolve: ({ name }: { name: string }) => name.endsWith(".ton"),
                 resolve: async () => ({ publicKey: tonIpns }),
                 provider: "ton-provider"
@@ -906,6 +938,10 @@ describeSkipIfRpc("Class-based name resolvers", () => {
                 this.key = key;
                 this.provider = provider;
                 this.runtime = { createClient: () => "test-client" };
+            }
+
+            normalize({ name }: { name: string }) {
+                return mockNormalizeName({ name });
             }
 
             canResolve({ name }: { name: string }) {

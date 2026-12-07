@@ -319,7 +319,7 @@ describe.concurrent(`pkc.createCommunity - (remote) - errors`, async () => {
             await pkc.createCommunity({ address: "testSub.bso" });
             expect.fail("Should have thrown");
         } catch (e) {
-            expect((e as { code: string }).code).to.equal("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER");
+            expect((e as { code: string }).code).to.equal("ERR_COMMUNITY_NAME_NOT_NORMALIZED");
         }
     });
 

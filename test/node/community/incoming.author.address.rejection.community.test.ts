@@ -325,17 +325,21 @@ describeSkipIfRpc.sequential("LocalCommunity rejects incoming non-domain author.
     });
 });
 
-// Issue #447: a community name can never contain an uppercase letter (ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER), and
+// Issue #447: a community name can never contain an uppercase letter (ERR_COMMUNITY_NAME_NOT_NORMALIZED), and
 // author.name follows the same rule, so one author is never spelled two ways on the wire (#424). The community runs
 // with resolveAuthorNames: false so name resolution cannot be what rejects these: only the case rule can.
 // RPC skipped because these tests require direct community interaction with crafted wire payloads
 describeSkipIfRpc.sequential("LocalCommunity rejects incoming author.name with an uppercase letter", async () => {
     let pkc: PKC;
+    // Publishes the crafted records. It holds no name resolver, as an RPC client does not, so neither createComment()
+    // nor publish() can test the spelling and the record reaches the community (issue #673).
+    let publisherPkc: PKC;
     let community: LocalCommunity | RpcLocalCommunity;
     let targetPost: Comment;
 
     beforeAll(async () => {
         pkc = await mockPKC({ resolveAuthorNames: false });
+        publisherPkc = await mockPKC({ resolveAuthorNames: false }, false, true, false);
         community = await createSubWithNoChallenge({}, pkc);
 
         await community.start();
@@ -352,15 +356,16 @@ describeSkipIfRpc.sequential("LocalCommunity rejects incoming author.name with a
 
     afterAll(async () => {
         await community.delete();
+        await publisherPkc.destroy();
         await pkc.destroy();
     });
 
     const publishCommentWithAuthorName = async ({ name, expectedReason }: { name: string; expectedReason?: messages }) => {
-        const comment = await pkc.createComment({
+        const comment = await publisherPkc.createComment({
             communityAddress: community.address,
             title: `author.name ${name} ${Date.now()}`,
             content: `Content ${Date.now()}`,
-            signer: await pkc.createSigner()
+            signer: await publisherPkc.createSigner()
         });
 
         await ensurePublicationIsSigned(comment, community);
@@ -381,17 +386,17 @@ describeSkipIfRpc.sequential("LocalCommunity rejects incoming author.name with a
 
     for (const name of ["Uppercase-447.bso", "uppercase-447.BSO", "UPPERCASE-447.ETH", "Uppercase-447.sol"]) {
         it(`rejects a comment with author.name "${name}"`, async () => {
-            await publishCommentWithAuthorName({ name, expectedReason: messages.ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER });
+            await publishCommentWithAuthorName({ name, expectedReason: messages.ERR_AUTHOR_NAME_NOT_NORMALIZED });
         });
     }
 
     it("rejects a vote with an uppercase author.name", async () => {
         if (!targetPost.cid) throw Error("Expected target post to have a CID");
-        const vote = await pkc.createVote({
+        const vote = await publisherPkc.createVote({
             commentCid: targetPost.cid,
             vote: 1,
             communityAddress: community.address,
-            signer: await pkc.createSigner()
+            signer: await publisherPkc.createSigner()
         });
 
         await ensurePublicationIsSigned(vote, community);
@@ -401,7 +406,7 @@ describeSkipIfRpc.sequential("LocalCommunity rejects incoming author.name with a
         await publishWithExpectedResult({
             publication: vote,
             expectedChallengeSuccess: false,
-            expectedReason: messages.ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER
+            expectedReason: messages.ERR_AUTHOR_NAME_NOT_NORMALIZED
         });
     });
 });

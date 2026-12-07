@@ -30,6 +30,7 @@ Domains are resolved via the `nameResolvers` plugin system configured on the PKC
     resolve: Function; // ({ name, abortSignal, log }) → publicKey
     destroy?: Function; // ({ log }) → void, called by pkc.destroy()
     canResolve: Function; // domain → boolean (can this resolver handle it?)
+    normalize: Function; // ({ name }) → the one normalized spelling of the name, synchronous; throws if there is none
     provider: string; // provider URL
 }
 ```
@@ -50,20 +51,21 @@ Domains are resolved via the `nameResolvers` plugin system configured on the PKC
 resolver outage, a timeout, or a TLD this client has no resolver for all mean "we could not find out", and
 that is `undefined`, which is also the marker that lets a later pass retry.
 
-| What happened                                   | `community.nameResolved`                          | `author.nameResolved`            |
-| ----------------------------------------------- | ------------------------------------------------- | -------------------------------- |
-| resolved to the expected key                    | `true`                                            | `true`                           |
-| asked for by name, resolved to a **different** key | `true` (key migration, identity follows the name) | `false`                          |
-| asked for by key, record's name resolves to a **different** key | `false` (the key stays, no migration) | n/a |
-| resolved to a non-anchor hop of its own chain   | `false`                                           | n/a                              |
-| resolvers answered, no TXT record               | `false`                                           | `false`                          |
-| one resolver errored, a later one answered      | as the answering resolver says                    | as the answering resolver says   |
-| **every** resolver that handles the TLD errored | `undefined`                                       | `undefined`                      |
-| no resolver configured for that TLD             | `undefined`, and never attempted                  | `undefined`, and never attempted |
-| timed out / aborted                             | `undefined`                                       | `undefined`                      |
-| record resolved to a non-IPNS string            | `false`                                           | `false`                          |
-| `resolveAuthorNames: false`                     | n/a (it gates author resolution only)             | `undefined`                      |
-| address is a raw key, no domain                 | `undefined`                                       | `undefined`                      |
+| What happened                                                                         | `community.nameResolved`                              | `author.nameResolved`               |
+| ------------------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------- |
+| resolved to the expected key                                                          | `true`                                                | `true`                              |
+| asked for by name, resolved to a **different** key                                    | `true` (key migration, identity follows the name)     | `false`                             |
+| asked for by key, record's name resolves to a **different** key                       | `false` (the key stays, no migration)                 | n/a                                 |
+| resolved to a non-anchor hop of its own chain                                         | `false`                                               | n/a                                 |
+| resolvers answered, no TXT record                                                     | `false`                                               | `false`                             |
+| the name is not in normalized form (the resolver's `normalize` changes or rejects it) | n/a (refused when the community is created or loaded) | `false`, without a `resolve()` call |
+| one resolver errored, a later one answered                                            | as the answering resolver says                        | as the answering resolver says      |
+| **every** resolver that handles the TLD errored                                       | `undefined`                                           | `undefined`                         |
+| no resolver configured for that TLD                                                   | `undefined`, and never attempted                      | `undefined`, and never attempted    |
+| timed out / aborted                                                                   | `undefined`                                           | `undefined`                         |
+| record resolved to a non-IPNS string                                                  | `false`                                               | `false`                             |
+| `resolveAuthorNames: false`                                                           | n/a (it gates author resolution only)                 | `undefined`                         |
+| address is a raw key, no domain                                                       | `undefined`                                           | `undefined`                         |
 
 The community row for a key change is the one exception to the rule: a migration **redefines** the claim
 rather than contradicting it. `_applyKeyMigration` repoints `community.publicKey` at the key the name now
@@ -88,19 +90,19 @@ instance for the same community.
 
 Two things follow from the name of a by-key community being only a claim:
 
-- Its own registry lookups go by key alone, and a lookup that carries a name and a key tries them one
-  after the other (the key first, unless the caller asked for the name). The name and the key can lead to
-  different instances: a key whose record claims a name, and the community the name resolves to.
-- The fetch path caches what a publication needs to reach a community under the community's key, and
-  under its name only when the name leads to that key: the name the community was asked for by, or the
-  name its record claims once `nameResolved` is `true`. A publication addressed to a name is therefore
-  never sent to a key that merely claims it.
+-   Its own registry lookups go by key alone, and a lookup that carries a name and a key tries them one
+    after the other (the key first, unless the caller asked for the name). The name and the key can lead to
+    different instances: a key whose record claims a name, and the community the name resolves to.
+-   The fetch path caches what a publication needs to reach a community under the community's key, and
+    under its name only when the name leads to that key: the name the community was asked for by, or the
+    name its record claims once `nameResolved` is `true`. A publication addressed to a name is therefore
+    never sent to a key that merely claims it.
 
-- A caller that asked for `{ name, publicKey }` follows the name. It does not join a by-key instance of
-  that key whose record's name is contradicted, since that instance never migrates. It opens an updating
-  instance of its own, which resolves the name and migrates. Until that instance has proven its name, the
-  key it was given stays in the registry with the instance that was asked for by that key, so callers of
-  the key are not carried along by the migration.
+-   A caller that asked for `{ name, publicKey }` follows the name. It does not join a by-key instance of
+    that key whose record's name is contradicted, since that instance never migrates. It opens an updating
+    instance of its own, which resolves the name and migrates. Until that instance has proven its name, the
+    key it was given stays in the registry with the instance that was asked for by that key, so callers of
+    the key are not carried along by the migration.
 
 Sharing is not isolation. A caller that asked for a key still follows a key migration when it shares an
 updating instance with a caller that asked for the name. A caller that asked for `{ name, publicKey }` and
@@ -128,7 +130,7 @@ whatever the publication type. What changed is that it now says which of the fou
 
 -   pkc-js maintains a persistent cache of raw `name → publicKey` resolutions in the `pkcjs_lrustorage_nameResolutions` table of the sqlite file `${dataPath}/lru-storage` (Node) or in localforage (browser). Falls back to in-memory under `noData: true`.
 -   Cache entries record `{ publicKey, resolverKey, provider, resolvedAtMs }` and are keyed by `${name}::${resolverKey}::${sha256(provider)}` so that different resolvers or different RPC providers do not collide.
--   Resolvers should NOT implement their own cache. The contract is plug-in simplicity: `canResolve` + `resolve` + nothing else mandatory. A resolver implementation that just hits the network on every call is a fully valid implementation; pkc-js calls it sparingly.
+-   Resolvers should NOT implement their own cache. The contract is plug-in simplicity: `canResolve` + `normalize` + `resolve` + nothing else mandatory. A resolver implementation that just hits the network on every call is a fully valid implementation; pkc-js calls it sparingly.
 
 ### Per-call freshness control
 
@@ -211,7 +213,7 @@ What happens to comments published before an address change:
 | Address change                    | Comments signed before it  | Published after it                                                                                          |
 | --------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | key only → `C` (a name added)     | key, no name               | yes: they claim no name, and clients accept them ([#413](https://github.com/pkcprotocol/pkc-js/issues/413)) |
-| `a.eth` → `a.bso`                 | named `a.eth`              | **no**, `a.eth` is a different name ([#636](https://github.com/pkcprotocol/pkc-js/issues/636)); see below    |
+| `a.eth` → `a.bso`                 | named `a.eth`              | **no**, `a.eth` is a different name ([#636](https://github.com/pkcprotocol/pkc-js/issues/636)); see below   |
 | `N` → `M` (a different name)      | named `N`                  | **no**, they belong to the identity `N`                                                                     |
 | `N` → `M`                         | key, no name               | yes                                                                                                         |
 | `N` → key only (the name dropped) | named `N`                  | yes: a community without a name does not check names, so clients still accept them                          |
@@ -296,8 +298,47 @@ started communities, name proofs, and the lookup of a local community.
 -   **`x.bso` and `x.eth` are different names.** `.bso` was once the protocol's spelling of the ENS name `x.eth` and the
     two were treated as one (issue [#424](https://github.com/pkcprotocol/pkc-js/issues/424)). `.bso` names now live in
     their own registry ([BSIP-13](https://bsips.bitsocial.net/bsip-13)), so the two can have different owners.
--   **No case folding is needed**, because a name with an uppercase letter never reaches a comparison: see "Domain
-    names are lowercase" under [Invariants](#invariants).
+-   **No case folding or other normalization is done before a comparison**, because a name that is not in
+    normalized form never reaches one: see [A name is valid only in its normalized form](#a-name-is-valid-only-in-its-normalized-form).
+
+### A name is valid only in its normalized form
+
+A naming system normalizes a name before it looks it up. `.bso` names follow
+[ENSIP-15](https://docs.ens.domains/ensip/15), which lowercases every script, drops ignored characters such as the
+soft hyphen (U+00AD) and maps many others. A resolver that answered for the normalized name would make `bÖt.bso`, and
+`bot.bso` written with a soft hyphen, resolve to the record of the normalized spelling, while pkc-js compares names as
+exact strings. The owner of a banned name could then point it at a new key, change one character and keep posting
+under a name that looks the same (issue [#673](https://github.com/pkcprotocol/pkc-js/issues/673)).
+
+So a name has exactly one valid spelling, and any other is refused. It is never rewritten: `author.name` is signed, and
+`address` is never overridden.
+
+-   **The resolver defines the form.** What "normalized" means belongs to the naming system of the TLD, so pkc-js holds
+    no normalization of its own. Every name resolver has a required, synchronous `normalize({ name })` that returns the
+    one spelling of the name and throws when there is none (a disallowed character). pkc-js only tests
+    `normalize(name) === name`, with the resolver whose `canResolve` accepts the name (`src/name-normalization.ts`).
+-   **A resolver does not resolve any other spelling.** bso-resolver throws for one, as it does for an unsupported
+    TLD. pkc-js reads a throw from `resolve()` as "the resolver failed, ask again later", so it tests the spelling
+    before every `resolve()` call, in the one place all resolves go through (`_resolveViaNameResolvers`), and treats a
+    failed test as the definitive "no record".
+-   **Where a name is refused, with `normalizedName` in the error details when there is one:**
+
+    | Where                                                                    | Error                                                    |
+    | ------------------------------------------------------------------------ | -------------------------------------------------------- |
+    | Creating a publication, before signing (`createComment`, `createVote` …) | `ERR_AUTHOR_NAME_NOT_NORMALIZED`                         |
+    | `publish()`, on the signed record, before the exchange starts            | `ERR_AUTHOR_NAME_NOT_NORMALIZED`                         |
+    | A community receiving a publication, before any resolve                  | `ERR_AUTHOR_NAME_NOT_NORMALIZED` as the rejection reason |
+    | Creating, loading or renaming a community                                | `ERR_COMMUNITY_NAME_NOT_NORMALIZED`                      |
+    | `roles` keys, `exclude.names`, whitelist and blacklist `addresses`       | See [Identity lists](#identity-lists)                    |
+
+-   **No resolver for the name, no test.** When no configured resolver can resolve a name there is no definition of
+    normalized to apply, and this node can not verify the name anyway (the "no resolver for the TLD" rows of the
+    `nameResolved` table). An RPC client is always in this position, since it holds no resolvers: it signs whatever was
+    typed, and its RPC server refuses the record in `publish()`. So a successful `createComment` on an RPC client does
+    not mean the name is fine.
+-   **A name in a record that is already published is not a reason to reject the record.** An author in a page whose
+    name is not in normalized form keeps its comment, and the name gets `nameResolved: false`: the resolver's answer
+    is definite, and the name must never be shown as verified or pending. Names stored before this rule are not purged.
 
 ### Identity lists
 
@@ -306,9 +347,9 @@ An author's published `author.name` matches such an entry when it is that exact 
 resolves, fresh (`cache: { maxAge: 0 }`), to the key that signed the publication. The entry itself is never resolved.
 So whoever holds `bot.bso` gains nothing from a `bot.eth` entry.
 
-An entry that is a domain with an uppercase letter could never match, so it is rejected when the owner saves it:
-`ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER`, `ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER` and
-`ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER` (`parseRolesToEdit` and `parseChallengesToEdit` in
+An entry that is a domain not in normalized form could never match, so it is rejected when the owner saves it:
+`ERR_ROLE_ADDRESS_NAME_NOT_NORMALIZED`, `ERR_CHALLENGE_EXCLUDE_NAME_NOT_NORMALIZED` and
+`ERR_CHALLENGE_ADDRESS_LIST_NAME_NOT_NORMALIZED` (`parseRolesToEdit` and `parseChallengesToEdit` in
 `src/runtime/node/community/local-community/editing.ts`). Only the list in the edit is checked. An entry stored before
 this rule is left as it is, matches nobody, and never stops a community from starting. Stored settings are not
 rewritten: an owner who listed `mod.eth` for an author who now publishes as `mod.bso` has to respell the entry.
@@ -334,7 +375,7 @@ upgraded yet and still publishes such comments, so communities upgrade before th
 -   `author.address` is never an identity on the community side. Excludes, roles and blacklists match through the signer address or a domain resolved to it (`docs/protocol/challenge-flow.md`, "Author identity in excludes").
 -   Use `nameResolved` to indicate whether a domain resolved correctly, do NOT change `address`.
 -   An author and a community **cannot share the same domain name**.
--   Domain names are **lowercase**. A community name or address with an uppercase letter throws `ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER` (create, load, edit). A publication whose `author.name` has an uppercase letter throws `ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER` when it is created (`createComment`, `createVote`, ...), and a community that receives one anyway rejects it with the same error, before any name resolution and whatever the TLD (issue [#447](https://github.com/pkcprotocol/pkc-js/issues/447)). So one name is never spelled two ways on the wire.
+-   A domain name is valid only in its **normalized form**, as its name resolver defines it. Any other spelling is refused with `ERR_COMMUNITY_NAME_NOT_NORMALIZED` or `ERR_AUTHOR_NAME_NOT_NORMALIZED`, and never rewritten (issues [#447](https://github.com/pkcprotocol/pkc-js/issues/447), [#673](https://github.com/pkcprotocol/pkc-js/issues/673)). So one name is never spelled two ways on the wire. See [A name is valid only in its normalized form](#a-name-is-valid-only-in-its-normalized-form).
 -   `shortAddress` is runtime-only, a truncated `address` for display purposes.
 
 ## Key Functions
@@ -342,7 +383,7 @@ upgraded yet and still publishes such comments, so communities upgrade before th
 | Function                           | File                                     | Purpose                                 |
 | ---------------------------------- | ---------------------------------------- | --------------------------------------- |
 | `getPKCAddressFromPublicKeySync()` | `src/signer/util.ts`                     | Ed25519 public key → IPNS address       |
-| `isStringDomain()`                 | `src/domain-util.ts`                      | Check if a string is a domain name      |
+| `isStringDomain()`                 | `src/domain-util.ts`                     | Check if a string is a domain name      |
 | `getAuthorNameFromWire()`          | `src/publications/publication-author.ts` | Extract name from wire author           |
 | `getCommunityDomainFromWire()`     | `src/community/community-wire.ts`        | Extract domain from wire community      |
 | `buildRuntimeAuthor()`             | `src/publications/publication-author.ts` | Compute `address` from wire + signature |

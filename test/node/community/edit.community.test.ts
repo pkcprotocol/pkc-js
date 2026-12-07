@@ -12,7 +12,8 @@ import {
     mockRpcServerForTests,
     expectCommunityListed,
     expectCommunityNotListed,
-    findListedCommunity
+    findListedCommunity,
+    mockNormalizeName
 } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc, describeIfRpc } from "../../helpers/conditional-tests.js";
 import PKCWsServer from "../../../dist/node/rpc/src/index.js";
@@ -951,6 +952,7 @@ describeSkipIfRpc(`resolveAuthorNameIfNeeded hanging resolver timeout`, async ()
     // Resolver that hangs forever for "hanging-domain.eth", normal for everything else
     const hangingResolver: NameResolver = {
         key: "hanging-resolver",
+        normalize: mockNormalizeName,
         canResolve: ({ name }) => name === "hanging-domain.eth",
         resolve: async () => new Promise(() => {}), // never resolves
         provider: "mock"
