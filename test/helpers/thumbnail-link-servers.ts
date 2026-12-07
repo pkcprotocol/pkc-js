@@ -131,7 +131,17 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                     )
                 );
             else if (req.url === "/page-with-private-og-image") sendHtml(pageWithoutDimensions(`http://127.0.0.1:${originPort}/image.png`));
-            else if (req.url === "/image.png") {
+            else if (req.url === "/page-with-redirecting-og-image")
+                sendHtml(pageWithoutDimensions(`http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/redirect-image-to-loopback`));
+            else if (req.url === "/body-image")
+                // No og:image; the first body <img> carries its size, and the image itself answers 404
+                sendHtml(
+                    `<!doctype html><html><head><title>No og tags</title></head><body><img src="/images/missing.png" width="640" height="480"></body></html>`
+                );
+            else if (req.url === "/redirect-image-to-loopback") {
+                res.writeHead(302, { location: `http://127.0.0.1:${originPort}/image.png` });
+                res.end();
+            } else if (req.url === "/image.png") {
                 res.writeHead(200, { "content-type": "image/png", "content-length": png.length });
                 res.end(png);
             } else if (req.url === "/redirect-to-loopback") {
