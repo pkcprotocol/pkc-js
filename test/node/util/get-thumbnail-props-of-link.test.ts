@@ -134,6 +134,20 @@ describe("getThumbnailPropsOfLink", () => {
             });
         });
 
+        it("keeps the width and height of a body image without probing it", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-body-image-test.example/body-image", community, servers.proxyUrl);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.originRequestUrls()).to.deep.equal(["/body-image"]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: "http://thumbnail-body-image-test.example/images/missing.png",
+                thumbnailUrlWidth: 640,
+                thumbnailUrlHeight: 480
+            });
+        });
+
         it("resolves a relative og:image against the page URL", async () => {
             const { community, emit } = createFakeCommunity();
 
@@ -203,6 +217,22 @@ describe("getThumbnailPropsOfLink", () => {
 
             expect(servers.originRequestUrls()).to.deep.equal([]);
             expect(props).to.equal(undefined);
+        });
+
+        it("does not follow a redirect from an og:image to a private address", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                "http://thumbnail-redirecting-image-test.example/page-with-redirecting-og-image",
+                community,
+                servers.proxyUrl
+            );
+
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-redirecting-og-image", "/redirect-image-to-loopback"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
         });
 
         it("does not probe an og:image on a private address", async () => {

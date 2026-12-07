@@ -4,10 +4,10 @@ import { default as nodeNativeFunctions } from "./native-functions.js";
 import type { KuboRpcClient, NativeFunctions } from "../../types.js";
 import path from "path";
 import assert from "assert";
-import { preview, type PreviewOptions, type PreviewResult } from "linkpeek";
-import { preview as previewWithPinnedDns } from "linkpeek/node";
+import { Readable } from "node:stream";
+import { preview, validateUrl, type PreviewOptions } from "linkpeek";
+import { createPinnedFetch } from "linkpeek/node";
 import { ProxyAgent, fetch as undiciFetch } from "undici";
-import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
 import { PKCError } from "../../pkc-error.js";
 import probe from "probe-image-size";
 import { PKC } from "../../pkc/pkc.js";
@@ -55,28 +55,43 @@ export const getDefaultCommunityDbConfig = async (communityAddress: string, pkc:
     };
 };
 
-async function _getThumbnailUrlOfLink(url: string, proxyHttpUrl?: string) {
+const THUMBNAIL_FETCH_TIMEOUT_MS = 10_000;
+const THUMBNAIL_PAGE_MAX_BYTES = 2_000_000;
+const THUMBNAIL_IMAGE_MAX_BYTES = 2_000_000;
+const THUMBNAIL_MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+let pinnedThumbnailFetch: typeof globalThis.fetch | undefined;
+
+// Links and images come from anonymous authors, so private and internal addresses are refused for them and for
+// every redirect. Without a proxy, each hop's DNS answer is checked and the connection goes to the checked address.
+// With fetchThumbnailUrlsProxyUrl set, the proxy resolves hostnames: IP literals are still refused, but a public
+// name that resolves to a private address is not.
+function createThumbnailFetch(proxyHttpUrl?: string): { fetch: typeof globalThis.fetch; close: () => Promise<void> } {
+    if (!proxyHttpUrl) {
+        pinnedThumbnailFetch ??= createPinnedFetch();
+        return { fetch: pinnedThumbnailFetch, close: async () => {} };
+    }
+    const dispatcher = new ProxyAgent(proxyHttpUrl);
+    const fetchThroughProxy = ((input: string | URL, init?: Parameters<typeof undiciFetch>[1]) =>
+        undiciFetch(input, { ...init, dispatcher })) as unknown as typeof globalThis.fetch;
+    return { fetch: fetchThroughProxy, close: () => dispatcher.destroy() };
+}
+
+async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.fetch) {
     const imageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
     const lowerCaseLink = url.toLowerCase();
     if (imageExtensions.some((ext) => lowerCaseLink.endsWith(ext))) {
         return { thumbnailUrl: url };
     }
 
-    // The link comes from an anonymous author, so private and internal addresses are refused for it and for
-    // every redirect, and at most 2 MB of the page are read. Without a proxy each hop's DNS answer is checked
-    // and pinned; with one, the proxy resolves the name.
-    const options: PreviewOptions = { maxBytes: 2_000_000, timeout: 10_000, includeBodyContent: true };
-    let result: PreviewResult;
-    if (proxyHttpUrl) {
-        const dispatcher = new ProxyAgent(proxyHttpUrl);
-        const fetchThroughProxy = ((input: string | URL, init?: Parameters<typeof undiciFetch>[1]) =>
-            undiciFetch(input, { ...init, dispatcher })) as unknown as typeof globalThis.fetch;
-        try {
-            result = await preview(url, { ...options, fetch: fetchThroughProxy });
-        } finally {
-            await dispatcher.destroy();
-        }
-    } else result = await previewWithPinnedDns(url, options);
+    const options: PreviewOptions = {
+        maxBytes: THUMBNAIL_PAGE_MAX_BYTES,
+        timeout: THUMBNAIL_FETCH_TIMEOUT_MS,
+        includeBodyContent: true,
+        fetch: fetchImpl
+    };
+    const result = await preview(url, options);
 
     if (result.statusCode >= 400) throw new Error(`The link answered with HTTP status ${result.statusCode}`);
     if (!result.image) return undefined;
@@ -94,19 +109,26 @@ export async function getThumbnailPropsOfLink(
     community: RemoteCommunity,
     proxyHttpUrl?: string
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
-    const log = community._log;
+    const thumbnailFetch = createThumbnailFetch(proxyHttpUrl);
+    try {
+        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, thumbnailFetch.fetch);
+    } finally {
+        await thumbnailFetch.close();
+    }
+}
 
-    const agent = proxyHttpUrl
-        ? {
-              http: new HttpProxyAgent({ proxy: proxyHttpUrl }),
-              https: new HttpsProxyAgent({ proxy: proxyHttpUrl })
-          }
-        : undefined;
+async function _getThumbnailPropsOfLink(
+    url: string,
+    community: RemoteCommunity,
+    proxyHttpUrl: string | undefined,
+    fetchImpl: typeof globalThis.fetch
+): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
+    const log = community._log;
 
     let thumbnailOg: Awaited<ReturnType<typeof _getThumbnailUrlOfLink>>;
 
     try {
-        thumbnailOg = await _getThumbnailUrlOfLink(url, proxyHttpUrl);
+        thumbnailOg = await _getThumbnailUrlOfLink(url, fetchImpl);
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK", {
             error: e,
@@ -126,7 +148,7 @@ export async function getThumbnailPropsOfLink(
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
         if (typeof thumbnailHeight !== "number" || thumbnailHeight === 0 || isNaN(thumbnailHeight)) {
-            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, agent);
+            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl);
             if (probedDimensions) {
                 thumbnailHeight = probedDimensions.height;
                 thumbnailWidth = probedDimensions.width;
@@ -149,9 +171,72 @@ export async function getThumbnailPropsOfLink(
     }
 }
 
-async function fetchDimensionsOfImage(imageUrl: string, agent?: any): Promise<{ width: number; height: number } | undefined> {
-    const result = await probe(imageUrl, { agent });
-    if (typeof result?.width === "number") return { width: result.width, height: result.height };
+// Reads the image through the same guarded fetch as the page: every hop is checked, at most
+// THUMBNAIL_IMAGE_MAX_BYTES are read, and probe-image-size stops as soon as it has the dimensions.
+async function fetchDimensionsOfImage(
+    imageUrl: string,
+    fetchImpl: typeof globalThis.fetch
+): Promise<{ width: number; height: number } | undefined> {
+    const controller = new AbortController();
+    const timer = setTimeout(
+        () => controller.abort(new Error(`Fetching the image took longer than ${THUMBNAIL_FETCH_TIMEOUT_MS} ms`)),
+        THUMBNAIL_FETCH_TIMEOUT_MS
+    );
+    try {
+        let url = imageUrl;
+        for (let redirects = 0; ; redirects++) {
+            validateUrl(url);
+            const response = await fetchImpl(url, {
+                redirect: "manual",
+                signal: controller.signal,
+                // The same User-Agent linkpeek sends for the page; some image hosts refuse requests without one
+                headers: { "user-agent": "Twitterbot/1.0" }
+            });
+            if (REDIRECT_STATUSES.has(response.status)) {
+                await response.body?.cancel();
+                const location = response.headers.get("location");
+                if (!location) throw new Error(`The image answered with HTTP status ${response.status} and no location`);
+                if (redirects >= THUMBNAIL_MAX_REDIRECTS)
+                    throw new Error(`The image redirected more than ${THUMBNAIL_MAX_REDIRECTS} times`);
+                url = new URL(location, url).href;
+                continue;
+            }
+            if (!response.ok || !response.body) {
+                await response.body?.cancel();
+                throw new Error(`The image answered with HTTP status ${response.status}`);
+            }
+            const reader = response.body.getReader();
+            const imageStream = Readable.from(
+                (async function* () {
+                    let bytesRead = 0;
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) return;
+                            bytesRead += value.byteLength;
+                            if (bytesRead > THUMBNAIL_IMAGE_MAX_BYTES)
+                                throw new Error(`The image has no readable dimensions in its first ${THUMBNAIL_IMAGE_MAX_BYTES} bytes`);
+                            yield value;
+                        }
+                    } finally {
+                        await reader.cancel().catch(() => {});
+                    }
+                })()
+            );
+            const onAbort = () => imageStream.destroy(controller.signal.reason);
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            try {
+                const result = await probe(imageStream);
+                if (typeof result?.width === "number") return { width: result.width, height: result.height };
+                return undefined;
+            } finally {
+                controller.signal.removeEventListener("abort", onAbort);
+                imageStream.destroy();
+            }
+        }
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 export const nativeFunctions: NativeFunctions = nodeNativeFunctions;
