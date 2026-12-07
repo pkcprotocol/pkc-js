@@ -241,6 +241,7 @@ for (const editKey of ["address", "name"] as const) {
         let community: LocalCommunity | RpcLocalCommunity;
         let ethAddress: string;
         let bsoAddress: string;
+        let postPublishedOnKey: Comment;
         let postPublishedOnEth: Comment;
         let postPublishedOnBso: Comment;
         let pkcResolverRecords: Map<string, string | undefined>;
@@ -285,8 +286,9 @@ for (const editKey of ["address", "name"] as const) {
             await community.start();
             await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
 
-            const publishedPost = await publishRandomPost({ communityAddress: community.address, pkc: pkc }); // ensure posts are non-empty before edits
-            await waitTillPostInCommunityPages(publishedPost as Comment & { cid: string }, pkc);
+            // published while the community has no name, so it is signed for the key and stays listed under any name
+            postPublishedOnKey = await publishRandomPost({ communityAddress: community.address, pkc: pkc });
+            await waitTillPostInCommunityPages(postPublishedOnKey as Comment & { cid: string }, pkc);
         });
 
         afterAll(async () => {
@@ -340,12 +342,14 @@ for (const editKey of ["address", "name"] as const) {
 
         // `x.eth` and `x.bso` are different names (issue #636), so a post signed for the .eth name is not a post of the
         // community once it is named .bso. bso-eth-different-names.community.test.ts covers the rule itself
-        it(`the post published under the .eth name is not listed after the edit to .bso`, async () => {
+        // The post signed for the key has to stay: without it, pages that lost every post would pass too
+        it(`the post published under the .eth name is not listed after the edit to .bso, the one signed for the key still is`, async () => {
             const cidsInHot = () => (community.posts.pages.hot?.comments ?? []).map((comment) => comment.cid);
             await resolveWhenConditionIsTrue({
                 toUpdate: community,
-                predicate: async () => !cidsInHot().includes(postPublishedOnEth.cid)
+                predicate: async () => cidsInHot().includes(postPublishedOnKey.cid!) && !cidsInHot().includes(postPublishedOnEth.cid!)
             });
+            expect(cidsInHot()).to.include(postPublishedOnKey.cid);
             expect(cidsInHot()).to.not.include(postPublishedOnEth.cid);
         });
 

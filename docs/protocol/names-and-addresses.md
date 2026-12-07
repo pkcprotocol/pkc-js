@@ -2,7 +2,7 @@
 
 ## Summary
 
-Authors and communities are identified by an `address`, which is computed at runtime as `name || publicKey`. A `name` is an optional domain (for example `.bso`) that resolves to a public key. If no domain is set, the address is the IPNS public key derived from the Ed25519 signing key.
+Authors and communities are identified by an `address`, which is computed at runtime as `name || publicKey`. A `name` is an optional domain (for example `.bso`) that resolves to a public key. If no domain is set, the address is the IPNS public key derived from the Ed25519 signing key, or for a community published through a delegated IPNS chain, its anchor key (see the exception below).
 
 ## The Address Formula
 
