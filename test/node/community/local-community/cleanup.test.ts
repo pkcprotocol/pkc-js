@@ -18,6 +18,7 @@ import {
     repinCommentUpdateIfNeeded,
     repinCommentsIPFSIfNeeded,
     rmUnneededMfsPaths,
+    unpinPinsLeftUnreferenced,
     unpinStaleCids
 } from "../../../../dist/node/runtime/node/community/local-community/cleanup.js";
 import Storage from "../../../../dist/node/runtime/node/storage.js";
@@ -680,6 +681,57 @@ describe("cleanup: unpinStaleCids", () => {
         await unpinStaleCids(community);
 
         expect(getDefaultKuboRpcClient).not.toHaveBeenCalled();
+    });
+});
+
+describe("cleanup: unpinPinsLeftUnreferenced", () => {
+    const communityWith = (unpinQueue: ReturnType<typeof createFakeUnpinQueue>, pinRm: (cid: string) => Promise<void>) =>
+        ({
+            _log: testLog,
+            address: "community.bso",
+            _dbHandler: unpinQueue,
+            _blocksToRm: [] as string[],
+            _clientsManager: { getDefaultKuboRpcClient: () => ({ _client: { pin: { rm: pinRm } } }) }
+        }) as unknown as LocalCommunity;
+
+    it("unpins what a cycle pinned and never came to name", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.recordPinsAboutToBeMade(["QmLeftBehind"]);
+        const pinRm = vi.fn(async (_cid: string) => {});
+
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm.mock.calls.map((call) => call[0])).to.deep.equal(["QmLeftBehind"]);
+        expect(unpinQueue.unpinAfterByCid.size).to.equal(0);
+    });
+
+    // A community whose cycles keep failing never reaches the unpin pass of the publish step, so this is the only
+    // pass that can try again a pin whose removal failed
+    it("tries again a due cid whose unpin failed in an earlier cycle, when this cycle left nothing new behind", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.recordPinsAboutToBeMade(["QmLeftBehind"]);
+        const failingPinRm = vi.fn(async (_cid: string) => {
+            throw Error("kubo is busy");
+        });
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, failingPinRm));
+        expect(unpinQueue.queryCidsQueuedForUnpin(Date.now())).to.deep.equal(["QmLeftBehind"]);
+
+        const pinRm = vi.fn(async (_cid: string) => {});
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm.mock.calls.map((call) => call[0])).to.deep.equal(["QmLeftBehind"]);
+        expect(unpinQueue.unpinAfterByCid.size).to.equal(0);
+    });
+
+    it("leaves a superseded cid pinned while its grace period lasts", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.queueCidsForUnpin(["QmSuperseded"]);
+        const pinRm = vi.fn(async (_cid: string) => {});
+
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm).not.toHaveBeenCalled();
+        expect(unpinQueue.queryCidsQueuedForUnpin()).to.deep.equal(["QmSuperseded"]);
     });
 });
 

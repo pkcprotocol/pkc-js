@@ -222,7 +222,154 @@ describeSkipIfRpc("v51 -> v52 DB migration (the unpin queue becomes the unrefere
     });
 });
 
-// The rules of the table, on a database at the current version
+// A v51 database with the stored state and CommentUpdate rows the caller gives it, ready to be migrated
+async function createV51Database({
+    state,
+    repliesByCid
+}: {
+    state: Record<string, unknown>;
+    repliesByCid: Record<string, unknown>;
+}): Promise<DbHandler> {
+    const fakeCommunity: FakeCommunity = {
+        address: COMMUNITY_ADDRESS,
+        _pkc: { noData: true, dataPath: undefined },
+        _getDbInternalState: () => fakeCommunity._dbHandler!.keyvGet(STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]),
+        raw: {},
+        _blocksToRm: [],
+        _mfsPathsToRemove: new Set<string>(),
+        _editsStoredNotApplied: new Set(),
+        _log: testLog,
+        _clientsManager: {}
+    };
+    const handler = new DbHandler(fakeCommunity as unknown as LocalCommunity);
+    fakeCommunity._dbHandler = handler;
+    await handler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
+    await handler.createOrMigrateTablesIfNeeded();
+    const priv = getPrivate(handler);
+    const db = priv._db;
+    db.exec("DROP TABLE unreferencedPins");
+    const author = { address: signers[1].address };
+    const insertComment = db.prepare(
+        `INSERT INTO comments (cid, authorSignerAddress, author, postCid, communityPublicKey, content, timestamp, signature,
+            depth, protocolVersion, insertedAt)
+         VALUES (?, ?, ?, ?, ?, 'content', ?, ?, 0, '1.0.0', ?)`
+    );
+    const insertUpdate = db.prepare(
+        `INSERT INTO commentUpdates (cid, upvoteCount, downvoteCount, replyCount, childCount, updatedAt, protocolVersion, signature,
+            replies, publishedToPostUpdatesMFS, insertedAt)
+         VALUES (?, 0, 0, 1, 1, ?, '1.0.0', ?, ?, 1, ?)`
+    );
+    Object.entries(repliesByCid).forEach(([cid, replies], i) => {
+        const sig = JSON.stringify({ ...signature, signature: `sig-${i}` });
+        insertComment.run(cid, author.address, JSON.stringify(author), cid, COMMUNITY_ADDRESS, now - 300, sig, now - 300);
+        insertUpdate.run(cid, now - 100, sig, JSON.stringify(replies), now - 100);
+    });
+    await handler.keyvSet(STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY], {
+        address: COMMUNITY_ADDRESS,
+        createdAt: now - 1000,
+        updatedAt: now - 100,
+        protocolVersion: "1.0.0",
+        encryption: { type: "ed25519-aes-gcm", publicKey: signers[0].publicKey },
+        signer: {
+            type: "ed25519",
+            publicKey: signers[0].publicKey,
+            privateKey: signers[0].privateKey,
+            address: signers[0].address,
+            shortAddress: signers[0].address.slice(8).slice(0, 12)
+        },
+        settings: { challenges: [] },
+        challenges: [],
+        _usingDefaultChallenge: false,
+        _internalStateUpdateId: "v51-uuid",
+        _pendingEditProps: [],
+        _mfsPathsToRemove: [],
+        updateCid: "QmV52UpdateCid",
+        ...state
+    });
+    priv._purgeCommentsWithInvalidSchemaOrSignature = async () => {};
+    priv._purgeCommentEditsWithInvalidSchemaOrSignature = async () => {};
+    priv._purgePublicationTablesWithDuplicateSignatures = async () => {};
+    db.pragma("user_version = 51");
+    priv._createdTables = false;
+    return handler;
+}
+
+// Uses DbHandler directly (Node-only) and seeds the private internal state; cannot run under RPC.
+describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not show (issue #671)", () => {
+    const opened: DbHandler[] = [];
+    afterAll(() => opened.forEach((handler) => handler.destoryConnection()));
+
+    // More cids than one queue write holds, so the queue is written to while the rows are still being read
+    it("queues the reply pages of a board that has more of them than one write holds", async () => {
+        const pagesOf = (post: number) => Array.from({ length: 400 }, (_, i) => `QmV52Post${post}Page${i}`);
+        const handler = await createV51Database({
+            state: {},
+            repliesByCid: {
+                QmV52ManyA: { best: { allPageCids: pagesOf(0) } },
+                QmV52ManyB: { best: { allPageCids: pagesOf(1) } },
+                QmV52ManyC: { best: { allPageCids: pagesOf(2) } }
+            }
+        });
+        opened.push(handler);
+        await handler.createOrMigrateTablesIfNeeded();
+        expect(handler.queryCidsQueuedForUnpin()).to.have.members([...pagesOf(0), ...pagesOf(1), ...pagesOf(2)]);
+    });
+
+    // The form a sort was stored in before it listed every page: the cid of the first page that is not preloaded
+    it("queues the page a sort entry of the older stored form points at with nextCid", async () => {
+        const handler = await createV51Database({
+            state: { posts: { hot: { commentCids: ["QmV52Legacy"], nextCid: "QmV52PostsLegacyNextPage" } } },
+            repliesByCid: { QmV52Legacy: { best: { commentCids: ["QmV52SomeReply"], nextCid: "QmV52RepliesLegacyNextPage" } } }
+        });
+        opened.push(handler);
+        await handler.createOrMigrateTablesIfNeeded();
+        expect(handler.queryCidsQueuedForUnpin()).to.have.members(["QmV52RepliesLegacyNextPage", "QmV52PostsLegacyNextPage"]);
+    });
+
+    // A challenge package that is not installed makes the migration throw while it rebuilds the stored challenges,
+    // which is after the tables are migrated. start() throws until the owner installs it (issue #428), and the
+    // migration that runs then must still move what was waiting to be unpinned.
+    it("moves the cids waiting in the stored state even when the migration first fails after its tables are migrated", async () => {
+        const handler = await createV51Database({
+            state: {
+                settings: { challenges: [{ path: "/a/challenge/file/that/is/not/there.js" }] },
+                _cidsToUnPin: ["QmV52WaitingThroughAFailedMigration"],
+                posts: { hot: { allPageCids: ["QmV52PostsPageThroughAFailedMigration"] } }
+            },
+            repliesByCid: {}
+        });
+        opened.push(handler);
+        await expect(handler.createOrMigrateTablesIfNeeded()).rejects.toThrow();
+
+        // the owner fixes the settings and starts the community again
+        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+        await handler.initDbIfNeeded();
+        const stored = (await handler.keyvGet(stateKey)) as Record<string, unknown>;
+        await handler.keyvSet(stateKey, { ...stored, settings: { challenges: [] } });
+        getPrivate(handler)._createdTables = false;
+        await handler.createOrMigrateTablesIfNeeded();
+
+        expect(handler.queryCidsQueuedForUnpin()).to.include.members([
+            "QmV52WaitingThroughAFailedMigration",
+            "QmV52PostsPageThroughAFailedMigration"
+        ]);
+        expect((await handler.keyvGet(stateKey)) as Record<string, unknown>).to.not.have.property("_cidsToUnPin");
+    });
+
+    // delete() opens the database of a community without migrating it, and unpins everything through the queue
+    it("has a queue on a database that was never migrated to v52", async () => {
+        const handler = await createV51Database({ state: {}, repliesByCid: {} });
+        opened.push(handler);
+        expect(handler.countCidsQueuedForUnpin()).to.equal(0);
+        expect(handler.queryCidsQueuedForUnpin()).to.deep.equal([]);
+        handler.queueCidsForUnpin(["QmV52QueuedWithoutAMigration"], 0);
+        expect(handler.queryCidsQueuedForUnpin(Date.now())).to.deep.equal(["QmV52QueuedWithoutAMigration"]);
+        expect(handler.queuePinsLeftUnreferenced()).to.equal(0);
+    });
+});
+
+// The rules of the table, on a database at the current version. Uses DbHandler directly (Node-only), so it cannot
+// run under RPC: the RPC client has no DbHandler.
 describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
     let dbHandler: DbHandler;
     const rows = () =>

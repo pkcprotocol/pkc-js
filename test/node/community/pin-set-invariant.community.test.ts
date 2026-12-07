@@ -297,6 +297,40 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         await expectNoLeakedPins(secondRun.address);
     });
 
+    // The record is added, pinned and published under the community's IPNS name before the state that names it is
+    // stored. When that last write fails, the database still names the previous record, and the one readers are
+    // being pointed at must not be taken for a pin nothing names.
+    it("keeps the published record, its stats and its posts pages pinned when storing the state after the publish fails", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+
+        const updateDbInternalState = community._updateDbInternalState.bind(community);
+        let failedStores = 0;
+        community._updateDbInternalState = (async (...args: Parameters<typeof updateDbInternalState>) => {
+            // the whole record is stored through a function, once the cycle has published it
+            if (typeof args[0] === "function" && failedStores === 0) {
+                failedStores++;
+                throw Error("pin-set invariant test: refusing to store the state of the record that was just published");
+            }
+            return updateDbInternalState(...args);
+        }) as typeof community._updateDbInternalState;
+        community.on("error", () => {});
+
+        const updateCidBefore = community.updateCid;
+        await publishRandomPost({ communityAddress: community.address, pkc });
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => failedStores > 0, eventName: "error" });
+        expect(community.updateCid, "the cycle should have published a new record before its state store failed").to.not.equal(
+            updateCidBefore
+        );
+        const published = [community.updateCid!, community.statsCid!, ...Object.values(community.posts.pageCids)];
+        await community.stop();
+
+        const client = kuboClientOf(pkc);
+        const notPinned: string[] = [];
+        for (const cid of published) if (!(await isPinned(client, cid))) notPinned.push(cid);
+        expect(notPinned, "cids of the published record that are not pinned anymore").to.deep.equal([]);
+    });
+
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
         const firstRun = await startCommunityWithPagesInBlocks(pkc);
         const { post } = await publishPostWithReply(firstRun, pkc);
