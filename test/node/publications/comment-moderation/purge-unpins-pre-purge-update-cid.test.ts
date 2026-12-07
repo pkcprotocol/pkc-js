@@ -122,6 +122,8 @@ describeSkipIfRpc("Purge flush unpins the pre-purge community update cid (issue 
         // embedding the post, so the interceptor gets to hold that exact cycle while the purge
         // runs to completion
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+        // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+        community._communityUpdateTrigger = true;
 
         const raceDeadline = Date.now() + 60_000;
         while (!raceExercised) {

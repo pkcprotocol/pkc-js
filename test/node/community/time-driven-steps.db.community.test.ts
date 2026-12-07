@@ -11,6 +11,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.js";
+import { nextTimeDrivenStepDueAtMs } from "../../../dist/node/runtime/node/community/local-community/between-cycles.js";
+import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import Logger from "@pkcprotocol/pkc-logger";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { CommentsTableRowInsert, CommentUpdatesTableRowInsert } from "../../../dist/node/publications/comment/types.js";
@@ -249,6 +251,60 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
             expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(undefined);
             setClock(T0 + 100 * 365 * 86400);
             expect(flagged()).to.have.length(0);
+        });
+    });
+
+    // Not a step that time gives work to, but one a cycle can leave behind: a publication stored while the cycle was
+    // running, after it had read which comments to update, and posts the cycle itself marked to be written again (a
+    // postUpdates bucket that MFS lost). Their rows say so in the DB and nothing asks for a record. The cycle every
+    // publishInterval used to find them; now the loop asks after each cycle whether any is left.
+    describe("comments a cycle left flagged for an update", () => {
+        const dueAtMs = (communityUpdateTrigger = false) =>
+            nextTimeDrivenStepDueAtMs({
+                settings: {},
+                postUpdates: undefined,
+                _postUpdatesBuckets: POST_UPDATES_BUCKETS,
+                _communityUpdateTrigger: communityUpdateTrigger,
+                _dbHandler: dbHandler
+            } as unknown as LocalCommunity);
+
+        it("nothing is due in a community whose comments all have their CommentUpdate written", () => {
+            const post = insertComment({ timestamp: T0 });
+            insertPublishedCommentUpdate(post, { updatedAt: T0, postUpdatesBucket: 3153600000 });
+            setClock(T0 + 10);
+            expect(dbHandler.queryHasCommentsToBeUpdated()).to.equal(false);
+            expect(dueAtMs()).to.equal(undefined);
+        });
+
+        it("a cycle is due at once for a comment stored with no CommentUpdate yet", () => {
+            const post = insertComment({ timestamp: T0 });
+            insertPublishedCommentUpdate(post, { updatedAt: T0, postUpdatesBucket: 3153600000 });
+            setClock(T0 + 10);
+            insertComment({ timestamp: T0 + 10 });
+            expect(dbHandler.queryHasCommentsToBeUpdated()).to.equal(true);
+            expect(dueAtMs()).to.be.at.most(Date.now());
+        });
+
+        it("a cycle is due at once for a post marked to be written to its postUpdates bucket again", () => {
+            const post = insertComment({ timestamp: T0 });
+            insertPublishedCommentUpdate(post, { updatedAt: T0, postUpdatesBucket: 3153600000 });
+            setClock(T0 + 10);
+            dbHandler.forceUpdateOnAllCommentsWithCid([post.cid]);
+            expect(dbHandler.queryHasCommentsToBeUpdated()).to.equal(true);
+            expect(dueAtMs()).to.be.at.most(Date.now());
+        });
+
+        it("the DB is not asked when a record was already asked for: the cycle that follows looks for itself", () => {
+            insertComment({ timestamp: T0 });
+            const query = vi.spyOn(dbHandler, "queryHasCommentsToBeUpdated");
+            expect(dueAtMs(true)).to.equal(undefined);
+            expect(query).not.toHaveBeenCalled();
+        });
+
+        it("asking leaves the comments flagged for the cycle that follows", () => {
+            insertComment({ timestamp: T0 });
+            expect(dbHandler.queryHasCommentsToBeUpdated()).to.equal(true);
+            expect(dbHandler.queryCommentsToBeUpdated()).to.have.length(1);
         });
     });
 });
