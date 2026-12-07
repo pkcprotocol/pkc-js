@@ -151,6 +151,9 @@ async function _getThumbnailPropsOfLink(
     if (!thumbnailOg) return undefined;
 
     try {
+        // Readers' clients load the published thumbnail, so it gets the same address check as the probe even when
+        // the page already gives the size and nothing here fetches it
+        validateUrl(thumbnailOg.thumbnailUrl);
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
         if (typeof thumbnailHeight !== "number" || thumbnailHeight === 0 || isNaN(thumbnailHeight)) {

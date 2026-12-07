@@ -257,5 +257,20 @@ describe("getThumbnailPropsOfLink", () => {
 
             expect(servers.originRequestUrls()).to.deep.equal(["/page-with-private-og-image"]);
         });
+
+        it("does not return an og:image on a private address when the page gives its size", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                "http://thumbnail-private-image-test.example/page-with-sized-private-og-image",
+                community,
+                servers.proxyUrl
+            );
+
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-sized-private-og-image"]);
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+        });
     });
 });

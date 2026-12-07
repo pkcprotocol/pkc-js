@@ -135,6 +135,8 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                     )
                 );
             else if (req.url === "/page-with-private-og-image") sendHtml(pageWithoutDimensions(`http://127.0.0.1:${originPort}/image.png`));
+            else if (req.url === "/page-with-sized-private-og-image")
+                sendHtml(pageWithDimensions(`http://127.0.0.1:${originPort}/image.png`));
             else if (req.url === "/page-with-redirecting-og-image")
                 sendHtml(pageWithoutDimensions(`http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/redirect-image-to-loopback`));
             else if (req.url === "/body-image")
