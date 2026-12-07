@@ -420,14 +420,24 @@ async function publishCommunityRecordToIpns(
     community._postsAllPageCids = build.newPostsAllPageCids;
     await unpinStaleCids(community, { cycleStartedAtMs });
     if (community._blocksToRm.length > 0) {
-        const removedBlocks = await removeBlocksFromKuboNode({
-            ipfsClient: community._clientsManager.getDefaultKuboRpcClient()._client,
-            log,
-            cids: community._blocksToRm,
-            options: { force: true }
-        });
-        log("_resolveIpnsAndLogIfPotentialProblematicSequence: Removed blocks", removedBlocks, "from kubo node");
-        community._blocksToRm = community._blocksToRm.filter((blockCid) => !removedBlocks.includes(blockCid));
+        // The record is published by now, so a removal kubo refuses must not end the cycle before the state naming
+        // that record is stored: the database would keep naming the record just superseded and unpinned, and the
+        // pins of the published one would be named by nothing (issue #671). The blocks stay queued for the next cycle.
+        try {
+            const removedBlocks = await removeBlocksFromKuboNode({
+                ipfsClient: community._clientsManager.getDefaultKuboRpcClient()._client,
+                log,
+                cids: community._blocksToRm,
+                options: { force: true }
+            });
+            log("_resolveIpnsAndLogIfPotentialProblematicSequence: Removed blocks", removedBlocks, "from kubo node");
+            community._blocksToRm = community._blocksToRm.filter((blockCid) => !removedBlocks.includes(blockCid));
+        } catch (e) {
+            log.error(
+                `_resolveIpnsAndLogIfPotentialProblematicSequence: Failed to remove ${community._blocksToRm.length} blocks of purged content from kubo node, will try again in the next cycle`,
+                e
+            );
+        }
     }
     const configuredPubsubTopic = community.pubsubTopic;
     // A pubsubTopic edit is applied to the instance through the published record, so while the exchange

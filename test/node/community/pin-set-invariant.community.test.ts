@@ -7,7 +7,7 @@
 // budget), records every cid the node was asked to pin, stops the community, and then checks each
 // recorded cid that is still pinned against what the stopped community's database names.
 
-import { beforeAll, beforeEach, afterAll, expect } from "vitest";
+import { beforeAll, beforeEach, afterAll, expect, vi } from "vitest";
 import Database from "better-sqlite3";
 import path from "node:path";
 import {
@@ -329,6 +329,33 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         const notPinned: string[] = [];
         for (const cid of published) if (!(await isPinned(client, cid))) notPinned.push(cid);
         expect(notPinned, "cids of the published record that are not pinned anymore").to.deep.equal([]);
+    });
+
+    // A purge leaves blocks for the cycle to remove from Kubo once its record is published. When Kubo refuses, the
+    // record is out already: the cycle must still store the state that names it, or its pins are named by nothing.
+    it("after kubo refuses to remove the blocks of a purge, once the record is published", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+
+        const client = kuboClientOf(pkc);
+        const blockRm = client.block.rm;
+        let refusals = 0;
+        client.block.rm = (() => {
+            refusals++;
+            throw Error("pin-set invariant test: kubo refuses to remove the block");
+        }) as typeof client.block.rm;
+        community.on("error", () => {});
+        try {
+            community._blocksToRm.push("QmYwAPJzv5CZsnAzt8auVTLcAckU4iigFsMNBvYHiYAv5k"); // as a purge would
+            await publishRandomPost({ communityAddress: community.address, pkc });
+            // one attempt and three retries, 2, 4 and 8 seconds apart, then the cycle goes on or fails
+            await vi.waitFor(() => expect(refusals).to.be.at.least(4), { timeout: 60_000, interval: 200 });
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            await community.stop();
+        } finally {
+            client.block.rm = blockRm;
+        }
+        await expectNoLeakedPins(community.address);
     });
 
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
