@@ -109,11 +109,14 @@ export async function getThumbnailPropsOfLink(
     community: RemoteCommunity,
     proxyHttpUrl?: string
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
-    const thumbnailFetch = createThumbnailFetch(proxyHttpUrl);
+    let thumbnailFetch: ReturnType<typeof createThumbnailFetch> | undefined;
     try {
-        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, thumbnailFetch.fetch);
+        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, () => {
+            thumbnailFetch = createThumbnailFetch(proxyHttpUrl);
+            return thumbnailFetch.fetch;
+        });
     } finally {
-        await thumbnailFetch.close();
+        await thumbnailFetch?.close();
     }
 }
 
@@ -121,13 +124,16 @@ async function _getThumbnailPropsOfLink(
     url: string,
     community: RemoteCommunity,
     proxyHttpUrl: string | undefined,
-    fetchImpl: typeof globalThis.fetch
+    createFetch: () => typeof globalThis.fetch
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
     const log = community._log;
 
+    let fetchImpl: typeof globalThis.fetch;
     let thumbnailOg: Awaited<ReturnType<typeof _getThumbnailUrlOfLink>>;
 
     try {
+        // Created here so that a malformed fetchThumbnailUrlsProxyUrl ends in the same error as a failed fetch
+        fetchImpl = createFetch();
         thumbnailOg = await _getThumbnailUrlOfLink(url, fetchImpl);
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK", {
@@ -231,6 +237,10 @@ async function fetchDimensionsOfImage(
                 return undefined;
             } finally {
                 controller.signal.removeEventListener("abort", onAbort);
+                // probe resolves as soon as it has the header, possibly while a read is still pending. destroy()
+                // alone would queue the generator's return() behind that read, so a host that stalls after the
+                // header would keep its connection open. Cancelling the reader first settles the read and closes it.
+                await reader.cancel().catch(() => {});
                 imageStream.destroy();
             }
         }

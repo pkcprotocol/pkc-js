@@ -82,6 +82,8 @@ export interface ThumbnailLinkOriginRequest {
     url: string;
     secure: boolean;
     clientPort: number;
+    /** Whether the connection this request came in on has closed */
+    connectionClosed: boolean;
 }
 
 export interface ThumbnailLinkServers {
@@ -115,7 +117,9 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     const handleOriginRequest =
         ({ secure }: { secure: boolean }) =>
         (req: http.IncomingMessage, res: http.ServerResponse): void => {
-            originRequests.push({ url: req.url!, secure, clientPort: req.socket.remotePort! });
+            const originRequest = { url: req.url!, secure, clientPort: req.socket.remotePort!, connectionClosed: false };
+            originRequests.push(originRequest);
+            req.socket.once("close", () => (originRequest.connectionClosed = true));
             const sendHtml = (html: string): void => {
                 res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
                 res.end(html);
@@ -144,6 +148,10 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             } else if (req.url === "/image.png") {
                 res.writeHead(200, { "content-type": "image/png", "content-length": png.length });
                 res.end(png);
+            } else if (req.url === "/stalled-image.png") {
+                // Sends the PNG header, which is all the probe needs, then stalls without ending the response
+                res.writeHead(200, { "content-type": "image/png" });
+                res.write(png.subarray(0, png.length - 12));
             } else if (req.url === "/redirect-to-loopback") {
                 res.writeHead(302, { location: `http://127.0.0.1:${originPort}/page` });
                 res.end();
