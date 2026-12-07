@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.0.174](https://github.com/pkcprotocol/pkc-js/compare/v0.0.173...v0.0.174) (2026-12-07)
+
 ## [0.0.173](https://github.com/pkcprotocol/pkc-js/compare/v0.0.172...v0.0.173) (2026-12-07)
 
 ### ⚠ BREAKING CHANGES
