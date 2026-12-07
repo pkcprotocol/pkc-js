@@ -4,7 +4,9 @@ import { default as nodeNativeFunctions } from "./native-functions.js";
 import type { KuboRpcClient, NativeFunctions } from "../../types.js";
 import path from "path";
 import assert from "assert";
-import scraper from "open-graph-scraper";
+import { preview, type PreviewOptions, type PreviewResult } from "linkpeek";
+import { preview as previewWithPinnedDns } from "linkpeek/node";
+import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
 import { PKCError } from "../../pkc-error.js";
 import probe from "probe-image-size";
@@ -12,7 +14,6 @@ import { PKC } from "../../pkc/pkc.js";
 import { STORAGE_KEYS } from "../../constants.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
 import os from "os";
-import type { OpenGraphScraperOptions } from "open-graph-scraper/types";
 // kubo-rpc-client (~371 modules) is dynamic-imported inside createKuboRpcClient (below) so it stays
 // off the eager import path; only a PKC that actually constructs a kubo client pays for it.
 import type { Logger } from "@pkcprotocol/pkc-logger";
@@ -54,36 +55,36 @@ export const getDefaultCommunityDbConfig = async (communityAddress: string, pkc:
     };
 };
 
-async function _getThumbnailUrlOfLink(url: string, agent?: { https: any; http: any }) {
+async function _getThumbnailUrlOfLink(url: string, proxyHttpUrl?: string) {
     const imageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
     const lowerCaseLink = url.toLowerCase();
     if (imageExtensions.some((ext) => lowerCaseLink.endsWith(ext))) {
         return { thumbnailUrl: url };
     }
 
-    const options: OpenGraphScraperOptions & { agent?: { https: any; http: any } } = {
-        url,
-        fetchOptions: {
-            // not sure which prop is used here, but let's use both
-            //@ts-expect-error
-            downloadLimit: 2000000,
-            size: 2000000
+    // The link comes from an anonymous author, so private and internal addresses are refused for it and for
+    // every redirect, and at most 2 MB of the page are read. Without a proxy each hop's DNS answer is checked
+    // and pinned; with one, the proxy resolves the name.
+    const options: PreviewOptions = { maxBytes: 2_000_000, timeout: 10_000, includeBodyContent: true };
+    let result: PreviewResult;
+    if (proxyHttpUrl) {
+        const dispatcher = new ProxyAgent(proxyHttpUrl);
+        const fetchThroughProxy = ((input: string | URL, init?: Parameters<typeof undiciFetch>[1]) =>
+            undiciFetch(input, { ...init, dispatcher })) as unknown as typeof globalThis.fetch;
+        try {
+            result = await preview(url, { ...options, fetch: fetchThroughProxy });
+        } finally {
+            await dispatcher.destroy();
         }
-    };
+    } else result = await previewWithPinnedDns(url, options);
 
-    if (agent) options["agent"] = agent;
-
-    const res = await scraper(options);
-
-    if (res.error) {
-        throw res;
-    }
-    if (!res?.result?.ogImage) return undefined;
+    if (result.statusCode >= 400) throw new Error(`The link answered with HTTP status ${result.statusCode}`);
+    if (!result.image) return undefined;
 
     return {
-        thumbnailUrl: res.result.ogImage[0].url,
-        thumbnailUrlWidth: Number(res.result.ogImage[0].width),
-        thumbnailUrlHeight: Number(res.result.ogImage[0].height)
+        thumbnailUrl: result.image,
+        thumbnailUrlWidth: result.imageWidth ?? undefined,
+        thumbnailUrlHeight: result.imageHeight ?? undefined
     };
 }
 
@@ -105,7 +106,7 @@ export async function getThumbnailPropsOfLink(
     let thumbnailOg: Awaited<ReturnType<typeof _getThumbnailUrlOfLink>>;
 
     try {
-        thumbnailOg = await _getThumbnailUrlOfLink(url, agent);
+        thumbnailOg = await _getThumbnailUrlOfLink(url, proxyHttpUrl);
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK", {
             error: e,
