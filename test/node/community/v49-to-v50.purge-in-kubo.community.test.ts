@@ -43,7 +43,9 @@ const UPGRADES_THAT_PURGE = [
         title: "v51 → v52 DB migration: what kubo holds after the purge (#669)",
         // the post is in the format from before the community rename. Its replies are in the current one and go with it
         markPostAndStampVersion: (sqlite: Database.Database, postCid: string) => {
-            sqlite.prepare("UPDATE comments SET extraProps = json_object('subplebbitAddress', communityPublicKey) WHERE cid = ?").run(postCid);
+            sqlite
+                .prepare("UPDATE comments SET extraProps = json_object('subplebbitAddress', communityPublicKey) WHERE cid = ?")
+                .run(postCid);
             sqlite.pragma("user_version = 51");
         }
     }

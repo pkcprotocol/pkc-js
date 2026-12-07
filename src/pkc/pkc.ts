@@ -961,7 +961,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                 }
             }
         }
-
     }
 
     protected async _waitForCommunitiesToBeDefined() {

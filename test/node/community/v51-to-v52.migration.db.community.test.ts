@@ -224,7 +224,11 @@ const createMigratedDb = async ({
     const moderateMissingComment: Store["moderateMissingComment"] = (missingCid, signedFor, commentModeration, authorOfLabel) => {
         const authorRow = authorOfLabel ? dbHandler.queryComment(cids[authorOfLabel]) : undefined;
         if (authorOfLabel && !authorRow) throw Error(`the comment ${authorOfLabel} is not stored`);
-        insertModeration({ commentCid: missingCid, targetAuthorSignerAddress: authorRow?.authorSignerAddress }, signedFor, commentModeration);
+        insertModeration(
+            { commentCid: missingCid, targetAuthorSignerAddress: authorRow?.authorSignerAddress },
+            signedFor,
+            commentModeration
+        );
     };
 
     // What the community had published for the comment before the upgrade: for a post, its CommentUpdate file in a
@@ -377,15 +381,30 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
                     moderate("new-post", OLD, { removed: true });
                     moderate("new-key-only-post", NEW, { locked: true }, { signedAuthorAddress: true });
                     moderate("post-of-old-banned-author", OLD, { author: { banExpiresAt: farFuture } });
-                    moderateMissingComment("QmOldModerationOfAMissingComment", OLD, { author: { banExpiresAt: farFuture } }, "new-key-only-post");
+                    moderateMissingComment(
+                        "QmOldModerationOfAMissingComment",
+                        OLD,
+                        { author: { banExpiresAt: farFuture } },
+                        "new-key-only-post"
+                    );
                     // in the current format, on a comment this migration purges: go with it, unless they act on the author
                     moderate("new-reply-under-old-post", NEW, { removed: true });
                     moderate("new-reply-under-new-reply-under-old-post", NEW, { author: { banExpiresAt: farFuture } });
                     // in the current format, on a comment that was already gone
                     moderateMissingComment("QmPurgedBefore1", NEW, { purged: true });
                     moderateMissingComment("QmPurgedBefore1", NEW, { removed: true, reason: "spam" });
-                    moderateMissingComment("QmPurgedBefore2", NEW, { purged: true, author: { banExpiresAt: farFuture } }, "post-of-banned-author");
-                    moderateMissingComment("QmPurgedBefore3", NEW, { author: { flairs: [{ text: "known spammer" }] } }, "post-of-banned-author");
+                    moderateMissingComment(
+                        "QmPurgedBefore2",
+                        NEW,
+                        { purged: true, author: { banExpiresAt: farFuture } },
+                        "post-of-banned-author"
+                    );
+                    moderateMissingComment(
+                        "QmPurgedBefore3",
+                        NEW,
+                        { author: { flairs: [{ text: "known spammer" }] } },
+                        "post-of-banned-author"
+                    );
                 }
             });
         }, 300_000);
