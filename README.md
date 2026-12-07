@@ -147,7 +147,7 @@ CommunityAuthor {
 Wallet {
   address: string
   timestamp: number // in seconds, allows partial blocking multiple authors using the same wallet
-  signature: Signature // type 'eip191' {domainSeparator:"plebbit-author-wallet",authorAddress:"${authorAddress}",timestamp:"${wallet.timestamp}"}
+  signature: Signature // type 'eip191', signed over this exact string (BSIP-22: https://github.com/bitsocialnet/BSIPs/blob/master/BSIPS/bsip-22.md): {"domainSeparator":"bitsocial-author-wallet","authorPublicKey":"${author's key address}","walletAddress":"${wallet.address in lowercase}","timestamp":${wallet.timestamp}}
   // ...will add more stuff later, like signer or send/sign or balance
 }
 Nft {
