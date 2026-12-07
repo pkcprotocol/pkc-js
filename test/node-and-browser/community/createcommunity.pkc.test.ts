@@ -9,7 +9,7 @@ import {
     mockPKCV2,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
-import { describeIfRpc } from "../../helpers/conditional-tests.js";
+import { describeIfRpc, itSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 
@@ -314,7 +314,8 @@ describe.concurrent(`pkc.createCommunity - (remote) - errors`, async () => {
         await pkc.destroy();
     });
 
-    it(`pkc.createCommunity({address}) throws if address if ENS and has a capital letter`, async () => {
+    // Skipped under RPC: an RPC client holds no name resolvers, so it can not test the spelling of a name (issue #673)
+    itSkipIfRpc(`pkc.createCommunity({address}) throws if address if ENS and has a capital letter`, async () => {
         try {
             await pkc.createCommunity({ address: "testSub.bso" });
             expect.fail("Should have thrown");

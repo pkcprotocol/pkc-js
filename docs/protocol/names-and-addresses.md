@@ -51,21 +51,21 @@ Domains are resolved via the `nameResolvers` plugin system configured on the PKC
 resolver outage, a timeout, or a TLD this client has no resolver for all mean "we could not find out", and
 that is `undefined`, which is also the marker that lets a later pass retry.
 
-| What happened                                                                         | `community.nameResolved`                              | `author.nameResolved`               |
-| ------------------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------- |
-| resolved to the expected key                                                          | `true`                                                | `true`                              |
-| asked for by name, resolved to a **different** key                                    | `true` (key migration, identity follows the name)     | `false`                             |
-| asked for by key, record's name resolves to a **different** key                       | `false` (the key stays, no migration)                 | n/a                                 |
-| resolved to a non-anchor hop of its own chain                                         | `false`                                               | n/a                                 |
-| resolvers answered, no TXT record                                                     | `false`                                               | `false`                             |
-| the name is not in normalized form (the resolver's `normalize` changes or rejects it) | n/a (refused when the community is created or loaded) | `false`, without a `resolve()` call |
-| one resolver errored, a later one answered                                            | as the answering resolver says                        | as the answering resolver says      |
-| **every** resolver that handles the TLD errored                                       | `undefined`                                           | `undefined`                         |
-| no resolver configured for that TLD                                                   | `undefined`, and never attempted                      | `undefined`, and never attempted    |
-| timed out / aborted                                                                   | `undefined`                                           | `undefined`                         |
-| record resolved to a non-IPNS string                                                  | `false`                                               | `false`                             |
-| `resolveAuthorNames: false`                                                           | n/a (it gates author resolution only)                 | `undefined`                         |
-| address is a raw key, no domain                                                       | `undefined`                                           | `undefined`                         |
+| What happened                                                                         | `community.nameResolved`                                                                                                                    | `author.nameResolved`               |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| resolved to the expected key                                                          | `true`                                                                                                                                      | `true`                              |
+| asked for by name, resolved to a **different** key                                    | `true` (key migration, identity follows the name)                                                                                           | `false`                             |
+| asked for by key, record's name resolves to a **different** key                       | `false` (the key stays, no migration)                                                                                                       | n/a                                 |
+| resolved to a non-anchor hop of its own chain                                         | `false`                                                                                                                                     | n/a                                 |
+| resolvers answered, no TXT record                                                     | `false`                                                                                                                                     | `false`                             |
+| the name is not in normalized form (the resolver's `normalize` changes or rejects it) | asked for by name: refused when created or loaded. Asked for by key, and the record claims such a name: `false`, without a `resolve()` call | `false`, without a `resolve()` call |
+| one resolver errored, a later one answered                                            | as the answering resolver says                                                                                                              | as the answering resolver says      |
+| **every** resolver that handles the TLD errored                                       | `undefined`                                                                                                                                 | `undefined`                         |
+| no resolver configured for that TLD                                                   | `undefined`, and never attempted                                                                                                            | `undefined`, and never attempted    |
+| timed out / aborted                                                                   | `undefined`                                                                                                                                 | `undefined`                         |
+| record resolved to a non-IPNS string                                                  | `false`                                                                                                                                     | `false`                             |
+| `resolveAuthorNames: false`                                                           | n/a (it gates author resolution only)                                                                                                       | `undefined`                         |
+| address is a raw key, no domain                                                       | `undefined`                                                                                                                                 | `undefined`                         |
 
 The community row for a key change is the one exception to the rule: a migration **redefines** the claim
 rather than contradicting it. `_applyKeyMigration` repoints `community.publicKey` at the key the name now
