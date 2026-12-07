@@ -3,7 +3,7 @@
 //
 // The expected CIDs below are golden vectors captured from ipfs-only-hash@4.0.0 (`of(content)`) before it
 // was removed, using the exact generators in this file. That library will never change, so these are the
-// permanent answers. Do not regenerate them from calculateIpfsCid itself.
+// permanent answers. Do not regenerate them from calculateIpfsCid itself. One vector is from kubo instead, see below.
 import { describe, it, expect } from "vitest";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { calculateIpfsCid } from "../../dist/node/ipfs-cid.js";
@@ -58,9 +58,11 @@ const goldenVectors: { name: string; content: () => string; cid: string }[] = [
         cid: "QmdvNYmfSd3n9BnmymCExWiriLaPDsF7R7y1aukLAyQga6"
     },
     {
+        // This fixture was re-signed in the current record format (issue #669), after ipfs-only-hash was removed, so
+        // its vector comes from the other independent implementation: kubo's `add --only-hash --cid-version=0`
         name: "valid_comment_ipfs.json fixture",
         content: () => JSON.stringify(validCommentFixture),
-        cid: "QmcHMHN2W3gcTWpRN2pSrR54UorBAdH1bgVN3mxSmzcP3h"
+        cid: "QmWfZRQBVrEzyNjX6vjS8edCsnf7jnpdwR4AQYRYXyrAXh"
     }
 ];
 

@@ -86,12 +86,12 @@ describeSkipIfRpc("initDbIfNeeded with readonly: true should not crash", functio
         // Set _dbConfig directly to use temp file (avoids :memory: which can't be readonly)
         (dbHandler as unknown as DbHandlerWithConfig)._dbConfig = { filename: tmpDbPath, fileMustExist: false };
 
-        // Step 1: Open writable, create tables and insert old pre-rebranding keyv key
+        // Step 1: Open writable, create tables and store the community's state
         await dbHandler.initDbIfNeeded();
 
         const db = getPrivate(dbHandler)._db;
         db.prepare("INSERT OR REPLACE INTO keyv (key, value) VALUES (?, ?)").run(
-            "keyv:INTERNAL_SUBPLEBBIT",
+            "keyv:INTERNAL_COMMUNITY",
             JSON.stringify({ value: { address: TEST_ADDRESS } })
         );
 

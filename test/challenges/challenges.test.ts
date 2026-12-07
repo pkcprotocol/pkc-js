@@ -689,7 +689,7 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
         // C0 excluded (by C1), C2-C4 excluded, so getChallenge() should NOT fire
         const community = createCommunity() as unknown as LocalCommunity;
         const request = {
-            comment: { author: { address: "whitelisted-author.bso" }, signature: DEFAULT_SIGNATURE }
+            comment: { author: { name: "whitelisted-author.bso" }, signature: DEFAULT_SIGNATURE }
         } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
 
         const result = (await getPendingChallengesOrChallengeVerification({
@@ -1166,9 +1166,9 @@ describe.skip("cascading challenge fallthrough (whitelist → mintpass → spam-
         description: "Mock spam blocker challenge"
     });
 
-    const whitelistedAuthor = { address: "whitelisted-user.bso" };
-    const nftHolderAuthor = { address: "nft-holder.bso", wallets: { eth: { address: "0xabc", signature: "0x..." } } };
-    const regularAuthor = { address: `regular-user-${Math.random()}.bso` };
+    const whitelistedAuthor = { name: "whitelisted-user.bso" };
+    const nftHolderAuthor = { name: "nft-holder.bso", wallets: { eth: { address: "0xabc", signature: "0x..." } } };
+    const regularAuthor = { name: `regular-user-${Math.random()}.bso` };
 
     const createCascadingCommunity = () => {
         const pkc = {
@@ -1464,7 +1464,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
         // spam-blocker mode is irrelevant — should never be called
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
         // the mod publishes under its domain; the role key is matched through the signature (issue #267)
-        const request = buildRequest({ author: { address: MOD_ADDRESS } });
+        const request = buildRequest({ author: { address: MOD_ADDRESS, name: MOD_ADDRESS } });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1523,7 +1523,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     it("scenario 4: community-edit publication by mod → all Phase-1-excluded (role + publicationType combined)", async () => {
         reset();
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
-        const request = buildRequest({ author: { address: MOD_ADDRESS }, publicationType: "communityEdit" });
+        const request = buildRequest({ author: { address: MOD_ADDRESS, name: MOD_ADDRESS }, publicationType: "communityEdit" });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1537,7 +1537,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     it("scenario 5: whitelisted author with would-fail spam-blocker → C1 success excludes the rest, no expensive call", async () => {
         reset();
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
-        const request = buildRequest({ author: { address: WHITELISTED_ADDRESS } });
+        const request = buildRequest({ author: { address: WHITELISTED_ADDRESS, name: WHITELISTED_ADDRESS } });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1678,7 +1678,7 @@ describe("whitelist/blacklist match a listed name only as the exact name the aut
         const challengeSettings = { name, options: { addresses: listed } };
         const challengeFile = pkcJsChallenges[name]({ challengeSettings, log: testLog });
         const challengeRequestMessage = {
-            comment: { author: { address: authorName }, signature: { publicKey: signer.publicKey } }
+            comment: { author: { name: authorName }, signature: { publicKey: signer.publicKey } }
         } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
         return challengeFile.getChallenge({
             challengeRequestMessage,

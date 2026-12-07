@@ -505,7 +505,7 @@ describe("shouldExcludePublication", () => {
     // Issue #267: identity excludes are bound to the signature, not to the publisher-controlled author.address
     it("publicKeys matches the signer regardless of the claimed author.address", async () => {
         const communityChallenge = { exclude: [{ publicKeys: [signers[0].address] }] };
-        const signedByZero = { author: { address: "whatever.bso" }, signature: { publicKey: signers[0].publicKey } };
+        const signedByZero = { author: { name: "whatever.bso" }, signature: { publicKey: signers[0].publicKey } };
         const signedByOne = { author: { address: signers[0].address }, signature: { publicKey: signers[1].publicKey } };
         expect(await testShouldExcludePublication(communityChallenge, { comment: signedByZero })).to.equal(true);
         // claiming the excluded address without signing with its key does not match
@@ -515,13 +515,13 @@ describe("shouldExcludePublication", () => {
     it("names matches only when the wire name is the domain and it resolves to the signer", async () => {
         const communityChallenge = { exclude: [{ names: ["high-karma.bso"] }] };
         const community = { _log: testLog, _clientsManager: mockClientsManager, _pkc: PKC() };
-        const owner = { author: { address: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
-        const impostor = { author: { address: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
+        const owner = { author: { name: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
+        const impostor = { author: { name: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
         const ownerWithoutName = {
             author: { address: signers[0].address },
             signature: { publicKey: authorSigners["high-karma.bso"].publicKey }
         };
-        const unresolvable = { author: { address: "unknown.bso" }, signature: { publicKey: signers[8].publicKey } };
+        const unresolvable = { author: { name: "unknown.bso" }, signature: { publicKey: signers[8].publicKey } };
         expect(await testShouldExcludePublication(communityChallenge, { comment: owner }, community)).to.equal(true);
         expect(await testShouldExcludePublication(communityChallenge, { comment: impostor }, community)).to.equal(false);
         expect(await testShouldExcludePublication(communityChallenge, { comment: ownerWithoutName }, community)).to.equal(false);
@@ -539,7 +539,7 @@ describe("shouldExcludePublication", () => {
             },
             _pkc: PKC()
         };
-        const owner = { author: { address: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
+        const owner = { author: { name: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
         expect(await testShouldExcludePublication(communityChallenge, { comment: owner }, community)).to.equal(false);
     });
 
@@ -551,8 +551,8 @@ describe("shouldExcludePublication", () => {
             _clientsManager: mockClientsManager,
             _pkc: PKC()
         };
-        const owner = { author: { address: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
-        const impostor = { author: { address: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
+        const owner = { author: { name: "high-karma.bso" }, signature: { publicKey: authorSigners["high-karma.bso"].publicKey } };
+        const impostor = { author: { name: "high-karma.bso" }, signature: { publicKey: signers[8].publicKey } };
         expect(await testShouldExcludePublication(communityChallenge, { comment: owner }, community)).to.equal(true);
         expect(await testShouldExcludePublication(communityChallenge, { comment: impostor }, community)).to.equal(false);
     });
@@ -567,7 +567,7 @@ describe("shouldExcludePublication", () => {
             _clientsManager: { resolveAuthorNameIfNeeded: async () => ({ resolvedAuthorName: bot.address }) },
             _pkc: PKC()
         };
-        const publishedAs = (name: string) => ({ comment: { author: { address: name }, signature: { publicKey: bot.publicKey } } });
+        const publishedAs = (name: string) => ({ comment: { author: { name }, signature: { publicKey: bot.publicKey } } });
 
         for (const [listed, wireName, excluded] of [
             ["bitsocialbot.bso", "bitsocialbot.bso", true],
@@ -1365,7 +1365,7 @@ describe("an exclude that a comment-cid rule moots records no name failure", () 
     // The author owns high-karma.bso and carries the friendly-sub comment cids the community exclude wants.
     const requestFromHighKarmaAuthor = () => ({
         comment: {
-            author: { address: "high-karma.bso" },
+            author: { name: "high-karma.bso" },
             signature: { publicKey: authorSigners["high-karma.bso"].publicKey }
         },
         challengeCommentCids: ["Qm...friendly-sub.bso,high,old", "Qm...friendly-sub.bso,high,old"]

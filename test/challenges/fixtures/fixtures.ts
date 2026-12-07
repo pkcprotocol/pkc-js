@@ -24,8 +24,10 @@ const mockClientsManager = {
 const mockSignatureForAuthor = (author: { address: string }) => ({ publicKey: (authorSigners[author.address] ?? signers[8]).publicKey });
 
 // Define types for mock objects
+// `name` is what the author signs; `address` is the runtime field (name || key) the fixtures are keyed by
 interface MockAuthor {
     address: string;
+    name?: string;
     publicKey?: string; // runtime field: the signer-derived address
     wallets?: { eth: { address: string; signature: string } };
     community?: {
@@ -69,9 +71,10 @@ interface MockChallengeResult {
 // define mock Author instances
 const highKarmaAuthor: MockAuthor = {
     address: "high-karma.bso",
+    name: "high-karma.bso",
     wallets: { eth: { address: "0x...", signature: "0x..." } }
 };
-const lowKarmaAuthor: MockAuthor = { address: "low-karma.bso" };
+const lowKarmaAuthor: MockAuthor = { address: "low-karma.bso", name: "low-karma.bso" };
 const authors: MockAuthor[] = [highKarmaAuthor, lowKarmaAuthor];
 
 // mock comment class
@@ -95,9 +98,11 @@ class Comment extends EventEmitter {
         this.author = { address: "Qm..." };
         if (karma === "high") {
             this.author.address = highKarmaAuthor.address;
+            this.author.name = highKarmaAuthor.name;
             this.author.publicKey = authorSigners[highKarmaAuthor.address].address;
         } else if (karma === "low") {
             this.author.address = lowKarmaAuthor.address;
+            this.author.name = lowKarmaAuthor.name;
             this.author.publicKey = authorSigners[lowKarmaAuthor.address].address;
         }
 

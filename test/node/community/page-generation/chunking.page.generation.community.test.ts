@@ -171,7 +171,8 @@ describeSkipIfRpc("page-generator _chunkComments", () => {
     });
 
     it("allows later chunks to pack more comments as their budgets grow", async () => {
-        const comments = Array.from({ length: 24 }, (_, index) =>
+        // enough entries to overflow the second chunk's budget, whatever the size of the fixture they are built from
+        const comments = Array.from({ length: 30 }, (_, index) =>
             createCommentEntry({
                 contentLength: 2048,
                 label: `bulk-${index}`,
