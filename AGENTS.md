@@ -25,7 +25,7 @@ Before working on certain areas, read the relevant protocol doc to avoid mistake
 |---|---|
 | Comment publishing, CommentIpfs, CommentUpdate | `docs/protocol/comment-lifecycle.md` |
 | Author/community wire format, `publication-author.ts`, `community-wire.ts` | `docs/protocol/wire-vs-runtime.md` |
-| Addresses, domains, `.bso`, `.eth`, `nameResolvers`, `nameResolved` | `docs/protocol/names-and-addresses.md` |
+| Addresses, domains, `.bso`, `nameResolvers`, `nameResolved` | `docs/protocol/names-and-addresses.md` |
 | `src/community/`, RemoteCommunity, LocalCommunity, RPC variants | `docs/protocol/community-architecture.md` |
 | `src/signer/signatures.ts`, verification, `signedPropertyNames` | `docs/protocol/signing.md` |
 | `src/pages/`, pagination, sort types, `pageCids` | `docs/protocol/pages.md` |

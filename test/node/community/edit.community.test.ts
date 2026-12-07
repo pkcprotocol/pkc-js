@@ -241,6 +241,8 @@ for (const editKey of ["address", "name"] as const) {
         let community: LocalCommunity | RpcLocalCommunity;
         let ethAddress: string;
         let bsoAddress: string;
+        let postPublishedOnKey: Comment;
+        let postPublishedOnEth: Comment;
         let postPublishedOnBso: Comment;
         let pkcResolverRecords: Map<string, string | undefined>;
         let remoteResolverRecords: Map<string, string | undefined>;
@@ -284,8 +286,9 @@ for (const editKey of ["address", "name"] as const) {
             await community.start();
             await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
 
-            const publishedPost = await publishRandomPost({ communityAddress: community.address, pkc: pkc }); // ensure posts are non-empty before edits
-            await waitTillPostInCommunityPages(publishedPost as Comment & { cid: string }, pkc);
+            // published while the community has no name, so it is signed for the key and stays listed under any name
+            postPublishedOnKey = await publishRandomPost({ communityAddress: community.address, pkc: pkc });
+            await waitTillPostInCommunityPages(postPublishedOnKey as Comment & { cid: string }, pkc);
         });
 
         afterAll(async () => {
@@ -302,7 +305,7 @@ for (const editKey of ["address", "name"] as const) {
             await new Promise((resolve) => community.once("update", resolve));
             expect(community.address).to.equal(ethAddress);
 
-            const postPublishedOnEth = await publishRandomPost({ communityAddress: ethAddress, pkc: pkc });
+            postPublishedOnEth = await publishRandomPost({ communityAddress: ethAddress, pkc: pkc });
             await resolveWhenConditionIsTrue({
                 toUpdate: community,
                 predicate: async () =>
@@ -337,13 +340,17 @@ for (const editKey of ["address", "name"] as const) {
             expect(isCommunityStartLockedSync({ dataPath, communityAddress: bsoAddress })).to.be.true;
         });
 
-        it(`posts are preserved locally after .eth -> .bso edit (alias transition)`, async () => {
-            // .eth and .bso are equivalent aliases, so posts published under .eth should still be visible under .bso
+        // `x.eth` and `x.bso` are different names (issue #636), so a post signed for the .eth name is not a post of the
+        // community once it is named .bso. bso-eth-different-names.community.test.ts covers the rule itself
+        // The post signed for the key has to stay: without it, pages that lost every post would pass too
+        it(`the post published under the .eth name is not listed after the edit to .bso, the one signed for the key still is`, async () => {
+            const cidsInHot = () => (community.posts.pages.hot?.comments ?? []).map((comment) => comment.cid);
             await resolveWhenConditionIsTrue({
                 toUpdate: community,
-                predicate: async () => Object.keys(community.posts.pages).length > 0
+                predicate: async () => cidsInHot().includes(postPublishedOnKey.cid!) && !cidsInHot().includes(postPublishedOnEth.cid!)
             });
-            expect(community.posts.pages).to.not.deep.equal({});
+            expect(cidsInHot()).to.include(postPublishedOnKey.cid);
+            expect(cidsInHot()).to.not.include(postPublishedOnEth.cid);
         });
 
         it(`started sub keeps accepting publications on the new .bso address`, async () => {

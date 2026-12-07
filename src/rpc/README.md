@@ -33,7 +33,7 @@ console.log(`test server pkc wss listening on port ${port}`)
 
 ## Name resolution
 
-Name resolution (`.bso`, `.eth` domains) happens **server-side**. The RPC server must have `nameResolvers` configured in its `pkcOptions` — for example, by registering `@bitsocial/bso-resolver`. RPC clients do **not** need `nameResolvers`; they pass domain names directly to methods like `communityUpdateSubscribe` and the server resolves them.
+Name resolution (`.bso` domains) happens **server-side**. The RPC server must have `nameResolvers` configured in its `pkcOptions` — for example, by registering `@bitsocial/bso-resolver`. RPC clients do **not** need `nameResolvers`; they pass domain names directly to methods like `communityUpdateSubscribe` and the server resolves them.
 
 ```js
 const pkcOptions = {

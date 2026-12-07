@@ -2,7 +2,7 @@
 
 ## Summary
 
-Authors and communities are identified by an `address`, which is computed at runtime as `name || publicKey`. A `name` is an optional domain (`.eth`, `.bso`, etc.) that resolves to a public key. If no domain is set, the address is the IPNS public key derived from the Ed25519 signing key.
+Authors and communities are identified by an `address`, which is computed at runtime as `name || publicKey`. A `name` is an optional domain (for example `.bso`) that resolves to a public key. If no domain is set, the address is the IPNS public key derived from the Ed25519 signing key, or for a community published through a delegated IPNS chain, its anchor key (see the exception below).
 
 ## The Address Formula
 
@@ -353,7 +353,6 @@ upgraded yet and still publishes such comments, so communities upgrade before th
 | Example       | Type            | Derived From                                 |
 | ------------- | --------------- | -------------------------------------------- |
 | `12D3KooW...` | IPNS public key | `signature.publicKey` via PeerId             |
-| `vitalik.eth` | ENS domain      | Resolves to IPNS public key via ENS          |
 | `memes.bso`   | BSO domain      | Resolves to IPNS public key via BSO resolver |
 
 ## Common Mistakes
