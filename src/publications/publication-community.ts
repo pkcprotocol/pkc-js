@@ -1,52 +1,29 @@
-import { isStringDomain } from "../util.js";
-
-// A record that may come in old format (subplebbitAddress) or new format (communityPublicKey/communityName)
+// The fields a publication names its community with, on the wire and at runtime
 type LoosePublicationRecord = {
     communityAddress?: string;
     communityPublicKey?: string;
     communityName?: string;
-    subplebbitAddress?: string; // old format, kept for backward compat with stored CommentIpfs
 } & Record<string, unknown>;
 
-/**
- * Extract communityPublicKey from a wire record.
- * New format: returns communityPublicKey directly.
- * Old format fallback: if subplebbitAddress is an IPNS key (not a domain), returns it.
- */
 export function getCommunityPublicKeyFromWire(pub?: LoosePublicationRecord): string | undefined {
-    if (typeof pub?.communityPublicKey === "string") return pub.communityPublicKey;
-    // Old format: subplebbitAddress that is an IPNS key (not a domain)
-    if (typeof pub?.subplebbitAddress === "string" && !isStringDomain(pub.subplebbitAddress)) return pub.subplebbitAddress;
-    return undefined;
+    return typeof pub?.communityPublicKey === "string" ? pub.communityPublicKey : undefined;
 }
 
-/**
- * Extract communityName from a wire record.
- * New format: returns communityName directly.
- * Old format fallback: if subplebbitAddress is a domain, returns it.
- */
 export function getCommunityNameFromWire(pub?: LoosePublicationRecord): string | undefined {
-    if (typeof pub?.communityName === "string") return pub.communityName;
-    // Old format: subplebbitAddress that is a domain
-    if (typeof pub?.subplebbitAddress === "string" && isStringDomain(pub.subplebbitAddress)) return pub.subplebbitAddress;
-    return undefined;
+    return typeof pub?.communityName === "string" ? pub.communityName : undefined;
 }
 
 /**
- * Get the community address from a record that may be in old or new format.
- * Returns communityName || communityPublicKey || subplebbitAddress.
- * Used in verification to check address match regardless of format.
+ * The address of the community a record belongs to: the runtime communityAddress when the record has one, else
+ * communityName || communityPublicKey.
  */
 export function getCommunityAddressFromRecord(pub?: LoosePublicationRecord): string | undefined {
     if (typeof pub?.communityAddress === "string") return pub.communityAddress;
-    if (typeof pub?.communityName === "string") return pub.communityName;
-    if (typeof pub?.communityPublicKey === "string") return pub.communityPublicKey;
-    if (typeof pub?.subplebbitAddress === "string") return pub.subplebbitAddress;
-    return undefined;
+    return getCommunityNameFromWire(pub) ?? getCommunityPublicKeyFromWire(pub);
 }
 
 /**
- * Build runtime community fields from a wire record (old or new format).
+ * Build runtime community fields from a wire record.
  * Returns { communityAddress, communityPublicKey?, communityName? }.
  */
 export function buildRuntimeCommunityFields({ publication }: { publication?: LoosePublicationRecord }): {
@@ -57,7 +34,7 @@ export function buildRuntimeCommunityFields({ publication }: { publication?: Loo
     const communityPublicKey = getCommunityPublicKeyFromWire(publication);
     const communityName = getCommunityNameFromWire(publication);
     const communityAddress = communityName || communityPublicKey;
-    if (!communityAddress) throw Error("Cannot derive communityAddress: no communityName, communityPublicKey, or subplebbitAddress found");
+    if (!communityAddress) throw Error("Cannot derive communityAddress: no communityName or communityPublicKey found");
     return {
         communityAddress,
         ...(communityPublicKey ? { communityPublicKey } : undefined),
@@ -77,21 +54,4 @@ export function normalizeCommunityInputFromCommunity({ communityInstance }: { co
         communityPublicKey: communityInstance.publicKey,
         ...(communityInstance.name ? { communityName: communityInstance.name } : undefined)
     };
-}
-
-/**
- * Pre-process an old CommentIpfs record that has subplebbitAddress but no communityPublicKey/communityName.
- * Converts subplebbitAddress into the appropriate new fields.
- * Mutates and returns the record.
- */
-export function preprocessCommentIpfsBackwardCompat(record: Record<string, unknown>): Record<string, unknown> {
-    if (record.subplebbitAddress && !record.communityPublicKey && !record.communityName) {
-        if (isStringDomain(record.subplebbitAddress as string)) {
-            record.communityName = record.subplebbitAddress;
-        } else {
-            record.communityPublicKey = record.subplebbitAddress;
-        }
-        delete record.subplebbitAddress;
-    }
-    return record;
 }

@@ -86,7 +86,7 @@ import type {
     CommunityEditPubsubMessagePublication
 } from "../publications/community-edit/types.js";
 import { CommunityEditPublicationSignedPropertyNames } from "../publications/community-edit/schema.js";
-import { AuthorCommentIpfsReservedFields, AuthorReservedFields } from "../schema/schema.js";
+import { AuthorReservedFields } from "../schema/schema.js";
 import {
     CommunityListEntryReservedFields,
     CommunityListReservedFields,
@@ -661,7 +661,7 @@ async function _verifyCrosspost({
     // 2. no reserved/runtime fields on the embedded record
     if (_isThereReservedFieldInRecord(crosspost.comment, CommentIpfsReservedFields))
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_INCLUDES_RESERVED_FIELD };
-    if (crosspost.comment.author && intersection(Object.keys(crosspost.comment.author), AuthorCommentIpfsReservedFields).length > 0)
+    if (crosspost.comment.author && intersection(Object.keys(crosspost.comment.author), AuthorReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_AUTHOR_INCLUDES_RESERVED_FIELD };
     // Every level of a chain descends through here, so this covers each embedded record and author
     if (forbiddenKeysOf(crosspost.comment).length > 0)
@@ -775,7 +775,7 @@ export async function verifyCommentIpfs(opts: {
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_RECORD_INCLUDES_RESERVED_FIELD };
 
     // Reject CommentIpfs records where author contains reserved fields (e.g. nameResolved)
-    if (opts.comment.author && intersection(Object.keys(opts.comment.author), AuthorCommentIpfsReservedFields).length > 0)
+    if (opts.comment.author && intersection(Object.keys(opts.comment.author), AuthorReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD };
 
     // The author object is merged into comment.author on every reader

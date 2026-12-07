@@ -27,11 +27,7 @@ export function cleanWireCommunity(community?: LooseCommunityIpfs): Partial<Comm
 }
 
 export function getCommunityNameFromWire(community?: LooseCommunityIpfs): string | undefined {
-    const wireCommunity = omitRuntimeCommunityFields(community);
-    if (typeof wireCommunity.name === "string") return wireCommunity.name;
-    // Backward compat: old records have address as a domain name
-    if (typeof community?.address === "string" && isStringDomain(community.address)) return community.address;
-    return undefined;
+    return typeof community?.name === "string" ? community.name : undefined;
 }
 
 // A loader that asked for a community by name accepts only records that claim that name. The signature

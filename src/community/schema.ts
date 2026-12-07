@@ -632,6 +632,8 @@ export const CommunityIpfsReservedFields = difference(
         "shortCid",
         "updateCid",
         "shortUpdateCid",
+        // runtime: name || publicKey. A record names itself with `name` only (issue #669)
+        "address",
         "shortAddress",
         "nameResolved",
         "ipnsHops",

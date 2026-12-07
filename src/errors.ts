@@ -303,6 +303,8 @@ export enum messages {
     ERR_PUBLICATION_PARENT_DOES_NOT_EXIST_IN_COMMUNITY = "The parent of this publication does not exist within the community's records",
     ERR_COMMUNITY_PUBLICATION_PARENT_CID_NOT_DEFINED = "The parent cid of this publication is not defined. Make sure either commentCid or parentCid is defined",
     ERR_PUBLICATION_INVALID_COMMUNITY_ADDRESS = "The communityAddress field of publication is not the same as the community being published to",
+    ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS = "`subplebbitAddress` is no longer accepted. Use `communityAddress`, or `communityPublicKey` with an optional `communityName`",
+    ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS = "`raw.subplebbitIpfs` is no longer accepted. Use `raw.communityIpfs`",
     ERR_PUBLICATION_USES_DEPRECATED_SUBPLEBBIT_ADDRESS = "Publication uses the deprecated `subplebbitAddress` field; update your client to use `communityPublicKey`",
     ERR_PUBLICATION_USES_DEPRECATED_COMMUNITY_ADDRESS = "Publication uses the deprecated `communityAddress` field; update your client to use `communityPublicKey`",
     ERR_PUBLICATION_INVALID_COMMUNITY_PUBLIC_KEY = "The communityPublicKey field of publication does not match the community's IPNS key",

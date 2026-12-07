@@ -742,6 +742,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | CreateCommentModerationOptions
             | CreateCommunityEditPublicationOptions
     ): Promise<CommentOptionsToSign | VoteOptionsToSign | CommentEditOptionsToSign | CommunityEditPublicationOptionsToSign> {
+        throwIfOptionsUseSubplebbitAddress(pubOptions);
         const finalOptions = clone(pubOptions);
         if (!finalOptions.signer) throw Error("User did not provide a signer to create a local publication");
         const normalizedAuthor = normalizeCreatePublicationAuthor(finalOptions.author);
@@ -834,7 +835,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | {
                   cid: CommentUpdateType["cid"];
                   communityAddress?: string;
-                  subplebbitAddress?: string;
                   communityPublicKey?: string;
                   communityName?: string;
               }
@@ -845,6 +845,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | CommentWithinRepliesPostsPageJson
             | CommentIpfsWithCidDefined
     ): Promise<Comment> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options || "raw" in options || "original" in options || options instanceof Comment)
             return this._createCommentInstanceFromAnotherCommentInstance(
                 options as Comment | CommentWithinRepliesPostsPageJson | CommentJson
@@ -856,9 +857,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         const derivedCommunityAddress =
             ("communityAddress" in options && options.communityAddress
                 ? parseCommunityAddressWithPKCErrorIfItFails(options.communityAddress as string)
-                : undefined) ||
-            ("subplebbitAddress" in options && options.subplebbitAddress
-                ? parseCommunityAddressWithPKCErrorIfItFails(options.subplebbitAddress as string)
                 : undefined) ||
             ("communityName" in options && typeof options.communityName === "string" ? options.communityName : undefined) ||
             ("communityPublicKey" in options && typeof options.communityPublicKey === "string" ? options.communityPublicKey : undefined);
@@ -903,7 +901,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             });
             await commentInstance._signPublicationWithKnownCommunityFieldsIfAvailable();
         } else if ("cid" in options) {
-            // {cid: string, communityAddress?: string} (also accepts subplebbitAddress for backward compat)
+            // {cid: string, communityAddress?: string}
             commentInstance.setCid(parseCidStringSchemaWithPKCErrorIfItFails(options.cid));
         } else {
             throw Error("Make sure you provided a remote comment props or signer to create a new local comment");
@@ -935,6 +933,8 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             if (preservedRuntimeFields) deepMergeRuntimeFields(community, preservedRuntimeFields);
         };
 
+        if ("raw" in options && options.raw && "subplebbitIpfs" in options.raw)
+            throw new PKCError("ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS", { useInstead: "raw.communityIpfs" });
         if ("raw" in options && options.raw.communityIpfs) {
             await community.initCommunityIpfsPropsNoMerge(options.raw.communityIpfs); // we're setting CommunityIpfs
             reapplyPreservedRuntimeFields();
@@ -962,13 +962,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             }
         }
 
-        // Backward compat: old serialized instances have raw.subplebbitIpfs instead of raw.communityIpfs
-        if (!community.raw.communityIpfs && "raw" in options) {
-            const legacyRaw = (options.raw as Record<string, unknown>).subplebbitIpfs;
-            if (legacyRaw) {
-                community.raw.communityIpfs = legacyRaw as CommunityIpfsType;
-            }
-        }
     }
 
     protected async _waitForCommunitiesToBeDefined() {
@@ -1192,6 +1185,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     }
 
     async createVote(options: CreateVoteOptions | VotePubsubMessagePublication | VoteJson): Promise<Vote> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createVoteInstanceFromJsonfiedVote(options);
         const voteInstance = new Vote(this);
 
@@ -1235,6 +1229,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommentEdit(
         options: CreateCommentEditOptions | CommentEditPubsubMessagePublication | CommentEditTypeJson
     ): Promise<CommentEdit> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommentEditInstanceFromJsonfiedCommentEdit(options);
         const editInstance = new CommentEdit(this);
 
@@ -1278,6 +1273,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommentModeration(
         options: CreateCommentModerationOptions | CommentModerationPubsubMessagePublication | CommentModerationTypeJson
     ): Promise<CommentModeration> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommentModerationInstanceFromJsonfiedCommentModeration(options);
         const modInstance = new CommentModeration(this);
 
@@ -1321,6 +1317,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommunityEdit(
         options: CreateCommunityEditPublicationOptions | CommunityEditPubsubMessagePublication | CommunityEditJson
     ): Promise<CommunityEdit> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommunityEditInstanceFromJsonfiedCommunityEdit(options);
         const communityEditInstance = new CommunityEdit(this);
 
@@ -1569,4 +1566,14 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             });
         log("destroy: Destroyed pkc instance");
     }
+}
+
+// `subplebbitAddress` named a publication's community before the rename. It is refused by name, so the caller is told
+// what to pass instead of getting a publication with no community (issue #669)
+function throwIfOptionsUseSubplebbitAddress(options: object) {
+    if ("subplebbitAddress" in options)
+        throw new PKCError("ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS", {
+            subplebbitAddress: options.subplebbitAddress,
+            useInstead: ["communityAddress", "communityPublicKey", "communityName"]
+        });
 }

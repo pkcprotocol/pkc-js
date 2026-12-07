@@ -71,6 +71,7 @@ export const CommentEditReservedFields = difference(
         "shortCommunityAddress",
         "shortCommunityAddress",
         "communityAddress",
+        "subplebbitAddress", // how a publication named its community before the rename; no record carries it (issue #669)
         "communityPublicKey",
         "communityName",
         "state",
