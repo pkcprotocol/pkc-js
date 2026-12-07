@@ -6,6 +6,7 @@
 //   - export shape for the remaining functions
 // Full coverage lives in the integration suite (test/node/community/garbage.collection.community.test.ts etc.).
 
+import { createFakeUnpinQueue } from "../../../helpers/fake-unpin-queue.js";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import {
@@ -44,14 +45,14 @@ describe("cleanup: export shape", () => {
 });
 
 describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
-    it("adds the comment cid to _cidsToUnPin and _blocksToRm", async () => {
-        const cidsToUnPin = new Set<string>();
+    it("queues the comment cid for unpin and adds it to _blocksToRm", async () => {
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const mfsPathsToRemove = new Set<string>();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: mfsPathsToRemove,
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -63,19 +64,19 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
 
         await addAllCidsUnderPurgedCommentToBeRemoved(community, purged);
 
-        expect(cidsToUnPin.has("QmPurged")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmPurged")).to.equal(true);
         expect(blocksToRm).to.deep.equal(["QmPurged"]);
         expect(mfsPathsToRemove.size).to.equal(0);
     });
 
     it("adds the post-update MFS path when commentUpdate has a postUpdatesBucket", async () => {
-        const cidsToUnPin = new Set<string>();
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const mfsPathsToRemove = new Set<string>();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: mfsPathsToRemove,
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -93,13 +94,13 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
         expect(mfsPathsToRemove.has("/community.bso/postUpdates/86400/QmPurged/update")).to.equal(true);
     });
 
-    it("adds reply allPageCids to _cidsToUnPin and _blocksToRm", async () => {
-        const cidsToUnPin = new Set<string>();
+    it("queues reply allPageCids for unpin and adds them to _blocksToRm", async () => {
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: new Set<string>(),
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -117,9 +118,9 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
 
         await addAllCidsUnderPurgedCommentToBeRemoved(community, purged);
 
-        expect(cidsToUnPin.has("QmReply1")).to.equal(true);
-        expect(cidsToUnPin.has("QmReply2")).to.equal(true);
-        expect(cidsToUnPin.has("QmReply3")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply1")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply2")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply3")).to.equal(true);
         // The post cid is appended first, then each reply cid is pushed onto _blocksToRm.
         expect(blocksToRm).to.include("QmPurged");
         expect(blocksToRm).to.include("QmReply1");
@@ -152,9 +153,8 @@ describe("cleanup: purgeDisapprovedCommentsOlderThan", () => {
             _mfsPathsToRemove: new Set<string>(),
             _mfsPathRemovalWatchers: new Set<Set<string>>(),
             _blocksToRm: [] as string[],
-            _cidsToUnPin: new Set<string>(),
             updateCid: undefined,
-            _dbHandler: { purgeDisapprovedCommentsOlderThan: purgeSpy },
+            _dbHandler: { ...createFakeUnpinQueue(), purgeDisapprovedCommentsOlderThan: purgeSpy },
             _clientsManager: { getDefaultKuboRpcClient: rmUnneededMfsPathsSpy }
         } as unknown as LocalCommunity;
 
@@ -668,12 +668,12 @@ describe("cleanup: _describeReclaimedSpace", () => {
 });
 
 describe("cleanup: unpinStaleCids", () => {
-    it("is a no-op when _cidsToUnPin is empty", async () => {
+    it("is a no-op when nothing is queued for unpin", async () => {
         const getDefaultKuboRpcClient = vi.fn();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: new Set<string>(),
+            _dbHandler: createFakeUnpinQueue(),
             _clientsManager: { getDefaultKuboRpcClient }
         } as unknown as LocalCommunity;
 

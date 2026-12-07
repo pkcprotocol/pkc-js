@@ -1,0 +1,35 @@
+// The unpin queue of a community is a table of its database (unreferencedPins, issue #671), reached through its
+// DbHandler. Unit tests that hand the cleanup functions a hand-built community give it this in-memory stand-in
+// for the handler's queue methods, with the same rules as the table.
+export function createFakeUnpinQueue() {
+    const unpinAfterByCid = new Map<string, number | null>(); // null: pinned, not named by a stored row or record yet
+    const queued = () => [...unpinAfterByCid].filter((entry): entry is [string, number] => entry[1] !== null);
+    return {
+        unpinAfterByCid,
+        recordPinsAboutToBeMade(cids: Iterable<string>) {
+            for (const cid of cids) unpinAfterByCid.set(cid, null);
+        },
+        forgetPinsNowReferenced(cids: Iterable<string>) {
+            for (const cid of cids) unpinAfterByCid.delete(cid);
+        },
+        queueCidsForUnpin(cids: Iterable<string>, unpinAfterMs: number = Date.now() + 30 * 60 * 1000) {
+            for (const cid of cids) unpinAfterByCid.set(cid, Math.min(unpinAfterByCid.get(cid) ?? unpinAfterMs, unpinAfterMs));
+        },
+        queuePinsLeftUnreferenced() {
+            const left = [...unpinAfterByCid].filter(([, unpinAfter]) => unpinAfter === null);
+            for (const [cid] of left) unpinAfterByCid.set(cid, 0);
+            return left.length;
+        },
+        queryCidsQueuedForUnpin(dueByMs?: number) {
+            return queued()
+                .filter(([, unpinAfter]) => dueByMs === undefined || unpinAfter <= dueByMs)
+                .map(([cid]) => cid);
+        },
+        countCidsQueuedForUnpin() {
+            return queued().length;
+        },
+        removeUnpinnedCidsFromQueue(cids: Iterable<string>) {
+            for (const cid of cids) if (unpinAfterByCid.get(cid) !== null) unpinAfterByCid.delete(cid);
+        }
+    };
+}

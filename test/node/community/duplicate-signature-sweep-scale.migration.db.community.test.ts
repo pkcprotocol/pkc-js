@@ -18,14 +18,13 @@ const testLog = Logger({ namespace: "pkc-js:test:duplicate-signature-sweep-scale
 const ROW_COUNT = 50_000;
 const SWEEP_TIME_LIMIT_MS = 10_000;
 
-// DbHandler only touches these members of the community in this test; a purged comment's cid lands in _cidsToUnPin
+// DbHandler only touches these members of the community in this test; a purged comment's cid is queued for unpin in the database
 function createFakeCommunity(address: string) {
     return {
         address,
         _pkc: { noData: true },
         _log: testLog,
         _clientsManager: {},
-        _cidsToUnPin: new Set<string>(),
         _blocksToRm: [] as string[],
         _mfsPathsToRemove: new Set<string>(),
         _calculateLocalMfsPathForCommentUpdate: () => "",
@@ -51,6 +50,7 @@ describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", 
         communityAddress = `test-sub-${Date.now()}-${Math.random()}`;
         community = createFakeCommunity(communityAddress);
         dbHandler = new DbHandler(community as unknown as LocalCommunity);
+        Object.assign(community, { _dbHandler: dbHandler }); // the unpin queue is a table of the community's database
         await dbHandler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
         await dbHandler.createOrMigrateTablesIfNeeded();
     });
@@ -155,7 +155,7 @@ describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", 
         const elapsedMs = performance.now() - startedAt;
 
         const duplicateCids = [...duplicateOf.keys()].map((index) => comments[index].cid);
-        expect([...community._cidsToUnPin]).to.have.members(duplicateCids);
+        expect(dbHandler!.queryCidsQueuedForUnpin()).to.have.members(duplicateCids);
         expect(countRows("comments")).to.equal(ROW_COUNT - duplicateOf.size);
         expect(countRows("commentEdits")).to.equal(ROW_COUNT - duplicateOf.size);
         // Each edit's content names its row, so this tells the original of each duplicate pair from its later copy
