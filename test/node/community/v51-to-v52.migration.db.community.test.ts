@@ -1,5 +1,7 @@
 import { it, beforeAll, afterAll, expect } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
+import fs from "node:fs";
+import path from "node:path";
 import env from "../../../dist/node/version.js";
 import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.js";
 import { STORAGE_KEYS } from "../../../dist/node/constants.js";
@@ -30,7 +32,7 @@ const signature = {
 
 interface FakeCommunity {
     address: string;
-    _pkc: { noData: boolean; dataPath: undefined };
+    _pkc: { noData: boolean; dataPath: string | undefined };
     _dbHandler?: DbHandler;
     // updateDbInternalState (run by the migration) reads the current state and mirrors it into raw
     _getDbInternalState: () => unknown;
@@ -45,6 +47,7 @@ interface FakeCommunity {
 interface DbHandlerPrivate {
     _db: Database.Database;
     _createdTables: boolean;
+    _unreferencedPinsTableReady: boolean;
     _purgeCommentsWithInvalidSchemaOrSignature: () => Promise<void>;
     _purgeCommentEditsWithInvalidSchemaOrSignature: () => Promise<void>;
     _purgePublicationTablesWithDuplicateSignatures: () => Promise<void>;
@@ -84,6 +87,7 @@ describeSkipIfRpc("v51 -> v52 DB migration (the unpin queue becomes the unrefere
         const priv = getPrivate(dbHandler);
         const db = priv._db;
         db.exec("DROP TABLE unreferencedPins");
+        priv._unreferencedPinsTableReady = false; // as a handler that opens a v51 database finds it
 
         const insertComment = db.prepare(
             `INSERT INTO comments (cid, authorSignerAddress, author, parentCid, postCid, communityPublicKey, content, timestamp, signature,
@@ -225,14 +229,16 @@ describeSkipIfRpc("v51 -> v52 DB migration (the unpin queue becomes the unrefere
 // A v51 database with the stored state and CommentUpdate rows the caller gives it, ready to be migrated
 async function createV51Database({
     state,
-    repliesByCid
+    repliesByCid,
+    dataPath
 }: {
     state: Record<string, unknown>;
     repliesByCid: Record<string, unknown>;
+    dataPath?: string; // a database file under it, in memory without one
 }): Promise<DbHandler> {
     const fakeCommunity: FakeCommunity = {
         address: COMMUNITY_ADDRESS,
-        _pkc: { noData: true, dataPath: undefined },
+        _pkc: { noData: !dataPath, dataPath },
         _getDbInternalState: () => fakeCommunity._dbHandler!.keyvGet(STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]),
         raw: {},
         _blocksToRm: [],
@@ -243,11 +249,12 @@ async function createV51Database({
     };
     const handler = new DbHandler(fakeCommunity as unknown as LocalCommunity);
     fakeCommunity._dbHandler = handler;
-    await handler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
+    await handler.initDbIfNeeded({ fileMustExist: false });
     await handler.createOrMigrateTablesIfNeeded();
     const priv = getPrivate(handler);
     const db = priv._db;
     db.exec("DROP TABLE unreferencedPins");
+    priv._unreferencedPinsTableReady = false; // as a handler that opens a v51 database finds it
     const author = { address: signers[1].address };
     const insertComment = db.prepare(
         `INSERT INTO comments (cid, authorSignerAddress, author, postCid, communityPublicKey, content, timestamp, signature,
@@ -330,7 +337,11 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
     // which is after the tables are migrated. start() throws until the owner installs it (issue #428), and the
     // migration that runs then must still move what was waiting to be unpinned.
     it("moves the cids waiting in the stored state even when the migration first fails after its tables are migrated", async () => {
+        // On a file: a failed migration closes the connection, and an in-memory database does not outlive that
+        const dataPath = path.join(process.cwd(), ".tmp", `v51-to-v52-${Date.now()}`);
+        await fs.promises.mkdir(path.join(dataPath, "communities"), { recursive: true });
         const handler = await createV51Database({
+            dataPath,
             state: {
                 settings: { challenges: [{ path: "/a/challenge/file/that/is/not/there.js" }] },
                 _cidsToUnPin: ["QmV52WaitingThroughAFailedMigration"],
@@ -339,21 +350,29 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
             repliesByCid: {}
         });
         opened.push(handler);
-        await expect(handler.createOrMigrateTablesIfNeeded()).rejects.toThrow();
+        try {
+            await expect(handler.createOrMigrateTablesIfNeeded()).rejects.toThrow();
+            await handler.initDbIfNeeded(); // the failed migration closed the connection
+            expect(getPrivate(handler)._db.pragma("user_version", { simple: true }), "the tables were migrated before it failed").to.equal(
+                env.DB_VERSION
+            );
 
-        // the owner fixes the settings and starts the community again
-        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
-        await handler.initDbIfNeeded();
-        const stored = (await handler.keyvGet(stateKey)) as Record<string, unknown>;
-        await handler.keyvSet(stateKey, { ...stored, settings: { challenges: [] } });
-        getPrivate(handler)._createdTables = false;
-        await handler.createOrMigrateTablesIfNeeded();
+            // the owner fixes the settings and starts the community again
+            const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+            const stored = (await handler.keyvGet(stateKey)) as Record<string, unknown>;
+            await handler.keyvSet(stateKey, { ...stored, settings: { challenges: [] } });
+            getPrivate(handler)._createdTables = false;
+            await handler.createOrMigrateTablesIfNeeded();
 
-        expect(handler.queryCidsQueuedForUnpin()).to.include.members([
-            "QmV52WaitingThroughAFailedMigration",
-            "QmV52PostsPageThroughAFailedMigration"
-        ]);
-        expect((await handler.keyvGet(stateKey)) as Record<string, unknown>).to.not.have.property("_cidsToUnPin");
+            expect(handler.queryCidsQueuedForUnpin()).to.include.members([
+                "QmV52WaitingThroughAFailedMigration",
+                "QmV52PostsPageThroughAFailedMigration"
+            ]);
+            expect((await handler.keyvGet(stateKey)) as Record<string, unknown>).to.not.have.property("_cidsToUnPin");
+        } finally {
+            handler.destoryConnection();
+            await fs.promises.rm(dataPath, { recursive: true, force: true });
+        }
     });
 
     // delete() opens the database of a community without migrating it, and unpins everything through the queue

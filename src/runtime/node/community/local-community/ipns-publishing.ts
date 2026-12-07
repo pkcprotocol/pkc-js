@@ -385,6 +385,16 @@ async function publishCommunityRecordToIpns(
         `_resolveIpnsAndLogIfPotentialProblematicSequence: Published a new IPNS record for community(${community.address}) on IPNS (${publishRes.name}) that points to file (${publishRes.value}) with updatedAt (${newCommunityRecord.updatedAt}) and TTL (${ttl})`
     );
 
+    // From here readers are pointed at this record, so its pins stop being pins nothing names: the record, its stats
+    // and its posts pages. Not left until the state below is stored, because the steps in between can fail or the
+    // process can stop, and the next cycle (or stop()) would then unpin what the community has just published. A
+    // failure in that window leaves these pins without a record of them instead, as before this table (issue #671).
+    community._dbHandler.forgetPinsNowReferenced([
+        file.path,
+        ...(newCommunityRecord.statsCid ? [newCommunityRecord.statsCid] : []),
+        ...Object.values(build.newPostsAllPageCids ?? {}).flat()
+    ]);
+
     community._clientsManager.updateKuboRpcState("stopped", kuboRpcClient.url);
     addOldPageCidsToCidsToUnpin(community, community.raw.communityIpfs?.modQueue, newIpns.modQueue).catch((err) =>
         log.error(
@@ -477,15 +487,7 @@ async function publishCommunityRecordToIpns(
     );
 
     // built inside the write transaction, so it keeps an edit stored meanwhile (see updateDbInternalState)
-    await community._updateDbInternalState(() => {
-        // What this cycle pinned for the record, named by the state stored in this same transaction (issue #671)
-        community._dbHandler.forgetPinsNowReferenced([
-            file.path,
-            ...(community.statsCid ? [community.statsCid] : []),
-            ...Object.values(community._postsAllPageCids ?? {}).flat()
-        ]);
-        return community.toJSONInternalAfterFirstUpdate();
-    });
+    await community._updateDbInternalState(() => community.toJSONInternalAfterFirstUpdate());
 
     community._changeStateEmitEventEmitStateChangeEvent({
         newStartedState: "succeeded",

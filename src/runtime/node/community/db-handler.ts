@@ -146,7 +146,11 @@ function pageCidsOfStoredPages(stored: unknown): string[] {
     };
     for (const [key, entry] of Object.entries(pages)) {
         if (key === "pageCids") addStrings(entry);
-        else if (entry && typeof entry === "object" && "allPageCids" in entry) addStrings(entry.allPageCids);
+        else if (entry && typeof entry === "object") {
+            if ("allPageCids" in entry) addStrings(entry.allPageCids);
+            // the stored form before it listed every page: the first page that is not preloaded
+            if ("nextCid" in entry && typeof entry.nextCid === "string") cids.push(entry.nextCid);
+        }
     }
     return cids;
 }
@@ -691,7 +695,7 @@ export class DbHandler {
         let backupDbPath: string | undefined;
         const dbExistsAlready = fs.existsSync(dbPath);
 
-        this._createUnreferencedPinsTableIfMissing(); // before the migration, which queues into it
+        this._hasUnreferencedPinsTable({ create: true }); // before the migration, which queues into it
 
         if (needToMigrate) {
             if (dbExistsAlready && currentDbVersion > 0) {
@@ -713,6 +717,7 @@ export class DbHandler {
             if (currentDbVersion < 50) this._queueCleanupOfWhatTheV50PurgeWillPurge();
             // and of every reply page the community has pinned: the rebuilt rows name new pages (issue #671)
             this._queueReplyPagesOfCommentUpdatesForUnpin();
+            this._queueWhatTheStoredStateNamesForUnpin();
             this._db.exec(`DROP TABLE IF EXISTS ${TABLES.COMMENT_UPDATES}`);
         }
 
@@ -824,21 +829,6 @@ export class DbHandler {
                           )
                       )
                     : newSettings.challenges;
-                // The posts pages are generated again from the rebuilt rows, and the stored record is the only place that
-                // names the ones pinned now. Before v52 the unpin queue was an array in this record (issue #671)
-                const storedBeforeV52 = internalState as { posts?: unknown; _cidsToUnPin?: unknown };
-                this.queueCidsForUnpin([
-                    ...pageCidsOfStoredPages(storedBeforeV52.posts),
-                    ...(Array.isArray(storedBeforeV52._cidsToUnPin)
-                        ? storedBeforeV52._cidsToUnPin.filter((cid): cid is string => typeof cid === "string")
-                        : [])
-                ]);
-                if ("_cidsToUnPin" in storedBeforeV52)
-                    this.runInWriteTransaction(() => {
-                        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
-                        const stored = this.keyvGet<Record<string, unknown>>(stateKey);
-                        if (stored) this.keyvSet(stateKey, omit(stored, ["_cidsToUnPin"]));
-                    });
                 await updateDbInternalState(this._community, {
                     posts: undefined,
                     challenges: newChallenges,
@@ -1258,6 +1248,19 @@ export class DbHandler {
         });
     }
 
+    // The table of a database that has it, created for one that does not when `create` is set. A community can be
+    // opened without being migrated (delete() does, and it unpins everything through this queue), and a read-only
+    // database cannot be given the table: its queue reads as empty.
+    private _unreferencedPinsTableReady = false;
+    private _hasUnreferencedPinsTable({ create }: { create: boolean }): boolean {
+        if (this._unreferencedPinsTableReady) return true;
+        if (!this._tableExists(UNREFERENCED_PINS_TABLE)) {
+            if (!create) return false;
+            this._createUnreferencedPinsTableIfMissing();
+        }
+        return (this._unreferencedPinsTableReady = true);
+    }
+
     private _createUnreferencedPinsTableIfMissing() {
         this._db.exec(
             `CREATE TABLE IF NOT EXISTS ${UNREFERENCED_PINS_TABLE} (
@@ -1273,24 +1276,36 @@ export class DbHandler {
         if (!this._tableExists(TABLES.COMMENT_UPDATES)) return;
         const columns = (this._db.pragma(`table_info(${TABLES.COMMENT_UPDATES})`) as { name: string }[]).map((column) => column.name);
         if (!columns.includes("replies")) return;
-        let cids: string[] = [];
+        // Read to the end before anything is written: the connection refuses a write while a read is still open on it
+        const cids: string[] = [];
         for (const row of this._db
             .prepare(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE replies IS NOT NULL`)
-            .iterate() as Iterable<{
-            replies: string;
-        }>) {
+            .iterate() as Iterable<{ replies: string }>)
             cids.push(...pageCidsOfStoredPages(row.replies));
-            if (cids.length >= UNREFERENCED_PINS_WRITE_SLICE) {
-                this.queueCidsForUnpin(cids);
-                cids = [];
-            }
-        }
         this.queueCidsForUnpin(cids);
+    }
+
+    // What the stored state is the only record of, and the migration is about to change: the posts pages, which are
+    // generated again from the rebuilt rows, and the cids that were waiting to be unpinned in an array of the state
+    // before v52. Before the tables are migrated and the version is set, so a migration that fails anywhere after this
+    // has it done, and one that fails before it does it again.
+    private _queueWhatTheStoredStateNamesForUnpin() {
+        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+        if (!this._keyv || !this.keyvHas(stateKey)) return;
+        const stored = this.keyvGet<{ posts?: unknown; _cidsToUnPin?: unknown }>(stateKey);
+        if (!stored) return;
+        this.runInWriteTransaction(() => {
+            this.queueCidsForUnpin([
+                ...pageCidsOfStoredPages(stored.posts),
+                ...(Array.isArray(stored._cidsToUnPin) ? stored._cidsToUnPin.filter((cid): cid is string => typeof cid === "string") : [])
+            ]);
+            if ("_cidsToUnPin" in stored) this.keyvSet(stateKey, omit(stored, ["_cidsToUnPin"]));
+        });
     }
 
     private _writeUnreferencedPins(cids: Iterable<string>, sqlFor: (placeholders: string) => string, ...params: number[]) {
         const unique = [...new Set(cids)];
-        if (unique.length === 0) return;
+        if (unique.length === 0 || !this._hasUnreferencedPinsTable({ create: false })) return;
         this.runInWriteTransaction(() => {
             for (let i = 0; i < unique.length; i += UNREFERENCED_PINS_WRITE_SLICE) {
                 const slice = unique.slice(i, i + UNREFERENCED_PINS_WRITE_SLICE);
@@ -1304,6 +1319,7 @@ export class DbHandler {
     recordPinsAboutToBeMade(cids: Iterable<string>): void {
         const unique = [...new Set(cids)];
         if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
         const statement = this._prepareCached(
             `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, NULL) ON CONFLICT(cid) DO UPDATE SET unpinAfter = NULL`
         );
@@ -1321,6 +1337,7 @@ export class DbHandler {
     queueCidsForUnpin(cids: Iterable<string>, unpinAfterMs: number = Date.now() + UNPIN_GRACE_PERIOD_MS): void {
         const unique = [...new Set(cids)];
         if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
         const statement = this._prepareCached(
             `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, ?)
              ON CONFLICT(cid) DO UPDATE SET unpinAfter = MIN(COALESCE(unpinAfter, excluded.unpinAfter), excluded.unpinAfter)`
@@ -1337,6 +1354,7 @@ export class DbHandler {
     // unpinning one would take a page the community is publishing away from its readers. The check reads every
     // CommentUpdate row, which is why it runs only when a cycle did leave something behind.
     queuePinsLeftUnreferenced(): number {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
         return this.runInWriteTransaction(() => {
             const left = new Set(
                 (this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NULL`).all() as { cid: string }[]).map(
@@ -1368,6 +1386,7 @@ export class DbHandler {
 
     // The queued cids whose time has passed, or every queued cid when no time is given
     queryCidsQueuedForUnpin(dueByMs?: number): string[] {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return [];
         const rows = (
             dueByMs === undefined
                 ? this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL`).all()
@@ -1379,6 +1398,7 @@ export class DbHandler {
     }
 
     countCidsQueuedForUnpin(): number {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
         return (
             this._prepareCached(`SELECT COUNT(*) AS count FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL`).get() as {
                 count: number;

@@ -192,10 +192,12 @@ export async function unpinStaleCids(
 // community whose cycles keep failing never reaches that step, which is how one repo collected 1.46 million such pins.
 export async function unpinPinsLeftUnreferenced(community: LocalCommunity): Promise<void> {
     const left = community._dbHandler.queuePinsLeftUnreferenced();
-    if (left === 0) return;
-    community._log(
-        `unpinPinsLeftUnreferenced: ${left} pins of community (${community.address}) were never named by a stored row or record, unpinning them`
-    );
+    if (left > 0)
+        community._log(
+            `unpinPinsLeftUnreferenced: ${left} pins of community (${community.address}) were never named by a stored row or record, unpinning them`
+        );
+    // Every cycle, also when this one found nothing new: a pin whose removal failed in an earlier cycle is still due,
+    // and no other pass would try it again before the community publishes
     await unpinStaleCids(community);
 }
 
