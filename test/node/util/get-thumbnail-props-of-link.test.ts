@@ -1,22 +1,21 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import http from "node:http";
-import net from "node:net";
-import type { AddressInfo } from "node:net";
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import { getThumbnailPropsOfLink } from "../../../dist/node/runtime/node/util.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
+import {
+    createThumbnailLinkServers,
+    THUMBNAIL_TEST_HTTPS_IMAGE_HOST,
+    THUMBNAIL_TEST_HTTPS_PAGE_HOST,
+    THUMBNAIL_TEST_HTTP_IMAGE_HOST,
+    THUMBNAIL_TEST_IMAGE_HEIGHT,
+    THUMBNAIL_TEST_IMAGE_WIDTH,
+    type ThumbnailLinkServers
+} from "../../helpers/thumbnail-link-servers.js";
 
 // getThumbnailPropsOfLink fetches links that anonymous authors post, from the machine running the community.
-// A local origin server plays the linked site and a local HTTP proxy plays settings.fetchThumbnailUrlsProxyUrl.
-// Links use a .example hostname, which never resolves, so the page can only be reached through the proxy.
-
-const OG_PAGE = `<!doctype html><html><head><title>Linked page</title>
-<meta property="og:image" content="https://images.example/thumbnail.png">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-</head><body><p>hello</p></body></html>`;
-
-const HUGE_PAGE_BYTES = 50 * 1024 * 1024;
+// Local origin servers play the linked sites and a local HTTP proxy plays settings.fetchThumbnailUrlsProxyUrl
+// (see test/helpers/thumbnail-link-servers.ts). Links use .example hostnames, which never resolve, so a page or
+// an image can only be reached through the proxy.
 
 const testLog = Logger({ namespace: "pkc-js:test:get-thumbnail-props-of-link" });
 
@@ -27,151 +26,195 @@ const createFakeCommunity = () => {
 };
 
 describe("getThumbnailPropsOfLink", () => {
-    let origin: http.Server;
-    let proxy: http.Server;
-    let originPort: number;
-    let proxyUrl: string;
-    const originRequests: string[] = [];
-    const proxyRequests: string[] = [];
-    let hugePageBytesSent = 0;
+    let servers: ThumbnailLinkServers;
 
     beforeAll(async () => {
-        origin = http.createServer((req, res) => {
-            originRequests.push(req.url!);
-            if (req.url === "/page") {
-                res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-                res.end(OG_PAGE);
-            } else if (req.url === "/relative-og-image") {
-                res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-                res.end(OG_PAGE.replace("https://images.example/thumbnail.png", "/images/thumbnail.png"));
-            } else if (req.url === "/redirect-to-loopback") {
-                res.writeHead(302, { location: `http://127.0.0.1:${originPort}/page` });
-                res.end();
-            } else if (req.url === "/huge") {
-                // og:image comes first, then 50 MB more of the same <head>
-                res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-                res.write(OG_PAGE.slice(0, OG_PAGE.indexOf("</head>")));
-                const padding = Buffer.from(`<meta name="padding" content="${"x".repeat(1000)}">\n`);
-                const writeMore = (): void => {
-                    while (hugePageBytesSent < HUGE_PAGE_BYTES) {
-                        hugePageBytesSent += padding.length;
-                        if (!res.write(padding)) {
-                            res.once("drain", writeMore);
-                            return;
-                        }
-                    }
-                    res.end("</head><body></body></html>");
-                };
-                res.on("close", () => res.removeListener("drain", writeMore));
-                writeMore();
-            } else {
-                res.writeHead(404);
-                res.end();
-            }
-        });
-        // Every host the proxy is asked for is served by the local origin
-        proxy = http.createServer((req, res) => {
-            proxyRequests.push(req.url!);
-            const target = new URL(req.url!);
-            const upstream = http.request(
-                { host: "127.0.0.1", port: originPort, path: target.pathname + target.search, method: req.method, headers: req.headers },
-                (upstreamRes) => {
-                    res.writeHead(upstreamRes.statusCode!, upstreamRes.headers);
-                    upstreamRes.pipe(res);
-                }
-            );
-            upstream.on("error", () => res.destroy());
-            res.on("close", () => upstream.destroy());
-            req.pipe(upstream);
-        });
-        proxy.on("connect", (req, clientSocket: net.Socket, head) => {
-            proxyRequests.push(`CONNECT ${req.url}`);
-            const upstream = net.connect(originPort, "127.0.0.1", () => {
-                clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-                upstream.write(head);
-                upstream.pipe(clientSocket);
-                clientSocket.pipe(upstream);
-            });
-            upstream.on("error", () => clientSocket.destroy());
-            upstream.on("close", () => clientSocket.destroy());
-            clientSocket.on("error", () => upstream.destroy());
-            clientSocket.on("close", () => upstream.destroy());
-        });
-        await new Promise<void>((resolve) => origin.listen(0, "127.0.0.1", resolve));
-        await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-        originPort = (origin.address() as AddressInfo).port;
-        proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+        servers = await createThumbnailLinkServers();
     });
 
     afterAll(async () => {
-        origin.closeAllConnections();
-        proxy.closeAllConnections();
-        await new Promise((resolve) => origin.close(resolve));
-        await new Promise((resolve) => proxy.close(resolve));
+        await servers.close();
     });
 
-    it("fetches the link through settings.fetchThumbnailUrlsProxyUrl", async () => {
-        const { community, emit } = createFakeCommunity();
-        proxyRequests.length = 0;
+    beforeEach(() => {
+        servers.reset();
+    });
 
-        const props = await getThumbnailPropsOfLink("http://thumbnail-proxy-test.example/page", community, proxyUrl);
+    describe("with settings.fetchThumbnailUrlsProxyUrl", () => {
+        it("fetches an http link through the proxy", async () => {
+            const { community, emit } = createFakeCommunity();
 
-        expect(emit).not.toHaveBeenCalled();
-        expect(proxyRequests.some((request) => request.includes("thumbnail-proxy-test.example"))).to.equal(true);
-        expect(props).to.deep.equal({
-            thumbnailUrl: "https://images.example/thumbnail.png",
-            thumbnailUrlWidth: 1200,
-            thumbnailUrlHeight: 630
+            const props = await getThumbnailPropsOfLink("http://thumbnail-proxy-test.example/page", community, servers.proxyUrl);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.proxyRequests.some((request) => request.includes("thumbnail-proxy-test.example"))).to.equal(true);
+            expect(servers.originRequestUrls()).to.deep.equal(["/page"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: "https://images.example/thumbnail.png",
+                thumbnailUrlWidth: 1200,
+                thumbnailUrlHeight: 630
+            });
+        });
+
+        it("fetches an https link through a CONNECT tunnel on the proxy", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(`https://${THUMBNAIL_TEST_HTTPS_PAGE_HOST}/page`, community, servers.proxyUrl);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.proxyRequests).to.deep.equal([`CONNECT ${THUMBNAIL_TEST_HTTPS_PAGE_HOST}:443`]);
+            expect(servers.originRequests.map((request) => ({ url: request.url, secure: request.secure }))).to.deep.equal([
+                { url: "/page", secure: true }
+            ]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: "https://images.example/thumbnail.png",
+                thumbnailUrlWidth: 1200,
+                thumbnailUrlHeight: 630
+            });
+        });
+
+        it("probes the dimensions of an http og:image through the proxy", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                "http://thumbnail-probe-test.example/page-without-dimensions",
+                community,
+                servers.proxyUrl
+            );
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.proxyRequests.some((request) => request.includes(THUMBNAIL_TEST_HTTP_IMAGE_HOST))).to.equal(true);
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-without-dimensions", "/image.png"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`,
+                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+            });
+        });
+
+        it("probes the dimensions of an https og:image through a CONNECT tunnel on the proxy", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                `https://${THUMBNAIL_TEST_HTTPS_PAGE_HOST}/page-without-dimensions`,
+                community,
+                servers.proxyUrl
+            );
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.proxyRequests).to.deep.equal([
+                `CONNECT ${THUMBNAIL_TEST_HTTPS_PAGE_HOST}:443`,
+                `CONNECT ${THUMBNAIL_TEST_HTTPS_IMAGE_HOST}:443`
+            ]);
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-without-dimensions", "/image.png"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: `https://${THUMBNAIL_TEST_HTTPS_IMAGE_HOST}/image.png`,
+                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+            });
+        });
+
+        it("probes a link that is itself an image through the proxy", async () => {
+            const { community, emit } = createFakeCommunity();
+            const link = `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`;
+
+            const props = await getThumbnailPropsOfLink(link, community, servers.proxyUrl);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.originRequestUrls()).to.deep.equal(["/image.png"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: link,
+                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+            });
+        });
+
+        it("resolves a relative og:image against the page URL", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                "http://thumbnail-relative-test.example/relative-og-image",
+                community,
+                servers.proxyUrl
+            );
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: "http://thumbnail-relative-test.example/images/thumbnail.png",
+                thumbnailUrlWidth: 1200,
+                thumbnailUrlHeight: 630
+            });
+        });
+
+        it("does not follow a redirect to a private address", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                "http://thumbnail-redirect-test.example/redirect-to-loopback",
+                community,
+                servers.proxyUrl
+            );
+
+            expect(props).to.equal(undefined);
+            expect(servers.originRequestUrls()).to.deep.equal(["/redirect-to-loopback"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+        });
+
+        it("stops reading a huge page after the first 2 MB", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-huge-test.example/huge", community, servers.proxyUrl);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
+            expect(props?.thumbnailUrl).to.equal("https://images.example/thumbnail.png");
+            // 2 MB read, plus what the socket buffers held when the read stopped
+            expect(servers.hugePageBytesSent()).to.be.greaterThan(0);
+            expect(servers.hugePageBytesSent()).to.be.lessThan(10 * 1024 * 1024);
         });
     });
 
-    it("resolves a relative og:image against the page URL", async () => {
-        const { community, emit } = createFakeCommunity();
+    describe("private addresses", () => {
+        it("does not fetch a link to a private address", async () => {
+            const { community, emit } = createFakeCommunity();
 
-        const props = await getThumbnailPropsOfLink("http://thumbnail-relative-test.example/relative-og-image", community, proxyUrl);
+            const props = await getThumbnailPropsOfLink(`http://127.0.0.1:${servers.originPort}/page`, community);
 
-        expect(emit).not.toHaveBeenCalled();
-        expect(props).to.deep.equal({
-            thumbnailUrl: "http://thumbnail-relative-test.example/images/thumbnail.png",
-            thumbnailUrlWidth: 1200,
-            thumbnailUrlHeight: 630
+            expect(props).to.equal(undefined);
+            expect(servers.originRequestUrls()).to.deep.equal([]);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
         });
-    });
 
-    it("does not fetch a link to a private address", async () => {
-        const { community, emit } = createFakeCommunity();
-        originRequests.length = 0;
+        // The two tests below cover the image-size probe (probe-image-size), which is a second fetch after the page
 
-        const props = await getThumbnailPropsOfLink(`http://127.0.0.1:${originPort}/page`, community);
+        it("does not fetch a link that is an image on a private address", async () => {
+            const { community } = createFakeCommunity();
 
-        expect(props).to.equal(undefined);
-        expect(originRequests).to.deep.equal([]);
-        expect(emit).toHaveBeenCalledOnce();
-        expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
-    });
+            const props = await getThumbnailPropsOfLink(`http://127.0.0.1:${servers.originPort}/image.png`, community);
 
-    it("does not follow a redirect to a private address", async () => {
-        const { community, emit } = createFakeCommunity();
-        originRequests.length = 0;
+            expect(servers.originRequestUrls()).to.deep.equal([]);
+            expect(props).to.equal(undefined);
+        });
 
-        const props = await getThumbnailPropsOfLink("http://thumbnail-redirect-test.example/redirect-to-loopback", community, proxyUrl);
+        it("does not probe an og:image on a private address", async () => {
+            const { community } = createFakeCommunity();
 
-        expect(props).to.equal(undefined);
-        expect(originRequests).to.deep.equal(["/redirect-to-loopback"]);
-        expect(emit).toHaveBeenCalledOnce();
-        expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
-    });
+            await getThumbnailPropsOfLink(
+                "http://thumbnail-private-image-test.example/page-with-private-og-image",
+                community,
+                servers.proxyUrl
+            );
 
-    it("stops reading a huge page after the first 2 MB", async () => {
-        const { community, emit } = createFakeCommunity();
-        hugePageBytesSent = 0;
-
-        const props = await getThumbnailPropsOfLink("http://thumbnail-huge-test.example/huge", community, proxyUrl);
-
-        expect(emit).not.toHaveBeenCalled();
-        expect(props?.thumbnailUrl).to.equal("https://images.example/thumbnail.png");
-        // 2 MB read, plus what the socket buffers held when the read stopped
-        expect(hugePageBytesSent).to.be.greaterThan(0);
-        expect(hugePageBytesSent).to.be.lessThan(10 * 1024 * 1024);
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-private-og-image"]);
+        });
     });
 });
