@@ -182,6 +182,17 @@ describe("getThumbnailPropsOfLink", () => {
             expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
         });
 
+        it("emits the thumbnail error for a malformed proxy URL", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-proxy-test.example/page", community, "not a url");
+
+            expect(props).to.equal(undefined);
+            expect(servers.originRequestUrls()).to.deep.equal([]);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+        });
+
         it("stops reading a huge page after the first 2 MB", async () => {
             const { community, emit } = createFakeCommunity();
 
