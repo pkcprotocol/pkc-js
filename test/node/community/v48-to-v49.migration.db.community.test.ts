@@ -1,20 +1,18 @@
 import { it, describe, beforeAll, afterAll, expect } from "vitest";
 import env from "../../../dist/node/version.js";
 import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.js";
-import { commentUpdateToDbRow } from "../../../dist/node/runtime/node/community/comment-update-row.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
-import type { CommentUpdateType } from "../../../dist/node/publications/comment/types.js";
 import type Database from "better-sqlite3";
 import Logger from "@pkcprotocol/pkc-logger";
 
 // DbHandler and the community helpers log through community._log (issue #493); fakes get the process-default root
 const testLog = Logger({ namespace: "pkc-js:test:v48-to-v49" });
 
-// v48 -> v49 adds the commentUpdates.pseudonymityAuthorTag column (issue #381): the own-post recognition
-// tag on comments the community aliased. commentUpdates is dropped and rebuilt on every version bump, so
-// no update row is migrated; the update cycle recomputes every record and tags each aliased comment from
-// the surviving pseudonymityAliases table, which is how existing comments get tagged on upgrade.
+// v48 -> v49 added the commentUpdates.pseudonymityAuthorTag column (issue #381); v51 dropped it again
+// (issue #661, see v50-to-v51.migration.db.community.test.ts). What is left to check from a v48 DB is
+// that the migration to the latest version ends without that column and keeps the alias table.
+// commentUpdates is dropped and rebuilt on every version bump, so no update row is migrated.
 
 const V48_CREATE_COMMENTS = `
     CREATE TABLE IF NOT EXISTS comments (
@@ -209,7 +207,7 @@ function getPrivate(handler: DbHandler): DbHandlerPrivate {
 }
 
 // Uses DbHandler directly (Node-only) — cannot run under RPC.
-describeSkipIfRpc("v48 → v49 DB migration (commentUpdates.pseudonymityAuthorTag column)", function () {
+describeSkipIfRpc("v48 DB migrates to the latest version (alias table kept, no pseudonymityAuthorTag column)", function () {
     let dbHandler: DbHandler | undefined;
 
     afterAll(() => {
@@ -286,19 +284,19 @@ describeSkipIfRpc("v48 → v49 DB migration (commentUpdates.pseudonymityAuthorTa
         await dbHandler.createOrMigrateTablesIfNeeded();
     });
 
-    it("the commentUpdates table has a pseudonymityAuthorTag column", () => {
+    it("the commentUpdates table has no pseudonymityAuthorTag column", () => {
         const columns = (getPrivate(dbHandler!)._db.prepare("PRAGMA table_info(commentUpdates)").all() as { name: string }[]).map(
             (c) => c.name
         );
-        expect(columns).to.include("pseudonymityAuthorTag");
+        expect(columns).to.not.include("pseudonymityAuthorTag");
     });
 
-    it("commentUpdates is rebuilt empty: the update cycle recomputes every record and tags the aliased ones", () => {
+    it("commentUpdates is rebuilt empty: the update cycle recomputes every record", () => {
         const count = getPrivate(dbHandler!)._db.prepare("SELECT COUNT(*) AS n FROM commentUpdates").get() as { n: number };
         expect(count.n).to.equal(0);
     });
 
-    it("the pseudonymityAliases row survives, so the aliased comment can be retagged on recompute", () => {
+    it("the pseudonymityAliases row survives", () => {
         const alias = dbHandler!.queryPseudonymityAliasByCommentCid(ALIASED_POST_CID);
         expect(alias?.originalAuthorPublicKey).to.equal(ALIAS_AUTHOR_PUBLIC_KEY);
         expect(dbHandler!.queryPseudonymityAliasByCommentCid(PLAIN_POST_CID)).to.be.undefined;
@@ -308,25 +306,6 @@ describeSkipIfRpc("v48 → v49 DB migration (commentUpdates.pseudonymityAuthorTa
         const row = dbHandler!.queryComment(ALIASED_POST_CID)!;
         expect(row.cid).to.equal(ALIASED_POST_CID);
         expect(row.author).to.deep.equal(author);
-    });
-
-    it("a recomputed record with a tag round-trips through the new column", () => {
-        const update = {
-            cid: ALIASED_POST_CID,
-            upvoteCount: 1,
-            downvoteCount: 0,
-            replyCount: 0,
-            childCount: 0,
-            updatedAt: now,
-            protocolVersion: "1.0.0",
-            signature: { type: "ed25519", signature: "sig", publicKey: "pk", signedPropertyNames: [] },
-            pseudonymityAuthorTag: "nBUe3DGZKQ8fBcP6YGnpRQ"
-        } as unknown as CommentUpdateType;
-        dbHandler!.upsertCommentUpdates([
-            commentUpdateToDbRow({ update, dbOnlyFields: { publishedToPostUpdatesMFS: false, insertedAt: now } })
-        ]);
-        const stored = dbHandler!.queryStoredCommentUpdate({ cid: ALIASED_POST_CID })!;
-        expect(stored.pseudonymityAuthorTag).to.equal("nBUe3DGZKQ8fBcP6YGnpRQ");
     });
 
     it("DB version was bumped to the latest", () => {
