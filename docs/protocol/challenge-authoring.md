@@ -189,8 +189,8 @@ whose challenges are running, or that is waiting for the author's answer) when:
     author receives a failed challenge verification whose `reason` is `ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE`,
     and can publish again. The new exchange runs on the edited community. An edit that is refused ends nothing.
 -   **The community is stopped or deleted.** The `reason` is `ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE`. `stop()`
-    waits a few seconds at most for these verifications to go out before it leaves the challenge topic. A request that
-    gets to its exchange once the stop has begun is failed the same way, and none of your challenges is called for it.
+    waits up to 10 seconds for these verifications to go out. A request that gets to its exchange once the stop is
+    running is failed the same way, and none of your challenges is called for it.
 
 An exchange that already has its verdict is not ended: its publication is stored and its verification is published.
 

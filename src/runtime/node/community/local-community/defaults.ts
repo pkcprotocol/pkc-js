@@ -25,7 +25,8 @@ export const CHALLENGE_EXCHANGE_TTL_MS = 10 * 60 * 1000;
 // How long a stop of the community waits for the challenge requests it is still handling, each of which it has just
 // failed (issue #656): for their failed verifications to go out, so their authors are told. Publishing one takes a few
 // ms. The limit is for a pubsub provider that never answers the publish: without it the stop, and every operation in
-// the queue behind it, waited for as long as the client library kept that call open.
+// the queue behind it, waited for as long as the client library kept that call open. A stop waits twice (see
+// stopCommunity), each time for at most this long.
 export const MAX_MS_STOP_WAITS_FOR_CHALLENGE_REQUESTS = 5 * 1000;
 
 // A publisher that has heard neither a challenge nor a verification gives up 120 s after its last
