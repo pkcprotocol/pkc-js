@@ -22,6 +22,7 @@ import type { LocalCommunity } from "../local-community.js";
 import { isDefaultChallengeStructure } from "./defaults.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { updateDbInternalState, updateInstancePropsWithStartedCommunityOrDb } from "./db-state.js";
+import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
 import { setResolvedPageSorts } from "./registry-sync.js";
 import { communityIdentityPublicKey } from "./identity.js";
 import { removeFileRetryingWhileBusy } from "../../util.js";
@@ -327,7 +328,7 @@ async function restartCommunityAfterFailedRename({
     log: Logger;
 }) {
     try {
-        await community.start();
+        await community._startWithinOperation(); // inside the rename's own edit, see lifecycle.ts
     } catch (restartError) {
         log.error(
             `_movePostUpdatesFolderToNewAddress: Failed to restart community (${oldAddress}) after its rename to ${newAddress} failed`,
@@ -428,7 +429,9 @@ export async function editPropsOnStartedCommunity(
         log(
             `editPropsOnStartedCommunity: Attempting to edit community.address from ${oldAddress} to ${newAddress}. We will stop community first`
         );
-        await community.stop();
+        // Not stop(): it would wait in the queue for this very edit. A rename is an edit, so the authors of the challenge
+        // exchanges this stop ends are told that, and not that the community was stopped.
+        await community._stopWithinOperation("ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE");
         // Moved before anything else changes, so a failed move leaves the community as it was
         try {
             await movePostUpdatesFolderToNewAddress(community, oldAddress, newAddress);
@@ -458,37 +461,42 @@ export async function editPropsOnStartedCommunity(
         await updateDbInternalState(community, { ...parsedEditOptions }); // a copy: it sets _internalStateUpdateId on what it gets
         // queued before start() so the restarted loop's first record already carries the edit
         community._pendingEditProps.push({ ...parsedEditOptions, editId: uniqueEditId });
-        await community.start();
+        await community._startWithinOperation();
     } else {
         // Stored before edit() resolves, as a rename and an edit of a stopped community are. Otherwise only a successful
         // publish or stop() stored it, and a crash before either (a cycle keeps failing while kubo is down) lost the edit.
         // An empty edit (edit({}), or edit({ roles: undefined }) once parsed) has nothing to store, and updateDbInternalState()
         // throws on empty props. The props are copied because it sets _internalStateUpdateId on what it gets.
-        // The publish cycle and stop() build the whole record from the instance inside their write transaction. The edit is
-        // on the instance only once this function resumes after its write, and a whole-record write that was queued before
-        // then built the record without the edit and wrote it over the edit. From its write until it is on the instance,
-        // the edit is in _editsStoredNotApplied, which every whole-record write lays over what it built.
-        // stop() waits for this write before it tears down. It closes the DB connection, and a write that came after it
-        // ran on the closed connection and rejected with a TypeError.
+        // The publish cycle builds the whole record from the instance inside its write transaction, and it is not in the
+        // operation queue. The edit is on the instance only once this function resumes after its write, and a
+        // whole-record write that was queued before then built the record without the edit and wrote it over the edit.
+        // From its write until it is on the instance, the edit is in _editsStoredNotApplied, which every whole-record
+        // write lays over what it built.
+        // A stop() called meanwhile waits in the queue for this edit. Its teardown closes the DB connection, and a write
+        // that came after it ran on the closed connection and rejected with a TypeError.
         if (!isEmpty(parsedEditOptions)) {
             const editToStore = { ...parsedEditOptions };
-            // added inside the write transaction, in the same synchronous run as the write
-            const store = updateDbInternalState(community, () => {
-                community._editsStoredNotApplied.add(editToStore);
-                return { ...parsedEditOptions };
-            });
             storedEdit = editToStore;
-            community._editStoresInFlight.add(store);
             try {
-                await store;
+                // added inside the write transaction, in the same synchronous run as the write
+                await updateDbInternalState(community, () => {
+                    community._editsStoredNotApplied.add(editToStore);
+                    return { ...parsedEditOptions };
+                });
             } catch (e) {
                 community._editsStoredNotApplied.delete(editToStore);
                 throw e;
-            } finally {
-                community._editStoresInFlight.delete(store);
             }
         }
         community._pendingEditProps.push({ ...parsedEditOptions, editId: uniqueEditId });
+        // The edit is accepted and stored, and its values are about to be put on the instance. Every challenge exchange
+        // that is still being decided ends here, with a failed verification that says why (issue #656): it started on
+        // the community as it was, and a challenge of it that resumes below would read a community that is changing
+        // under it. Whatever the edit changes: a challenge is handed the whole community. An edit that was refused
+        // never gets here, and the exchanges are not waited for, since the community stays up to tell their authors:
+        // each failed verification goes out on the topic its request came in on, whatever this edit makes of the
+        // community's topic (see pubsubTopicOfChallengeExchange).
+        endChallengeExchangesBeingDecided(community, "ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE");
     }
 
     try {
@@ -521,28 +529,12 @@ export async function editPropsOnStartedCommunity(
     return community;
 }
 
-// Marked for its whole run, from before its first await: a start() of this instance waits for the mark (see
-// startCommunity). The edit works on the community's DB connection as that of a stopped community, and a rename closes
-// it and moves the DB to its new filename. A start() that ran meanwhile started the community on that connection: the
-// close was refused (see DbHandler.destoryConnection), the DB moved all the same, and the community ran on the old
-// file, claimed under an address no other process would ask for.
+// A start() of this instance called meanwhile waits in the operation queue for this edit. The edit works on the
+// community's DB connection as that of a stopped community, and a rename closes it and moves the DB to its new
+// filename. A start() that ran meanwhile started the community on that connection: the close was refused (see
+// DbHandler.destoryConnection), the DB moved all the same, and the community ran on the old file, claimed under an
+// address no other process would ask for.
 export async function editPropsOnNotStartedCommunity(
-    community: LocalCommunity,
-    parsedEditOptions: ParsedCommunityEditOptions,
-    pagesEdit?: PagesEdit
-): Promise<LocalCommunity> {
-    let settle!: () => void;
-    const inFlight = new Promise<void>((resolve) => (settle = resolve));
-    community._stoppedEditsInFlight.add(inFlight);
-    try {
-        return await editPropsOnNotStartedCommunityWhileMarked(community, parsedEditOptions, pagesEdit);
-    } finally {
-        community._stoppedEditsInFlight.delete(inFlight);
-        settle();
-    }
-}
-
-async function editPropsOnNotStartedCommunityWhileMarked(
     community: LocalCommunity,
     parsedEditOptions: ParsedCommunityEditOptions,
     pagesEdit?: PagesEdit
@@ -583,39 +575,45 @@ async function editPropsOnNotStartedCommunityWhileMarked(
         await community.initInternalCommunityAfterFirstUpdateNoMerge(mergedInternalState);
     else await community.initInternalCommunityBeforeFirstUpdateNoMerge(mergedInternalState);
     await applyPagesEdit(community, pagesEdit);
-    // Closed even when a start() was called while the awaits above ran: it is waiting for this edit and has not touched
-    // the connection, and it opens its own. Left open for it, a start() that then failed before it got to the DB left
-    // the connection open on a stopped community.
+    // Closed even when a start() was called while the awaits above ran: it is waiting in the queue for this edit and has
+    // not touched the connection, and it opens its own. Left open for it, a start() that then failed before it got to
+    // the DB left the connection open on a stopped community.
     community._dbHandler.destoryConnection();
     community.emit("update", community);
     return community;
 }
 
-// A start() of this instance that has not entered the started state yet. update() marks itself in flight too, but
-// enters the "updating" state as it does
-const isStartInFlight = (community: LocalCommunity) => community.state === "stopped" && community._startOrUpdateInFlight !== undefined;
-
+// One edit at a time per instance, in the order they were called, and in turn with start(), update(), stop() and delete()
+// (operation-queue.ts, issue #654). Each edit reads the instance, validates against it, stores and applies itself before
+// the next one reads the instance. Two edits that ran side by side each validated against the state before the other,
+// so a challenge that refuses features.pseudonymityMode and the edit that enables it were both accepted.
+//
+// The other operations are why an edit never finds the instance changing under it. A stop() keeps the state "started"
+// until its teardown is done, and closes the DB connection on the way: an edit that ran meanwhile wrote to that
+// connection. A start() keeps the state "stopped" until it holds the start lock, which it takes on this instance's DB
+// connection: an edit that ran meanwhile, as that of a stopped community, closed that connection and the lock with it
+// (issue #561). In its turn the edit finds what they left: the community stopped (sceneario 3) or started (sceneario 4).
 export async function edit(community: LocalCommunity, newCommunityOptions: CommunityEditOptions): Promise<LocalCommunity> {
+    // An edit that ran after the delete would open a new DB for a community that is gone
+    if (community._operations.has("delete")) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
+    return community._operations.run("edit", () => editWithinOperation(community, newCommunityOptions));
+}
+
+// For an operation that edits its own instance from inside its turn (start() installing the default challenges). See
+// lifecycle.ts for why such a call must not go through the queue.
+export async function editWithinOperation(community: LocalCommunity, newCommunityOptions: CommunityEditOptions): Promise<LocalCommunity> {
     // scenearios
     // 1 - calling edit() on a community instance that's not running, but the it's started in pkc._startedCommunities (should edit the started community)
     // 2 - calling edit() on a community that's started in another process (should throw)
     // 3 - calling edit() on a community that's not started (should load db and edit it)
     // 4 - calling edit() on the community that's started (should edit the started community)
 
-    // A stop() that is tearing this instance down keeps the state "started" until it is done, and closes the DB connection
-    // on the way. Editing it as a started community meanwhile wrote to that connection. Waited for, the edit then finds the
-    // community stopped (sceneario 3), or started again by a "stopped" listener.
-    // A start() in flight keeps the state "stopped" until it holds the start lock, which it takes on this instance's DB
-    // connection. Editing it as a stopped community meanwhile closed that connection, and the lock with it (issue #561).
-    // Waited for, the edit then finds the community started (sceneario 4), or stopped if the start failed.
-    while (community._stopInFlight || isStartInFlight(community)) await (community._stopInFlight ?? community._startOrUpdateInFlight);
-
     const startedCommunity = <LocalCommunity | undefined>(
         (findStartedCommunity(community._pkc, { publicKey: community.publicKey, name: community.name }) ||
             findProcessStartedCommunity(community))
     );
     if (startedCommunity && community.state !== "started") {
-        // sceneario 1
+        // sceneario 1. Another instance: the edit takes its turn in that instance's queue
         const editRes = await startedCommunity.edit(newCommunityOptions);
 
         community.setAddress(editRes.address); // need to force an update of the address for this instance
@@ -625,8 +623,6 @@ export async function edit(community: LocalCommunity, newCommunityOptions: Commu
 
     await community.initDbHandlerIfNeeded();
     await community._updateStartedValue();
-    // a start() of this instance began while the awaits above ran: the lock it holds is not another process's
-    if (isStartInFlight(community)) return edit(community, newCommunityOptions);
     if (community.started && community.state !== "started") {
         // sceneario 2
         community._dbHandler.destoryConnection();
@@ -658,10 +654,6 @@ export async function edit(community: LocalCommunity, newCommunityOptions: Commu
         ...omit(editWithDerivedName, ["roles"]), // we omit here to make tsc shut up
         ...newInternalProps
     };
-
-    // a stop() began tearing down or a start() began while the awaits above ran: what they found is stale, start over
-    // once it is done
-    if (community._stopInFlight || isStartInFlight(community)) return edit(community, newCommunityOptions);
 
     if (!community.started && !startedCommunity) {
         // sceneario 3

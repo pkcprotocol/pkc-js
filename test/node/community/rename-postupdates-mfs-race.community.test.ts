@@ -112,7 +112,9 @@ for (const editKey of ["address", "name"] as const)
                 const originalFlush = kuboFiles.flush;
                 const originalWrite = kuboFiles.write;
                 const originalMv = kuboFiles.mv;
-                const originalStart = community.start;
+                // The rename starts the community again from inside its own edit, through the form of start() that does
+                // not take a turn in the operation queue (issue #654): start() would wait there for this very edit
+                const originalStart = community._startWithinOperation;
                 let restarted = false;
                 let resolveHeldCallReached!: () => void;
                 const heldCallReached = new Promise<void>((resolve) => (resolveHeldCallReached = resolve));
@@ -122,7 +124,7 @@ for (const editKey of ["address", "name"] as const)
                     resolveHeldCallReached();
                     await mvDone;
                 };
-                community.start = async () => {
+                community._startWithinOperation = async () => {
                     restarted = true;
                     community._dbHandler.forceUpdateOnAllCommentsWithCid(postCids);
                     return originalStart.call(community);
@@ -150,7 +152,7 @@ for (const editKey of ["address", "name"] as const)
                 try {
                     await community.edit({ [editKey]: domainAddress });
                 } finally {
-                    community.start = originalStart;
+                    community._startWithinOperation = originalStart;
                     kuboFiles.flush = originalFlush;
                     kuboFiles.write = originalWrite;
                     kuboFiles.mv = originalMv;
@@ -371,12 +373,13 @@ describeSkipIfRpc(`edit({ address }) on a started community when the move fails 
         setup = await startCommunityWithOnePost("test-rename-mv-and-restart-fail");
         const { community, kuboFiles, publicKey } = setup;
         const originalMv = kuboFiles.mv;
-        const originalStart = community.start;
+        // the restart inside a rename, see the first suite of this file
+        const originalStart = community._startWithinOperation;
         kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
             if (args[0] === `/${publicKey}`) throw new Error("simulated MFS move failure");
             return originalMv.apply(kuboFiles, args);
         }) as typeof originalMv;
-        community.start = async () => {
+        community._startWithinOperation = async () => {
             throw new Error("simulated restart failure");
         };
         try {
@@ -385,7 +388,7 @@ describeSkipIfRpc(`edit({ address }) on a started community when the move fails 
             editError = e;
         } finally {
             kuboFiles.mv = originalMv;
-            community.start = originalStart;
+            community._startWithinOperation = originalStart;
         }
     });
 

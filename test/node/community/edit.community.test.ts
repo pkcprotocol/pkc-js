@@ -673,14 +673,13 @@ describeSkipIfRpc(`Concurrency with community.edit`, async () => {
         // the loop is asleep between two cycles
         while (!community._wakePublishLoop) await new Promise((resolve) => setTimeout(resolve, 10));
 
-        // stop() is called in the same synchronous run in which the edit's write starts
-        const editStores = community._editStoresInFlight;
-        const addEditStore = editStores.add.bind(editStores);
+        // stop() is called in the same synchronous run in which the edit's write runs
+        const dbHandler = community._dbHandler;
+        const runInWriteTransaction = dbHandler.runInWriteTransaction.bind(dbHandler);
         let stopped: Promise<void> | undefined;
-        editStores.add = (store) => {
-            addEditStore(store);
-            stopped = community.stop();
-            return editStores;
+        dbHandler.runInWriteTransaction = <T>(write: () => T): T => {
+            if (!stopped) stopped = community.stop();
+            return runInWriteTransaction(write);
         };
 
         const title = `edited as stop() was called ${Date.now()}`;

@@ -288,6 +288,8 @@ export enum messages {
     // Community rejections of pubsub messages
     ERR_CHALLENGE_ANSWER_WITH_NO_CHALLENGE_REQUEST = "Received a challenge answer without a prior challenge request",
     ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER = "The community did not receive a challenge answer within the challenge exchange ttl",
+    ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE = "The community was edited while this challenge exchange was running, which ended the exchange. Publish again",
+    ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE = "The community was stopped while this challenge exchange was running, which ended the exchange",
     ERR_REUSED_PUBSUB_MSG_SIGNER = "Reusing a pubsub message signer is forbidden",
     ERR_PUBSUB_MSG_TIMESTAMP_IS_OUTDATED = "The timestamp of the pubsub message is outdated",
 
@@ -414,7 +416,7 @@ export enum messages {
     ERR_COMMUNITY_CREATION_LOCKED = "Community creation is locked",
     ERR_COMMUNITY_ALREADY_STARTED = "Community already started",
     ERR_COMMUNITY_START_TAKEN_BY_ANOTHER_PKC_INSTANCE = "Another PKC instance on the same dataPath has started this community while this instance was running it. This instance is stopping the community, so that the two do not publish it at the same time",
-    ERR_COMMUNITY_IS_BEING_DELETED = "The community is being deleted, it can't be started",
+    ERR_COMMUNITY_IS_BEING_DELETED = "The community is being deleted, it can't be started, updated or edited",
     ERR_FAILED_TO_IMPORT_IPFS_KEY = "Community failed to import IPFS key",
     ERR_LOCAL_COMMUNITY_PRODUCED_INVALID_RECORD = "The local community has produced a new IPNS record with invalid signature. This is a critical error",
     ERR_FAILED_TO_PARSE_LOCAL_RAW_IPNS_RECORD = "Failed to parse the local IPNS record within our kubo node",

@@ -269,7 +269,10 @@ export async function setChallengesToDefaultIfNotDefined(community: LocalCommuni
         }
 
         if (!isDeepEqual(community.settings?.challenges, community._defaultCommunityChallenges)) {
-            await community.edit({ settings: { ...community.settings, challenges: community._defaultCommunityChallenges } });
+            // Called by start() from inside its own turn in the operation queue: edit() would wait there for this start
+            await community._editWithinOperation({
+                settings: { ...community.settings, challenges: community._defaultCommunityChallenges }
+            });
             // edit() recalculates _usingDefaultChallenge via _isDefaultChallengeStructure,
             // which may return false for non-standard defaults (e.g. []).
             // Re-assert true since we know this is still a default-driven upgrade.

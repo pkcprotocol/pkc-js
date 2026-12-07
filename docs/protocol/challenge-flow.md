@@ -175,6 +175,25 @@ The idempotent verification rebuilds the record with `deriveCommentIpfsFromComme
 
 Every wait in this flow is bounded by one value, `CHALLENGE_EXCHANGE_TTL_MS` (10 minutes, `src/runtime/node/community/local-community/defaults.ts`): it is the ttl of the per-exchange caches (ongoing exchanges, answer promises, the replay allowance), the bound on waiting for an author's challenge answer, and the backstop on waiting for an in-flight exchange. An exchange whose author never answers fails with `ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER` when the ttl passes, which releases the signature so a request waiting on it runs its own exchange.
 
+## Exchanges Ended By An Edit Or A Stop
+
+A community ends every exchange it is still deciding when an edit of it is accepted and when it is stopped (issue #656). Still deciding means its challenges are running or it is waiting for the author's answer. The author receives a failed `ChallengeVerification`:
+
+| Cause | `reason` | What the author can do |
+| --- | --- | --- |
+| An accepted edit: `community.edit()`, a rename, an admin's CommunityEdit | `ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE` | Publish again. The same signed publication gets a fresh exchange on the edited community |
+| `stop()` or `delete()` | `ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE` | Publish again once the community is running |
+
+An exchange that already has its verdict finishes: its publication is stored and its verification published. An edit that is refused ends nothing.
+
+- **Each exchange answers on the topic the community was on when its request arrived.** An edit can move the community to another `pubsubTopic`, or turn `settings.disablePubsubChallengeExchange` on, while an exchange is running. The author sent the request to the old topic and listens there, so that is where the challenge and the verification go (`ChallengeRequestBeingHandled.pubsubTopic`). It is the configured topic of that moment, not the one the message was delivered on: a request that still arrives on the old topic after such an edit, before the next publish cycle drops the old subscription, is answered on the new one.
+- **Once a stop is running, no exchange begins.** A request that was still being validated, was waiting behind another request for the same signed publication, or arrives before the community has left its topic, is failed with the same `reason` when it gets to its exchange. A `stop()` that is waiting in the operation queue, behind an edit say, has not begun: until its turn the community runs its exchanges as before.
+- **`stop()` waits for the requests it is still handling**, so their failed verifications go out. It waits twice, once when it has ended the exchanges and once after it has left the topic, each time for at most `MAX_MS_STOP_WAITS_FOR_CHALLENGE_REQUESTS` (5 seconds, `defaults.ts`), so a request that never finishes holds a stop for 10 seconds.
+- **Known limits.** `stop()` does not wait for a request whose exchange passed and whose publication is being stored: if the DB is closed before the row is written, the author gets a failed verification for a publication that passed. A request that is still being validated after both waits, on a community that is then started again, runs its exchange on the restarted community.
+- **`stop()` leaves the challenge topic last**, after its publish loop has ended. A publish cycle makes sure the community is subscribed, so a cycle that ran after the unsubscribe joined the topic again with the handler of the stopped instance, and the next instance to start did not add its own.
+
+For what a challenge sees, see "When the community is edited or stopped during an exchange" in [challenge-authoring.md](challenge-authoring.md).
+
 ## Community Challenge Configuration
 
 The community owner configures challenges privately via `community.settings.challenges[]`. Only sanitized metadata is published publicly to `community.challenges[]`, the `options` field (containing answers, passwords, address lists) is always stripped. See [challenge-settings.md](challenge-settings.md) for the full private/public boundary.
