@@ -108,7 +108,7 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
         const commentToInsert: CommentsTableRowInsert = {
             cid,
             authorSignerAddress,
-            author: { address: authorSignerAddress },
+            author: { displayName: authorSignerAddress },
             link: null,
             linkWidth: null,
             linkHeight: null,
@@ -180,7 +180,7 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
 
         const moderationToInsert: CommentModerationsTableRowInsert = {
             commentCid,
-            author: { address: `12D3KooModAuthor${commentCid}` },
+            author: { displayName: `12D3KooModAuthor${commentCid}` },
             signature: makeSignature(signatureValue),
             modSignerAddress: `12D3KooMod${commentCid}${signatureValue}`,
             protocolVersion,

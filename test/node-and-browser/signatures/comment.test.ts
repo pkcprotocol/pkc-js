@@ -4,6 +4,7 @@ import { mockRemotePKC, resolveWhenConditionIsTrue, createMockNameResolver } fro
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import {
     signComment,
+    _signJson,
     verifyCommentUpdate,
     signCommentUpdate,
     signCommentEdit,
@@ -16,7 +17,7 @@ import { timestamp } from "../../../dist/node/util.js";
 import { clone, omit } from "remeda";
 import validCommentFixture from "../../fixtures/signatures/comment/commentUpdate/valid_comment_ipfs.json" with { type: "json" };
 import validCommentAvatarFixture from "../../fixtures/signatures/comment/valid_comment_avatar_fixture.json" with { type: "json" };
-import validCommentAuthorAddressDomainFixture from "../../fixtures/signatures/comment/valid_comment_author_address_as_domain.json" with { type: "json" };
+import validCommentAuthorNameDomainFixture from "../../fixtures/signatures/comment/valid_comment_author_name_as_domain.json" with { type: "json" };
 import validCommentUpdateFixture from "../../fixtures/signatures/comment/commentUpdate/valid_comment_update.json" with { type: "json" };
 import validCommentUpdateWithAuthorEditFixture from "../../fixtures/signatures/comment/commentUpdate_authorEdit/valid_comment_update.json" with { type: "json" };
 import validCommentWithAuthorEditFixture from "../../fixtures/signatures/comment/commentUpdate_authorEdit/valid_comment_ipfs.json" with { type: "json" };
@@ -250,7 +251,7 @@ describeSkipIfRpc("verify Comment", async () => {
         expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_SIGNATURE_IS_INVALID });
     });
 
-    it(`Valid Comment fixture from previous pkc-js version is validated correctly`, async () => {
+    it(`Valid Comment fixture is validated correctly`, async () => {
         const comment = clone(validCommentFixture) as CommentIpfsType;
 
         const verification = await verifyCommentIpfs({
@@ -260,6 +261,37 @@ describeSkipIfRpc("verify Comment", async () => {
             calculatedCommentCid: "QmTest"
         });
         expect(verification).to.deep.equal({ valid: true });
+    });
+
+    // The format from before the community rename: a signed author.address, and one signed subplebbitAddress naming
+    // the community. Both are reserved, so the record is refused however well it is signed (issue #669)
+    it(`A CommentIpfs whose signed author carries address is invalid`, async () => {
+        const { signature, ...comment } = clone(validCommentFixture) as CommentIpfsType;
+        const oldFormat = { ...comment, author: { ...comment.author, address: signers[1].address } };
+        const resigned = { ...oldFormat, signature: await _signJson(signature.signedPropertyNames, oldFormat, signers[1], testLog) };
+
+        const verification = await verifyCommentIpfs({
+            comment: resigned as CommentIpfsType,
+            clientsManager: pkc._clientsManager,
+            resolveAuthorNames: false,
+            calculatedCommentCid: "QmAuthorAddressTest"
+        });
+        expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD });
+    });
+
+    it(`A CommentIpfs signed with subplebbitAddress is invalid`, async () => {
+        const { signature, ...comment } = clone(validCommentFixture) as CommentIpfsType;
+        const oldFormat = { ...comment, subplebbitAddress: comment.communityPublicKey };
+        const signedPropertyNames = [...signature.signedPropertyNames, "subplebbitAddress"];
+        const resigned = { ...oldFormat, signature: await _signJson(signedPropertyNames, oldFormat, signers[1], testLog) };
+
+        const verification = await verifyCommentIpfs({
+            comment: resigned as CommentIpfsType,
+            clientsManager: pkc._clientsManager,
+            resolveAuthorNames: false,
+            calculatedCommentCid: "QmSubplebbitAddressTest"
+        });
+        expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_IPFS_RECORD_INCLUDES_RESERVED_FIELD });
     });
 
     it(`A comment with avatar fixture is validated correctly`, async () => {
@@ -500,7 +532,7 @@ describeSkipIfRpc("verify Comment", async () => {
 
     it(`verifyCommentIpfs passes when communityNameFromInstance is set but record has no communityName`, async () => {
         const comment = clone(validCommentFixture) as CommentIpfsType;
-        // validCommentFixture has subplebbitAddress (IPNS key), no communityName
+        // validCommentFixture has a communityPublicKey and no communityName
 
         const verification = await verifyCommentIpfs({
             comment,
@@ -547,13 +579,13 @@ describeSkipIfRpc(`Comment with author.name as domain`, async () => {
         await tempPKC.destroy();
     });
     it(`verifyCommentIpfs returns valid when author domain resolves to different address (nameResolved handles display)`, async () => {
-        const comment = clone(validCommentAuthorAddressDomainFixture) as CommentIpfsType;
+        const comment = clone(validCommentAuthorNameDomainFixture) as CommentIpfsType;
         const tempPKC = await mockRemotePKC({
             mockResolve: false,
             pkcOptions: {
                 nameResolvers: [
                     createMockNameResolver({
-                        records: new Map([["plebbit.eth", signers[7].address]])
+                        records: new Map([["plebbit.bso", signers[7].address]])
                     })
                 ]
             }
@@ -568,7 +600,7 @@ describeSkipIfRpc(`Comment with author.name as domain`, async () => {
 
         expect(verification).to.deep.equal({ valid: true });
 
-        expect(comment.author.address).to.equal("plebbit.eth"); // address is immutable
+        expect(comment.author?.name).to.equal("plebbit.bso"); // the signed name stays whatever it resolves to
         await tempPKC.destroy();
     });
 });
@@ -636,7 +668,7 @@ describeSkipIfRpc(`commentupdate`, async () => {
         expect(verification).to.deep.equal({ valid: true });
     });
 
-    it(`CommentUpdate from previous pkc-js versions can be verified`, async () => {
+    it(`CommentUpdate fixture can be verified`, async () => {
         const update = clone(validCommentUpdateFixture) as CommentUpdateType;
         const commentForVerify: Pick<CommentIpfsWithCidPostCidDefined, "signature" | "postCid" | "depth" | "cid"> = {
             cid: update.cid,
@@ -706,7 +738,7 @@ describeSkipIfRpc(`commentupdate`, async () => {
             edit: {
                 ...update.edit,
                 signer: signers[7],
-                communityAddress: (update.edit as Record<string, unknown>).subplebbitAddress as string
+                communityAddress: update.edit.communityPublicKey
             } as Parameters<typeof signCommentEdit>[0]["edit"],
             pkc: pkc,
             log: testLog

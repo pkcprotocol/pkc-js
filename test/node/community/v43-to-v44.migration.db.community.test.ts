@@ -252,7 +252,7 @@ describeSkipIfRpc("v43 → v44 DB migration (recalculate every CommentUpdate for
                 content, timestamp, signature, depth, protocolVersion, insertedAt)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
-        const author = JSON.stringify({ address: "12D3KooWAuthor" });
+        const author = JSON.stringify({ displayName: "12D3KooWAuthor" });
         insertComment.run(
             POST_CID,
             "12D3KooWAuthor",

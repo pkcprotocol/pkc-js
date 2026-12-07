@@ -157,7 +157,9 @@ const now = Math.floor(Date.now() / 1000);
 const BANNED_POST_CID = "QmPostTheBanWasPublishedOn";
 const OTHER_POST_CID = "QmOtherPostOfTheBannedAuthor";
 const BAN_EXPIRES_AT = now + 100_000;
-const author = { address: "12D3KooWBannedAuthor" };
+// A signed author never carries `address` (a row that has one is in the pre-rename format, which v52 purges)
+const author = { displayName: "Author" };
+const authorSignerAddress = "12D3KooWBannedAuthor";
 const signature = (name: string) => ({
     type: "ed25519",
     signature: `sig-${name}`,
@@ -244,7 +246,7 @@ describeSkipIfRpc("v47 → v48 DB migration (commentUpdates.authorBanExpiresAt c
             const timestamp = now - 300 + index;
             insertComment.run(
                 cid,
-                author.address,
+                authorSignerAddress,
                 JSON.stringify(author),
                 cid,
                 COMMUNITY_ADDRESS,
@@ -281,7 +283,7 @@ describeSkipIfRpc("v47 → v48 DB migration (commentUpdates.authorBanExpiresAt c
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             BANNED_POST_CID,
-            JSON.stringify({ address: "12D3KooWMod" }),
+            JSON.stringify({ displayName: "12D3KooWMod" }),
             JSON.stringify(signature("ban")),
             "12D3KooWMod",
             "1.0.0",
@@ -289,7 +291,7 @@ describeSkipIfRpc("v47 → v48 DB migration (commentUpdates.authorBanExpiresAt c
             now - 200,
             JSON.stringify({ author: { banExpiresAt: BAN_EXPIRES_AT }, reason: "banned before the upgrade" }),
             now - 200,
-            author.address
+            authorSignerAddress
         );
 
         db.pragma("user_version = 47");

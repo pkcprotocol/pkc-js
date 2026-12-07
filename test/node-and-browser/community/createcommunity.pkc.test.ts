@@ -15,7 +15,6 @@ import { stringify as deterministicStringify } from "safe-stable-stringify";
 
 import { clone } from "remeda";
 import validCommunityJsonfiedFixture from "../../fixtures/signatures/community/valid_community_jsonfied.json" with { type: "json" };
-import validCommunityJsonfiedOldWireFormatFixture from "../../fixtures/signatures/community/valid_community_jsonfied_old_wire_format.json" with { type: "json" };
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -150,8 +149,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) =>
         it("createCommunity preserves runtime-only author.nameResolved in preloaded fixture pages", async () => {
             const communityJson = clone(validCommunityJsonfiedFixture);
             const sourceComment = communityJson.posts.pages.hot.comments[0];
-            const sourceRawComment = (communityJson.raw.subplebbitIpfs || (communityJson.raw as Record<string, any>).communityIpfs).posts
-                .pages.hot.comments[0];
+            const sourceRawComment = communityJson.raw.communityIpfs.posts.pages.hot.comments[0];
             Object.assign(sourceComment.author, { nameResolved: true });
 
             expect(sourceComment.author).to.have.property("nameResolved", true);
@@ -168,25 +166,15 @@ getAvailablePKCConfigsToTestAgainst().map((config) =>
             );
         });
 
-        it("createCommunity preserves runtime-only author.nameResolved in preloaded OLD-wire-format fixture pages", async () => {
-            const communityJson = clone(validCommunityJsonfiedOldWireFormatFixture);
-            const sourceComment = communityJson.posts.pages.hot.comments[0];
-            const sourceRawComment = (communityJson.raw.subplebbitIpfs || (communityJson.raw as Record<string, any>).communityIpfs).posts
-                .pages.hot.comments[0];
-            Object.assign(sourceComment.author, { nameResolved: true });
-
-            expect(sourceComment.author).to.have.property("nameResolved", true);
-            expect(sourceRawComment.comment.author).to.not.have.property("nameResolved");
-
-            const recreatedCommunity = await pkc.createCommunity(communityJson);
-            const recreatedComment = recreatedCommunity.posts.pages.hot.comments.find((c) => c.cid === sourceComment.cid);
-
-            expect(recreatedComment, `Fixture comment ${sourceComment.cid} should exist after createCommunity rehydration`).to.exist;
-            expect(recreatedComment!.author).to.have.property(
-                "nameResolved",
-                true,
-                "createCommunity should preserve runtime-only author.nameResolved from old-wire-format preloaded pages"
-            );
+        // A community instance serialized before the rename kept its record under raw.subplebbitIpfs. It is refused by
+        // name, so the caller learns which key to use instead of getting an instance with no record (issue #669)
+        it("createCommunity throws when the options carry raw.subplebbitIpfs, and names the key to use", async () => {
+            const { communityIpfs, ...restOfRaw } = clone(validCommunityJsonfiedFixture).raw;
+            const communityJson = { ...clone(validCommunityJsonfiedFixture), raw: { ...restOfRaw, subplebbitIpfs: communityIpfs } };
+            await expect(pkc.createCommunity(communityJson as unknown as Parameters<typeof pkc.createCommunity>[0])).rejects.toMatchObject({
+                code: "ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS",
+                details: { useInstead: "raw.communityIpfs" }
+            });
         });
 
         it(`Community JSON props does not change by creating a Community object via pkc.createCommunity`, async () => {
@@ -214,22 +202,6 @@ getAvailablePKCConfigsToTestAgainst().map((config) =>
             for (const key of Object.keys(noInternalPropsCommunityObj)) {
                 expect(noInternalPropsCommunityJson[key]).to.deep.equal(noInternalPropsCommunityObj[key], `Mismatch for key: ${key}`);
             }
-        });
-
-        it("createCommunity with old-wire-format fixture correctly derives communityAddress in pages", async () => {
-            const communityJson = clone(validCommunityJsonfiedOldWireFormatFixture);
-            const communityObj = await pkc.createCommunity(clone(validCommunityJsonfiedOldWireFormatFixture));
-
-            // Top-level fields unaffected by wire format change
-            expect(communityJson.lastPostCid).to.equal(communityObj.lastPostCid).and.to.be.a("string");
-            expect(communityJson.address).to.equal(communityObj.address).and.to.be.a("string");
-            expect(communityJson.posts.pageCids).to.deep.equal(communityObj.posts.pageCids).and.to.be.a("object");
-
-            // After parsing old-wire-format through parsePagesIpfs, comments must have new-format fields
-            const comment = communityObj.posts.pages.hot!.comments[0];
-            expect(comment.communityAddress).to.be.a("string");
-            expect(comment.shortCommunityAddress).to.be.a("string");
-            expect(comment.communityAddress).to.equal(communityJson.address);
         });
 
         it("createCommunity does not throw when posts has empty pages/pageCids and no updatedAt", async () => {

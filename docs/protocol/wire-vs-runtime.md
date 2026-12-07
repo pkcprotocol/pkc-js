@@ -63,7 +63,7 @@ All in `src/publications/publication-author.ts`:
 | `omitRuntimeAuthorFields(author)` | Strip runtime fields before storage/wire transmission |
 | `cleanWireAuthor(author)` | Get clean wire author (omit runtime fields, return undefined if empty). Only ever applied to an author that is signed as absent or non-empty: an incoming `author: {}` is rejected at validation, because dropping it would change the signed bytes (issue #387) |
 | `buildRuntimeAuthor({ author, signaturePublicKey, community })` | Rebuild runtime fields from wire + signature |
-| `getAuthorNameFromWire(author)` | Extract `name` from wire format (handles backward compat) |
+| `getAuthorNameFromWire(author)` | Extract `name` from wire format |
 | `getAuthorDomainFromWire(author)` | Extract domain name if `name` is a domain |
 
 ### Community Wire/Runtime Conversion
@@ -75,7 +75,7 @@ All in `src/community/community-wire.ts`:
 | `omitRuntimeCommunityFields(community)` | Strip runtime fields before storage/wire transmission |
 | `cleanWireCommunity(community)` | Get clean wire community |
 | `buildRuntimeCommunity({ communityRecord, signaturePublicKey })` | Rebuild `{ address, publicKey, name? }` from wire + signature |
-| `getCommunityNameFromWire(community)` | Extract `name` from wire (handles backward compat with old `address` field) |
+| `getCommunityNameFromWire(community)` | Extract `name` from wire |
 | `getCommunityDomainFromWire(community)` | Extract domain name if `name` is a domain |
 
 ## Unknown Props And Author Keys From A Record
@@ -91,13 +91,11 @@ The rule is applied to the instance at load and also **at the gate**: a record w
 
 When you add a runtime member to `Comment`, `Community` or another instance, nothing needs updating here: the member is protected by existing on the instance. Add it to the reserved-field list as before, which is what stops a publisher from signing the name at all: a new method of `Comment` has to be reserved, and `forbidden-record-keys.test.ts` fails until it is.
 
-## Backward Compatibility
+## Records From Before The Rename
 
-Old wire records may have `address` in the wire format. The code handles this:
+A record that carries `address` on the wire, in its `author` or as a community record's own field, is invalid: `address` is a reserved field in both places, and no code reads it as the name. The same goes for a comment signed with `subplebbitAddress`. See [db-community-address-migration.md](./db-community-address-migration.md).
 
-- `getAuthorNameFromWire()` falls back to checking `author.address` if it's a domain
-- `getCommunityNameFromWire()` falls back to checking `community.address` if it's a domain
-- Schemas use `.loose()` for parsing old records that may have extra fields
+`normalizeCreatePublicationAuthor()` is an input convenience of the create functions, not a wire rule: a domain passed as `author.address` is signed as `author.name`.
 
 ## Invariants
 

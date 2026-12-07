@@ -418,7 +418,7 @@ describe("shouldExcludePublication", () => {
         };
         // the mod is identified by its signer address (issue #267): role keys are matched through the signature
         const modSigner = signers[0];
-        const modAuthor = { address: modSigner.address, displayName: "Mod User" };
+        const modAuthor = { displayName: "Mod User" }; // the role is matched through the signature, not the author
 
         const commentEditOfMod = clone(validCommentEditFixture);
         commentEditOfMod.author = modAuthor;
@@ -1103,7 +1103,7 @@ describe("an exclude item that mixes roles and challenges excuses on either one"
     const community = { roles: { [modSigner.address]: { role: "moderator" } } };
 
     const postOfMod = clone(validCommentFixture);
-    postOfMod.author = { address: modSigner.address, displayName: "Mod User" };
+    postOfMod.author = { displayName: "Mod User" };
     postOfMod.signature = { ...postOfMod.signature, publicKey: modSigner.publicKey };
     const postOfNonMod = clone(validCommentFixture);
 

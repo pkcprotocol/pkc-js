@@ -31,7 +31,7 @@ directory can be deleted.
 
 ## What pkc-js Handles Automatically
 
-- **DB schema migration (v36 → v37)**: When pkc-js opens an existing community database, it automatically migrates `subplebbitAddress` to `communityPublicKey`/`communityName` columns. See `docs/protocol/db-community-address-migration.md` for details.
+- **DB schema migration**: When pkc-js opens an existing community database, it migrates it to the current version. A database below version 37, from before the community rename, is refused and has to be opened once with pkc-js 0.0.171 first. The migration to version 52 purges the records still in the pre-rename format. See `docs/protocol/db-community-address-migration.md` for details.
 - **Storage keys**: Internal storage keys (e.g., `PERSISTENT_DELETED_COMMUNITIES`) have been renamed. Old keys with old names become orphaned but harmless.
 
 ## What Downstream Apps Must Handle

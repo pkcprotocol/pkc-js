@@ -1,70 +1,52 @@
 {
-    "cid": "QmNbUtTjUqinbpQ4WVRtb3SmBa2yGi6yiaedMZaW9HkUhp",
+    "cid": "QmQ7B2Z9rZuyqKremLopVYfucbxEG8DPG4zFPKdy8Hw4cz",
     "upvoteCount": 0,
     "downvoteCount": 0,
     "replyCount": 0,
     "edit": {
-        "author": { "address": "12D3KooWGwFwg6ENVaYoWD86B22i9X1n2i4symJjkzDkfguzdhb1" },
-        "subplebbitAddress": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
         "protocolVersion": "1.0.0",
         "timestamp": 1723466501,
-        "commentCid": "QmNbUtTjUqinbpQ4WVRtb3SmBa2yGi6yiaedMZaW9HkUhp",
+        "commentCid": "QmQ7B2Z9rZuyqKremLopVYfucbxEG8DPG4zFPKdy8Hw4cz",
         "reason": "To test double editing a comment",
         "content": "Double edit test",
+        "communityPublicKey": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
         "signature": {
+            "signature": "NIfwBFtb/iw0cnWjZ3s62dRJJavMFcwXiARX1pCR65KBNU0B124VJOloGzWpI80ibcP0CdZ2gS5gsmRm3OvzBg",
+            "publicKey": "fSgZ4LKBT+vTRAG22wCGvHxk5WXb7Z6IHJP/whTBUUE",
             "type": "ed25519",
-            "signature": "1gFvwdLbzLej3cmH2gkQc/8tWoMM3GgR8/JlDcIUUospWw8/NEQzmIp8/3KQk+Bh+CxGbAT81RHXBB7H7Vw2AQ",
-            "publicKey": "acXVy2M8sho3Gtf3jglY07QxlRtVma+3MLPQlbLNEcQ",
             "signedPropertyNames": [
-                "author",
-                "subplebbitAddress",
+                "communityPublicKey",
                 "protocolVersion",
                 "timestamp",
                 "commentCid",
-                "flair",
-                "spoiler",
-                "pinned",
-                "locked",
-                "removed",
-                "reason",
-                "commentAuthor",
                 "content",
-                "deleted"
+                "reason"
             ]
         }
     },
     "updatedAt": 1723466503,
     "author": {
-        "subplebbit": {
+        "community": {
             "postScore": 0,
             "replyScore": 0,
             "firstCommentTimestamp": 1723466493,
             "lastCommentCid": "QmNbUtTjUqinbpQ4WVRtb3SmBa2yGi6yiaedMZaW9HkUhp"
         }
     },
+    "protocolVersion": "1.0.0",
     "signature": {
-        "type": "ed25519",
-        "signature": "b3bsldMZRRRzV7lR+cVZ6AFTGlzEn/0+pU00hfmGFK3PlG9uWnbOFqSj9gEy5rl+GEaTJPhcxA/wBOj0kxFUAQ",
+        "signature": "CVj5vusewdUfQnABLlE7sD99hwo2rPhxwgyrwJOHqG7yv6FgI8Fc6d84uW7z/VUgwM+IoQ7aH9glqBGvGJZ5AQ",
         "publicKey": "tkPPciAVI7kfzmSHjazd0ekx8z9bCt9RlE5RnEpFRGo",
+        "type": "ed25519",
         "signedPropertyNames": [
             "cid",
             "upvoteCount",
             "downvoteCount",
             "replyCount",
             "edit",
-            "flairs",
-            "spoiler",
-            "pinned",
-            "locked",
-            "removed",
-            "reason",
             "updatedAt",
             "author",
-            "lastChildCid",
-            "lastReplyTimestamp",
-            "protocolVersion",
-            "replies"
+            "protocolVersion"
         ]
-    },
-    "protocolVersion": "1.0.0"
+    }
 }

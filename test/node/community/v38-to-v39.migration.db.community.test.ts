@@ -268,7 +268,7 @@ describeSkipIfRpc("v38 → v39 DB migration (pseudonymityAliases column renames)
         ).run(
             "QmPost1",
             "12D3KooWAliasAuthor",
-            JSON.stringify({ address: "12D3KooWAliasAuthor" }),
+            JSON.stringify({ displayName: "12D3KooWAliasAuthor" }),
             "QmPost1",
             COMMUNITY_ADDRESS,
             "post content",
@@ -289,7 +289,7 @@ describeSkipIfRpc("v38 → v39 DB migration (pseudonymityAliases column renames)
         ).run(
             "QmPost2",
             "12D3KooWAliasAuthor2",
-            JSON.stringify({ address: "12D3KooWAliasAuthor2" }),
+            JSON.stringify({ displayName: "12D3KooWAliasAuthor2" }),
             "QmPost2",
             COMMUNITY_ADDRESS,
             "post content 2",
@@ -326,7 +326,7 @@ describeSkipIfRpc("v38 → v39 DB migration (pseudonymityAliases column renames)
         ).run(
             "QmPost3",
             "12D3KooWAliasSigner3",
-            JSON.stringify({ address: "12D3KooWAliasSigner3" }),
+            JSON.stringify({ displayName: "12D3KooWAliasSigner3" }),
             "QmPost3",
             COMMUNITY_ADDRESS,
             "post content 3",

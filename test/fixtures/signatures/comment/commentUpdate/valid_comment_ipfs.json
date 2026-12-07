@@ -1,31 +1,25 @@
 {
-    "author": { "address": "12D3KooWLjZGiL8t2FyNZc21EMKw1SLR7U6khv4RW9sEFKD4aFXJ", "displayName": "Mock Author - 1728396705.2567477" },
+    "author": {
+        "displayName": "Mock Author - 1796662026.2567477"
+    },
     "content": "Random post Content 4dff7ed1-c7e8-408a-aa67-0735ba20d1c1",
     "depth": 0,
     "previousCid": "QmeaD98zCjbs3h9GSCMixCGxMSJC3vUgW2i9pZoJpwkN7u",
     "protocolVersion": "1.0.0",
+    "timestamp": 1796662026,
+    "title": "Random post Title 1298bca6-e1c8-449a-aeb3-eedaa27119d9",
+    "communityPublicKey": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
     "signature": {
-        "publicKey": "ojU0zK7ZudZomVjSQPir7/ZT1u0G7J0IvlqbSx7s1S0",
-        "signature": "gwJxMTDNb5dV+pA5ztgseaQYxRF18AaqvMal45K7yV6YBHpahLmDN1rVyjXK4ZWeOYH8V90FaMDwolfGtOD6Cg",
+        "signature": "a/c3Owr607TTE7URF1iNkKH3wHyT0MMFaTv7Z47EbvNmN4qwt0pW6V8TYv03J0gQKF8SsIUfJgBC0UP5/j/bCg",
+        "publicKey": "VOFXpi5NIJQwZL6pEXaq6NC362aZyrqXMZK5ZGTe2XY",
+        "type": "ed25519",
         "signedPropertyNames": [
-            "flairs",
-            "spoiler",
             "content",
             "title",
-            "link",
-            "linkWidth",
-            "linkHeight",
-            "linkHtmlTagName",
-            "parentCid",
-            "postCid",
             "author",
-            "subplebbitAddress",
+            "communityPublicKey",
             "protocolVersion",
             "timestamp"
-        ],
-        "type": "ed25519"
-    },
-    "subplebbitAddress": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
-    "timestamp": 1728396704,
-    "title": "Random post Title 1298bca6-e1c8-449a-aeb3-eedaa27119d9"
+        ]
+    }
 }

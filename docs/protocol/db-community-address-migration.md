@@ -1,29 +1,41 @@
-# DB Migration: subplebbitAddress → communityPublicKey/communityName
+# The pre-rename record format and its purge
 
-## Background
+## The old format
 
-DB version 37 migrates the `subplebbitAddress` column in `comments`, `commentEdits`, and `commentModerations` tables to two new columns: `communityPublicKey` (IPNS key) and `communityName` (domain name).
+Before the community rename, a publication named its community with one signed field, `subplebbitAddress` (a key or a domain), and its author with a signed `author.address`. The current format signs `communityPublicKey` with an optional `communityName`, and a named author signs `author.name`. See [wire-vs-runtime.md](./wire-vs-runtime.md).
 
-## Migration Rules
+DB version 37 moved the `subplebbitAddress` column of `comments`, `commentEdits` and `commentModerations` into `communityPublicKey` (a key) or `communityName` (a domain, leaving `communityPublicKey` NULL), and kept the signed value in `extraProps.subplebbitAddress` so the record's CID could still be rebuilt. The signed `author.address` stayed in the `author` column.
 
-- If `subplebbitAddress` was an IPNS key → `communityPublicKey = subplebbitAddress`
-- If `subplebbitAddress` was a domain → `communityName = subplebbitAddress`, `communityPublicKey = NULL`
-- At least one of `communityPublicKey` or `communityName` must be non-NULL (enforced by CHECK constraint)
+## DB version 52: the records are purged (issue #669)
 
-## CID Reconstruction: Why subplebbitAddress is Preserved in extraProps
+Nothing reads the old format any more, so the migration to v52 removes what is left of it, once:
 
-When a local subplebbit re-provides CommentIpfs to IPFS, it must reconstruct the **exact original JSON content** to match the original CID. If even one field differs, the CID changes and the content becomes unreachable under the old CID.
+- A row of `comments`, `commentEdits` or `commentModerations` is in the old format when it has `extraProps.subplebbitAddress` or an `address` in its `author` column. Either one is enough.
+- An old-format comment is purged with everything under it, whatever format its replies are in, together with the votes, edits, aliases and stored updates of those comments. An old-format reply under a comment in the current format takes only its own replies with it.
+- Every old-format comment edit and comment moderation is deleted, whether or not its comment stays. A removal, pin or author ban issued through an old-format moderation ends here.
+- Every moderation whose comment is no longer stored is deleted, the purge moderations included, unless it carries `commentModeration.author` (a ban or an author flair), which applies to all of the author's comments. This is a cleanup of what had piled up, not a rule: a later purge keeps its moderations as before.
+- A surviving comment keeps a `previousCid` that points at a purged comment. The field is signed.
+- The purged comments and their reply pages are unpinned, and a purged post's CommentUpdate file is removed from postUpdates. The migration queues this in the community's stored state before it changes anything, and the first publish cycle after the upgrade does it.
 
-Old CommentIpfs records were stored with a `subplebbitAddress` field in their JSON. To reproduce the exact same CID:
+The votes table keeps no signed form, so a vote has no format: it goes only with its comment.
 
-1. During migration, the old `subplebbitAddress` value is copied into `extraProps.subplebbitAddress`
-2. `deriveCommentIpfsFromCommentTableRow()` (in `src/runtime/node/util.ts`) spreads `extraProps` back into the CommentIpfs JSON, restoring the original `subplebbitAddress` field
-3. This ensures the re-provided JSON matches the original, preserving the CID
+A database below version 37 is refused at start. It has to be opened once with pkc-js 0.0.171, which still migrates it, before upgrading further.
 
-### Old-format rows (migrated from v36)
-- DB: `communityPublicKey` or `communityName` set, `extraProps.subplebbitAddress` preserved
-- Derived CommentIpfs: includes `subplebbitAddress` from extraProps spread → CID matches original
+## What a reader does with an old-format record
 
-### New-format rows (created on v37+)
-- DB: `communityPublicKey`/`communityName` set, no `extraProps.subplebbitAddress`
-- Derived CommentIpfs: includes `communityPublicKey`/`communityName` from schema fields → new CID format
+It is invalid, with no special case:
+
+- `communityPublicKey` is required on a CommentIpfs, and `subplebbitAddress` is a reserved field of a comment and of a comment edit.
+- `address` is a reserved field of `author`, in a CommentIpfs as in a publication.
+- `address` is a reserved field of a community record, which names itself with `name` only.
+
+One invalid comment rejects the page that carries it, and a page preloaded in a community record rejects the record. A community still on a version from before this change that serves old-format comments cannot be loaded by a current client.
+
+## What still accepts the old names
+
+Only inputs, never records:
+
+- A domain passed as `author.address` to a create function is signed as `author.name`.
+- `communityEdit` accepts `address` as an alias of `name`.
+
+`subplebbitAddress` and `raw.subplebbitIpfs` are refused as inputs with an error that names the field to use (`ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS`, `ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS`). A community rejects an incoming publication that carries `subplebbitAddress`, `communityAddress` or `author.address`.

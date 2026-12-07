@@ -69,8 +69,7 @@ describe("fields that hold a key address take only the base58btc form", () => {
             expect(CommunityListEntrySchema.safeParse({ publicKey: value }).success).to.equal(false);
         });
         it(`a comment's communityPublicKey in ${form} is refused`, () => {
-            // the fixture predates communityPublicKey and still carries the field it replaced
-            const { subplebbitAddress: _replaced, ...comment } = baseComment;
+            const comment = baseComment;
             expect(CommentIpfsSchema.safeParse({ ...comment, communityPublicKey: keyAddress }).success, "base58btc").to.equal(true);
             expect(CommentIpfsSchema.safeParse({ ...comment, communityPublicKey: value }).success, form).to.equal(false);
         });

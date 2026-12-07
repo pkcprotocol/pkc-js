@@ -259,7 +259,7 @@ describeSkipIfRpc("v42 → v43 DB migration (alias reverse-lookup column, commen
         ).run(
             "QmLegacyPost",
             "12D3KooWLegacy",
-            JSON.stringify({ address: "12D3KooWLegacy" }),
+            JSON.stringify({ displayName: "12D3KooWLegacy" }),
             "QmLegacyPost",
             COMMUNITY_ADDRESS,
             "pre-v43 content",

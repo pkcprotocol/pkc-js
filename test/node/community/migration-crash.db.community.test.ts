@@ -140,7 +140,7 @@ function createOldVersionDb(dbPath: string) {
             insertComment.run(
                 cid,
                 "12D3KooWAuthor",
-                JSON.stringify({ address: "12D3KooWAuthor" }),
+                JSON.stringify({ displayName: "12D3KooWAuthor" }),
                 cid,
                 "12D3KooWCommunity",
                 `post ${i}`,

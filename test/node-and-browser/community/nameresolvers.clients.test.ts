@@ -106,13 +106,13 @@ function buildPageComment({
             ...(authorName ? { author: { name: authorName } } : {}),
             content: `Fixture comment by ${authorName || "anon"} - ${cid}`,
             depth,
-            communityAddress: subAddr,
+            communityPublicKey: subAddr,
             timestamp: now,
             protocolVersion: "1.0.0",
             signature: {
                 publicKey: signerPublicKey,
                 signature: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                signedPropertyNames: ["content", "author", "communityAddress", "protocolVersion", "timestamp"],
+                signedPropertyNames: ["content", "author", "communityPublicKey", "protocolVersion", "timestamp"],
                 type: "ed25519"
             }
         },

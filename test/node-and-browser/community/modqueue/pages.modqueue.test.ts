@@ -17,7 +17,7 @@ import { describe, it, expect } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../../dist/node/pkc-error.js";
 
-const communityAddressOfFixture = validModQueuePage.comments[0].comment.subplebbitAddress;
+const communityAddressOfFixture = validModQueuePage.comments[0].comment.communityPublicKey;
 
 // need to test if comments with approved=false appear in any flattened pages, comment.replies, post.replies, community.posts
 // same thing for pending comments
@@ -83,7 +83,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 const community = await pkc.createCommunity({ address: communityAddressOfFixture });
 
                 const invalidPage = JSON.parse(JSON.stringify(validModQueuePage));
-                invalidPage.comments[0].comment.subplebbitAddress = "different-address";
+                invalidPage.comments[0].comment.communityPublicKey = "12D3KooWANwdyPERMQaCgiMnTT1t3Lr4XLFbK1z4ptFVhW2ozg1z"; // the key of another community
 
                 const invalidPageCid = await addStringToIpfs(JSON.stringify(invalidPage));
                 community.modQueue.pageCids.pendingApproval = invalidPageCid; // need to hardcode it here so we can calculate max size
