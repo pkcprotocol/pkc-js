@@ -28,6 +28,9 @@ vi.mock("linkpeek/node", async (importOriginal) => {
 
 const testLog = Logger({ namespace: "pkc-js:test:get-thumbnail-props-of-link-without-proxy" });
 
+// Short enough to keep the stalled-host tests fast; the community always uses the 10 s default
+const SHORT_TIMEOUT_MS = 500;
+
 const createFakeCommunity = () => {
     const emit = vi.fn();
     const community = { _log: testLog, address: "thumbnail-test.bso", emit } as unknown as RemoteCommunity;
@@ -106,5 +109,93 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             expect(servers.originRequestUrls()).to.deep.equal(["/stalled-image.png"]);
             await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
         });
+
+        it("gives up on a page that never finishes and closes its connection", { timeout: 5000 }, async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-stalled-page-test.example/stalled-page", community, undefined, {
+                timeoutMs: SHORT_TIMEOUT_MS
+            });
+
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+            expect(servers.originRequestUrls()).to.deep.equal(["/stalled-page"]);
+            await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
+        });
+
+        it("gives up on an image that stalls before its header and closes its connection", { timeout: 5000 }, async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(
+                `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image-stalled-before-header.png`,
+                community,
+                undefined,
+                { timeoutMs: SHORT_TIMEOUT_MS }
+            );
+
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+            expect(servers.originRequestUrls()).to.deep.equal(["/image-stalled-before-header.png"]);
+            await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
+        });
+
+        it("stops reading an image that has no readable dimensions in its first 2 MB", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(`http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/huge-image.jpg`, community);
+
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+            expect(emit.mock.calls[0][1].details.error.message).to.equal("The image has no readable dimensions in its first 2000000 bytes");
+            await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
+            // /huge-image.jpg is 50 MB: 2 MB read, plus what the socket buffers held when the read stopped
+            expect(servers.originRequests[0].bytesSent).to.be.greaterThan(2_000_000);
+            expect(servers.originRequests[0].bytesSent).to.be.lessThan(10 * 1024 * 1024);
+        });
+
+        it("does not follow an image that redirects more than 5 times", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink(`http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/redirect/6/image.png`, community);
+
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+            expect(servers.originRequestUrls()).to.deep.equal([
+                "/redirect/6/image.png",
+                "/redirect/5/image.png",
+                "/redirect/4/image.png",
+                "/redirect/3/image.png",
+                "/redirect/2/image.png",
+                "/redirect/1/image.png"
+            ]);
+        });
+
+        // The page never ends and its padding compresses about a thousandfold, so the thumbnail only comes back
+        // if the 2 MB cap counts decompressed bytes
+        for (const [encoding, path] of [
+            ["gzip", "/endless-gzip-page"],
+            ["brotli", "/endless-brotli-page"]
+        ]) {
+            it(`stops inflating a ${encoding} page at 2 MB`, { timeout: 10_000 }, async () => {
+                const { community, emit } = createFakeCommunity();
+
+                const props = await getThumbnailPropsOfLink(`http://thumbnail-compressed-test.example${path}`, community, undefined, {
+                    timeoutMs: 4000
+                });
+
+                expect(emit).not.toHaveBeenCalled();
+                expect(props).to.deep.equal({
+                    thumbnailUrl: "https://images.example/thumbnail.png",
+                    thumbnailUrlWidth: 1200,
+                    thumbnailUrlHeight: 630
+                });
+                expect(servers.originRequestUrls()).to.deep.equal([path]);
+                await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
+            });
+        }
     });
 });
