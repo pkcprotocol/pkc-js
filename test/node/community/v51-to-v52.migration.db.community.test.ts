@@ -335,7 +335,11 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
         });
         opened.push(handler);
         await handler.createOrMigrateTablesIfNeeded();
-        expect(handler.queryCidsQueuedForUnpin()).to.have.members([...pagesOf(0), ...pagesOf(1), ...pagesOf(2)]);
+        expect(handler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).to.have.members([
+            ...pagesOf(0),
+            ...pagesOf(1),
+            ...pagesOf(2)
+        ]);
     });
 
     // The form a sort was stored in before it listed every page: the cid of the first page that is not preloaded
@@ -346,7 +350,10 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
         });
         opened.push(handler);
         await handler.createOrMigrateTablesIfNeeded();
-        expect(handler.queryCidsQueuedForUnpin()).to.have.members(["QmV52RepliesLegacyNextPage", "QmV52PostsLegacyNextPage"]);
+        expect(handler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).to.have.members([
+            "QmV52RepliesLegacyNextPage",
+            "QmV52PostsLegacyNextPage"
+        ]);
     });
 
     // A challenge package that is not installed makes the migration throw while it rebuilds the stored challenges,
@@ -380,7 +387,7 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
             getPrivate(handler)._createdTables = false;
             await handler.createOrMigrateTablesIfNeeded();
 
-            expect(handler.queryCidsQueuedForUnpin()).to.include.members([
+            expect(handler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).to.include.members([
                 "QmV52WaitingThroughAFailedMigration",
                 "QmV52PostsPageThroughAFailedMigration"
             ]);

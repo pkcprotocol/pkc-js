@@ -423,7 +423,8 @@ describeSkipIfRpc("v49 → v50 DB migration (comments signed for the .eth spelli
         });
 
         it("unpins the reply pages of the purged comments, and those the rebuilt rows of a post that stays no longer name", () => {
-            const queuedForUnpin = db.dbHandler.queryCidsQueuedForUnpin();
+            // the page of the post that stays waits for the next publish, the record readers have still names it
+            const queuedForUnpin = db.dbHandler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true });
             expect(queuedForUnpin).toContain("QmPageOfRepliesUnderAnEthPost");
             expect(queuedForUnpin).toContain("QmPageOfRepliesUnderAReplyUnderAnEthPost");
             // queued as well since #671, for another reason: the migration rebuilds every CommentUpdate row, and the

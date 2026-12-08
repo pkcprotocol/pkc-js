@@ -123,11 +123,14 @@ export async function unpinStaleCids(
     // pre-purge cid in its queue (issue #336). Callers outside the publish cycle leave it unset,
     // which conservatively keeps the flag armed for the next publish cycle.
     // neverNamedOnly: only the pins a cycle left behind without ever naming them (see unpinPinsLeftUnreferenced).
-    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number; neverNamedOnly?: boolean } = {}
+    // includeCidsAwaitingPublish: also the cids that wait for the next publish, which the record readers have still
+    // names. Only for delete(), which takes the whole community away; stop() leaves them queued for its next start.
+    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number; neverNamedOnly?: boolean; includeCidsAwaitingPublish?: boolean } = {}
 ) {
     const log = community._log;
     const dbHandler = community._dbHandler;
-    const queuedBefore = dbHandler.countCidsQueuedForUnpin();
+    const includeAwaitingPublish = Boolean(options.includeCidsAwaitingPublish);
+    const queuedBefore = dbHandler.countCidsQueuedForUnpin({ includeAwaitingPublish });
     if (queuedBefore === 0) return;
 
     // _blocksToRm is fed only by the purge flows, so a non-empty queue means a purge is pending,
@@ -142,7 +145,8 @@ export async function unpinStaleCids(
     const flushGraceForPendingPurge = !options.neverNamedOnly && (purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0);
     // Each queued cid carries the time its grace period ends, stored with it, so the wait survives a restart
     const cidsToUnpinNow = dbHandler.queryCidsQueuedForUnpin(
-        options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now()
+        options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now(),
+        { includeAwaitingPublish }
     );
     if (cidsToUnpinNow.length === 0) {
         log.trace(

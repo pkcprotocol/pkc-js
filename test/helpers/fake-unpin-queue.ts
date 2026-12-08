@@ -31,13 +31,15 @@ export function createFakeUnpinQueue() {
             for (const [cid] of left) unpinAfterByCid.set(cid, 0);
             return left.length;
         },
-        queryCidsQueuedForUnpin(dueByMs?: number) {
+        queryCidsQueuedForUnpin(dueByMs?: number, { includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}) {
+            const until = dueByMs ?? (includeAwaitingPublish ? AFTER_THE_NEXT_PUBLISH : AFTER_THE_NEXT_PUBLISH - 1);
             return queued()
-                .filter(([, unpinAfter]) => dueByMs === undefined || unpinAfter <= dueByMs)
+                .filter(([, unpinAfter]) => unpinAfter <= until)
                 .map(([cid]) => cid);
         },
-        countCidsQueuedForUnpin() {
-            return queued().length;
+        countCidsQueuedForUnpin({ includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}) {
+            const until = includeAwaitingPublish ? AFTER_THE_NEXT_PUBLISH : AFTER_THE_NEXT_PUBLISH - 1;
+            return queued().filter(([, unpinAfter]) => unpinAfter <= until).length;
         },
         removeUnpinnedCidsFromQueue(cids: Iterable<string>) {
             for (const cid of cids) if (unpinAfterByCid.get(cid) !== null) unpinAfterByCid.delete(cid);

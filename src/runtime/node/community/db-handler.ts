@@ -1262,6 +1262,10 @@ export class DbHandler {
         if (!this._tableExists(UNREFERENCED_PINS_TABLE)) {
             if (!create) return false;
             this._createUnreferencedPinsTableIfMissing();
+            this._unreferencedPinsTableReady = true;
+            // A database created by an older version keeps what was waiting to be unpinned in its stored state. The
+            // migration moves it, but delete() opens a community without migrating it and unpins through this table.
+            this._queueWhatTheStoredStateNamesForUnpin();
         }
         return (this._unreferencedPinsTableReady = true);
     }
@@ -1407,25 +1411,23 @@ export class DbHandler {
         });
     }
 
-    // The queued cids whose time has passed, or every queued cid when no time is given
-    queryCidsQueuedForUnpin(dueByMs?: number): string[] {
+    // The queued cids whose time has passed, or, without a time, every queued cid but the ones still waiting for the next
+    // publish: the record readers have names those, so only delete(), which takes the whole community away, includes them.
+    queryCidsQueuedForUnpin(dueByMs?: number, { includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}): string[] {
         if (!this._hasUnreferencedPinsTable({ create: false })) return [];
-        const rows = (
-            dueByMs === undefined
-                ? this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL`).all()
-                : this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND unpinAfter <= ?`).all(
-                      dueByMs
-                  )
+        const until = dueByMs ?? (includeAwaitingPublish ? UNPIN_AFTER_THE_NEXT_PUBLISH : UNPIN_AFTER_THE_NEXT_PUBLISH - 1);
+        const rows = this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND unpinAfter <= ?`).all(
+            until
         ) as { cid: string }[];
         return rows.map((row) => row.cid);
     }
 
-    countCidsQueuedForUnpin(): number {
+    countCidsQueuedForUnpin({ includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}): number {
         if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
         return (
-            this._prepareCached(`SELECT COUNT(*) AS count FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL`).get() as {
-                count: number;
-            }
+            this._prepareCached(
+                `SELECT COUNT(*) AS count FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND unpinAfter <= ?`
+            ).get(includeAwaitingPublish ? UNPIN_AFTER_THE_NEXT_PUBLISH : UNPIN_AFTER_THE_NEXT_PUBLISH - 1) as { count: number }
         ).count;
     }
 

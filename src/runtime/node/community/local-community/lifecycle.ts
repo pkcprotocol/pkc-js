@@ -889,16 +889,16 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
                 log.error("delete: Failed to add old page cids from community.posts to be unpinned", e);
             }
         }
-        await unpinStaleCids(community, { bypassGracePeriod: true }); // so the queue never holds more than a slice
+        await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true }); // so the queue never holds more than a slice
         for (const slice of community._dbHandler.iterateCommentCidsAndTheirPageCids(DELETE_UNPIN_SLICE_SIZE)) {
             community._dbHandler.queueCidsForUnpin(slice.flatMap((comment) => [comment.cid, ...comment.allPageCids]));
-            await unpinStaleCids(community, { bypassGracePeriod: true });
+            await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true });
         }
     } catch (e) {
         log.error("delete: Failed to unpin the comments of this community before deleting it", e);
     }
     try {
-        await unpinStaleCids(community, { bypassGracePeriod: true });
+        await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true });
     } catch (e) {
         log.error("delete: Failed to unpin stale cids before deleting", e);
     }
