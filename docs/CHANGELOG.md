@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.176](https://github.com/pkcprotocol/pkc-js/compare/v0.0.175...v0.0.176) (2026-12-08)
+
+### Bug Fixes
+
+* **deps:** bump ws to 8.23.1 and node-forge to 1.4.4, group Dependabot security PRs ([#682](https://github.com/pkcprotocol/pkc-js/issues/682)) ([9627aeb](https://github.com/pkcprotocol/pkc-js/commit/9627aeb1a2d719c6e16c8ec507e4384af61aa3cd))
+
 ## [0.0.175](https://github.com/pkcprotocol/pkc-js/compare/v0.0.174...v0.0.175) (2026-12-08)
 
 ### ⚠ BREAKING CHANGES
