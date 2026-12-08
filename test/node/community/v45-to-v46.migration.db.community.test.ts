@@ -157,7 +157,9 @@ const COMMUNITY_ADDRESS = "12D3KooWTestCommunityAddressV46";
 const now = Math.floor(Date.now() / 1000);
 const POST_CID = "QmV46PostWithChallengeExtras";
 const OTHER_POST_CID = "QmV46PostWithoutChallengeExtras";
-const author = { address: "12D3KooWAuthorV46" };
+// A signed author never carries `address` (a row that has one is in the pre-rename format, which v52 purges)
+const author = { displayName: "Author" };
+const authorSignerAddress = "12D3KooWAuthorV46";
 const challengeCommentUpdate = { myExtraKey: "hello", tip: { chainId: 1, txHash: "0xabc" } };
 const signature = {
     type: "ed25519",
@@ -236,7 +238,7 @@ describeSkipIfRpc("v45 → v46 DB migration (commentUpdates.extraProps column)",
         );
         insertPost.run(
             POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             POST_CID,
             COMMUNITY_ADDRESS,
@@ -249,7 +251,7 @@ describeSkipIfRpc("v45 → v46 DB migration (commentUpdates.extraProps column)",
         );
         insertPost.run(
             OTHER_POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             OTHER_POST_CID,
             COMMUNITY_ADDRESS,

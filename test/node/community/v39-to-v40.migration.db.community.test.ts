@@ -247,7 +247,7 @@ describeSkipIfRpc("v39 → v40 DB migration (challengeCommentUpdate column on co
         ).run(
             "QmLegacyPost",
             "12D3KooWLegacy",
-            JSON.stringify({ address: "12D3KooWLegacy" }),
+            JSON.stringify({ displayName: "12D3KooWLegacy" }),
             "QmLegacyPost",
             COMMUNITY_ADDRESS,
             "pre-v40 content",
@@ -301,7 +301,7 @@ describeSkipIfRpc("v39 → v40 DB migration (challengeCommentUpdate column on co
             .run(
                 "QmNewPost",
                 "12D3KooWNew",
-                JSON.stringify({ address: "12D3KooWNew" }),
+                JSON.stringify({ displayName: "12D3KooWNew" }),
                 "QmNewPost",
                 COMMUNITY_ADDRESS,
                 "post-migration content",

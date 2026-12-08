@@ -5,7 +5,6 @@ import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { messages } from "../../../dist/node/errors.js";
 import { verifyCommunity, signCommunity, cleanUpBeforePublishing, _signJson } from "../../../dist/node/signer/signatures.js";
 import { clone } from "remeda";
-import validCommunityFixture from "../../fixtures/signatures/community/valid_community_ipfs.json" with { type: "json" };
 import newFormatFixture from "../../fixtures/signatures/community/valid_community_ipfs_new_format.json" with { type: "json" };
 import newFormatWithNameFixture from "../../fixtures/signatures/community/valid_community_ipfs_new_format_with_name.json" with { type: "json" };
 import { removeUndefinedValuesRecursively } from "../../../dist/node/util.js";
@@ -29,23 +28,6 @@ describeSkipIfRpc.concurrent("Sign community", async () => {
         await pkc.destroy();
     });
 
-    it(`Can sign and validate fixture community correctly`, async () => {
-        const subFixture = clone(validCommunityFixture) as CommunityIpfsType;
-        const subFixtureClone = clone(subFixture) as Record<string, unknown>;
-        delete subFixtureClone["signature"];
-        const signature = await signCommunity({
-            community: subFixtureClone as Omit<CommunityIpfsType, "signature">,
-            signer: signers[0],
-            log: testLog
-        });
-        // Old fixture was signed with address in signedPropertyNames; new signing omits address.
-        // The signatures differ because different fields are signed, but both are valid.
-        expect(signature.publicKey).to.equal(subFixture.signature.publicKey);
-        expect(signature.type).to.equal(subFixture.signature.type);
-        // New signature excludes 'address' from signedPropertyNames
-        expect(signature.signedPropertyNames).to.not.include("address");
-        expect(subFixture.signature.signedPropertyNames).to.include("address");
-    });
     it(`Can sign and validate live community correctly`, async () => {
         const community = await pkc.getCommunity({ address: signers[0].address });
         const subjsonIpfs = community.raw.communityIpfs!;
@@ -134,7 +116,7 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
         ).to.deep.equal({ valid: true });
     });
     it(`Valid community fixture is validated correctly`, async () => {
-        const community = clone(validCommunityFixture) as CommunityIpfsType;
+        const community = clone(newFormatFixture) as CommunityIpfsType;
         expect(
             await verifyCommunity({
                 community: community,
@@ -153,7 +135,7 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
     // the IPNS name by itself, so it must be pinned to the record signer or a record could delegate
     // the challenge exchange to a key the reader never validated against the address it typed.
     it(`Community with encryption.publicKey that doesn't match signature.publicKey is invalidated`, async () => {
-        const community = clone(validCommunityFixture) as CommunityIpfsType;
+        const community = clone(newFormatFixture) as CommunityIpfsType;
         community.encryption = { ...community.encryption, publicKey: signers[1].publicKey };
         // re-sign so the record is otherwise valid, otherwise this would fail on the signature check
         // first and the test would prove nothing about the encryption check
@@ -181,26 +163,34 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
     });
 
     it(`Every community fixture satisfies encryption.publicKey === signature.publicKey`, () => {
-        for (const fixture of [validCommunityFixture, newFormatFixture, newFormatWithNameFixture]) {
+        for (const fixture of [newFormatFixture, newFormatWithNameFixture]) {
             const community = fixture as unknown as CommunityIpfsType;
             expect(community.encryption.publicKey).to.equal(community.signature.publicKey);
         }
     });
 
-    it(`Old-format fixture with address in signedPropertyNames still verifies`, async () => {
-        const community = clone(validCommunityFixture) as CommunityIpfsType;
-        expect(community.signature.signedPropertyNames).to.include("address");
+    // `address` is a runtime field (name || publicKey). A record from before the community rename signed it; no
+    // record carries it now, and a signed one would otherwise reach the instance as an unknown prop (issue #669)
+    it(`A community record that carries a signed address is rejected`, async () => {
+        const community = clone(newFormatFixture) as CommunityIpfsType & { address?: string };
+        community.address = signers[0].address;
+        (community as Record<string, unknown>).signature = await _signJson(
+            [...community.signature.signedPropertyNames, "address"],
+            community,
+            signers[0],
+            log
+        );
         expect(
             await verifyCommunity({
                 community: community,
                 communityIpnsHops: [signers[0].address],
                 resolveAuthorNames: pkc.resolveAuthorNames,
                 clientsManager: pkc._clientsManager,
-                validatePages: true,
+                validatePages: false,
                 cacheIfValid: false,
                 log: testLog
             })
-        ).to.deep.equal({ valid: true });
+        ).to.deep.equal({ valid: false, reason: messages.ERR_COMMUNITY_RECORD_INCLUDES_RESERVED_FIELD });
     });
 
     it(`New-format fixture without address verifies`, async () => {
@@ -224,7 +214,7 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
         const community = clone(newFormatWithNameFixture) as CommunityIpfsType;
         expect(community.signature.signedPropertyNames).to.include("name");
         expect(community.signature.signedPropertyNames).to.not.include("address");
-        expect(community.name).to.equal("test-sub.eth");
+        expect(community.name).to.equal("test-sub.bso");
         expect(
             await verifyCommunity({
                 community: community,
@@ -303,12 +293,12 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
         });
     });
 
-    it(`community signature is valid if community.posts has a comment.author.address who resolves to an invalid address`, async () => {
+    it(`community signature is valid if community.posts has a comment.author.name who resolves to an invalid address`, async () => {
         // Publish a comment with ENS domain here
 
-        const subIpfs = clone(validCommunityFixture) as CommunityIpfsType; // This json has only one comment with plebbit.eth
+        const subIpfs = clone(newFormatFixture) as CommunityIpfsType; // This json has only one comment whose author is named plebbit.bso
         const commentWithEnsCid = subIpfs.posts.pages.hot.comments.find(
-            (commentPage) => commentPage.comment.author.address === "plebbit.eth"
+            (commentPage) => (commentPage.comment.author as { name?: string } | undefined)?.name === "plebbit.bso"
         )!.commentUpdate.cid;
         expect(commentWithEnsCid).to.be.a("string");
 
@@ -319,14 +309,14 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
             pkcOptions: {
                 nameResolvers: [
                     createMockNameResolver({
-                        records: new Map([["plebbit.eth", signers[7].address]]),
+                        records: new Map([["plebbit.bso", signers[7].address]]),
                         includeDefaultRecords: true
                     })
                 ]
             }
         });
 
-        expect(getLatestComment().comment.author.address).to.equal("plebbit.eth");
+        expect((getLatestComment().comment.author as { name?: string }).name).to.equal("plebbit.bso");
         expect(
             await verifyCommunity({
                 community: subIpfs,
@@ -340,8 +330,8 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
             valid: true
         });
 
-        // author.address is immutable — it stays as the domain even when resolution fails
-        expect(getLatestComment().comment.author.address).to.equal("plebbit.eth");
+        // the signed author.name stays as the domain even when resolution fails
+        expect((getLatestComment().comment.author as { name?: string }).name).to.equal("plebbit.bso");
         await tempPKC.destroy();
     });
 
@@ -381,7 +371,7 @@ describeSkipIfRpc.concurrent("Verify community", async () => {
     it(`A community record is accepted if it includes an extra prop as long as it's in signature.signedPropertyNames`, async () => {
         const tempPKC: PKCType = await mockRemotePKC();
 
-        const subFixture = clone(validCommunityFixture) as CommunityIpfsType;
+        const subFixture = clone(newFormatFixture) as CommunityIpfsType;
         const subFixtureClone = clone(subFixture) as CommunityIpfsType & { extraProp?: string };
         subFixtureClone.extraProp = "1234";
         const signature = await _signJson([...subFixture.signature.signedPropertyNames, "extraProp"], subFixtureClone, signers[0], log);

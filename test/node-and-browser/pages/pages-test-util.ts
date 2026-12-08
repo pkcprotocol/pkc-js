@@ -57,8 +57,7 @@ export const testCommentFieldsInPageJson = (
         expect(comment.edit.commentCid).to.equal(comment.cid);
         expect(comment.edit.signature).to.be.a("object");
         // edit is in wire format — communityAddress is runtime-only, check wire fields instead
-        const editCommunityAddr =
-            (comment.edit as any).communityName || (comment.edit as any).communityPublicKey || (comment.edit as any).subplebbitAddress;
+        const editCommunityAddr = (comment.edit as any).communityName || (comment.edit as any).communityPublicKey;
         expect(editCommunityAddr).to.equal(comment.communityAddress);
         expect(comment.timestamp).to.be.a("number");
     }

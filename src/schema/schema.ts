@@ -115,7 +115,7 @@ export const CreatePublicationUserOptionsSchema = z.object({
     signer: CreateSignerSchema,
     author: AuthorPubsubSchema.partial().loose().optional(),
     communityAddress: CommunityAddressSchema.optional(), // derived as communityName || communityPublicKey if not provided
-    communityPublicKey: KeyAddressSchema.optional(), // IPNS key of the community; optional in schema for backward compat with old CommentIpfs, but communities mandate it on new incoming publications
+    communityPublicKey: KeyAddressSchema.optional(), // IPNS key of the community; optional as an input (it is filled from the loaded community before signing), required on a CommentIpfs, and communities mandate it on incoming publications
     communityName: z.string().min(1).optional(), // domain name of the community, if any
     protocolVersion: ProtocolVersionSchema.optional(),
     timestamp: PKCTimestampSchema.optional(),
@@ -219,6 +219,3 @@ export const AuthorReservedFields = difference(
     [...keys(AuthorWithOptionalCommentUpdateSchema.shape), "address", "publicKey", "shortAddress", "nameResolved"],
     keys(AuthorPubsubSchema.shape)
 );
-
-// Old CommentIpfs records had author.address — exclude it from the CommentIpfs verification check
-export const AuthorCommentIpfsReservedFields = difference(AuthorReservedFields, ["address"]);

@@ -10,7 +10,7 @@ import { v4 as uuidV4 } from "uuid";
 
 import validPageIpfsFixture from "../../fixtures/valid_page.json" with { type: "json" };
 import validPageWithNameFixture from "../../fixtures/valid_page_with_name.json" with { type: "json" };
-import legacyPageIpfsFixture from "../../fixtures/valid_page_legacy_communityAddress.json" with { type: "json" };
+import pageWithEditsFixture from "../../fixtures/valid_page_with_edits.json" with { type: "json" };
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
@@ -86,8 +86,8 @@ describeSkipIfRpc(`verify pages`, async () => {
         expect(pageVerification).to.deep.equal({ valid: true });
     });
 
-    it(`Page from previous pkc-js versions can be validated`, async () => {
-        const page = clone(legacyPageIpfsFixture) as PageIpfs;
+    it(`A page whose comments carry author edits can be validated`, async () => {
+        const page = clone(pageWithEditsFixture) as PageIpfs;
         const verification = await verifyPageJsonAlongWithObject(page, pkc, community, undefined);
         expect(verification).to.deep.equal({ valid: true });
     });
@@ -148,8 +148,8 @@ describeSkipIfRpc(`verify pages`, async () => {
         });
 
         it(`comment.content (when author has modified comment.content before)`, async () => {
-            // Use legacy fixture which has comments with commentUpdate.edit.content
-            const invalidPage = clone(legacyPageIpfsFixture) as PageIpfs;
+            // This fixture has comments with commentUpdate.edit.content
+            const invalidPage = clone(pageWithEditsFixture) as PageIpfs;
             const commentWithEditIndex = invalidPage.comments.findIndex((pageComment) => pageComment.commentUpdate.edit?.content);
             expect(commentWithEditIndex).to.be.greaterThanOrEqual(0);
             invalidPage.comments[commentWithEditIndex].comment.content = "Content modified by community illegally";
@@ -179,8 +179,8 @@ describeSkipIfRpc(`verify pages`, async () => {
         });
 
         it(`commentUpdate.edit.content`, async () => {
-            // Use legacy fixture which has comments with commentUpdate.edit.content
-            const invalidPage = clone(legacyPageIpfsFixture) as PageIpfs;
+            // This fixture has comments with commentUpdate.edit.content
+            const invalidPage = clone(pageWithEditsFixture) as PageIpfs;
             const commentWithEditIndex = invalidPage.comments.findIndex((pageComment) => pageComment.commentUpdate.edit?.content);
             invalidPage.comments[commentWithEditIndex].commentUpdate.edit!.content = "Content modified by community illegally";
             const verification = await verifyPageJsonAlongWithObject(invalidPage, pkc, community, undefined);
@@ -188,8 +188,8 @@ describeSkipIfRpc(`verify pages`, async () => {
         });
 
         it(`commentUpdate.edit.spoiler`, async () => {
-            // Use legacy fixture which has comments with commentUpdate.edit.spoiler
-            const invalidPage = clone(legacyPageIpfsFixture) as PageIpfs;
+            // This fixture has comments with commentUpdate.edit.spoiler
+            const invalidPage = clone(pageWithEditsFixture) as PageIpfs;
             const commentWithSpoilerIndex = invalidPage.comments.findIndex((pageComment) => pageComment.commentUpdate.edit?.spoiler);
             expect(commentWithSpoilerIndex).to.be.greaterThanOrEqual(0);
             invalidPage.comments[commentWithSpoilerIndex].commentUpdate.edit!.spoiler =
@@ -199,8 +199,8 @@ describeSkipIfRpc(`verify pages`, async () => {
         });
 
         it(`commentUpdate.edit.deleted`, async () => {
-            // Use legacy fixture which has comments with commentUpdate.edit
-            const invalidPage = clone(legacyPageIpfsFixture) as PageIpfs;
+            // This fixture has comments with commentUpdate.edit
+            const invalidPage = clone(pageWithEditsFixture) as PageIpfs;
             const commentWithDeletedIndex = invalidPage.comments.findIndex((pageComment) => pageComment.commentUpdate.edit);
             expect(commentWithDeletedIndex).to.be.greaterThanOrEqual(0);
             invalidPage.comments[commentWithDeletedIndex].commentUpdate.edit!.deleted = !Boolean(
@@ -267,12 +267,13 @@ describeSkipIfRpc(`verify pages`, async () => {
             const verification = await verifyPageJsonAlongWithObject(invalidPage, pkc, community, undefined);
             expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_SIGNATURE_IS_INVALID });
         });
+        // author.address is a runtime field: a comment that carries one is refused before its signature is checked
         it(`comment.author.address (ed25519)`, async () => {
             const invalidPage = clone(validPageIpfsFixture) as PageIpfs;
             (invalidPage.comments[0].comment.author as { address: string }).address =
                 "12D3KooWJJcSwMHrFvsFL7YCNDLD93kBczEfkHpPNdxcjZwR2X2Y"; // Random address
             const verification = await verifyPageJsonAlongWithObject(invalidPage, pkc, community, undefined);
-            expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_SIGNATURE_IS_INVALID });
+            expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD });
         });
         it(`comment.author.previousCommentCid`, async () => {
             const invalidPage = clone(validPageIpfsFixture) as PageIpfs;
@@ -388,9 +389,9 @@ describeSkipIfRpc(`verify pages`, async () => {
         expect(verification).to.deep.equal({ valid: true });
     });
 
-    it(`Legacy subplebbitAddress page is invalid when community has different publicKey`, async () => {
-        // Legacy fixture uses subplebbitAddress: "12D3KooWN5..." (non-domain = publicKey)
-        const page = clone(legacyPageIpfsFixture) as PageIpfs;
+    it(`A page is invalid when the community without a name has a different publicKey`, async () => {
+        // The fixture's comments are signed for communityPublicKey "12D3KooWN5..."
+        const page = clone(pageWithEditsFixture) as PageIpfs;
         const verification = await verifyPage({
             pageCid: uuidV4(),
             pageSortName: "hot",

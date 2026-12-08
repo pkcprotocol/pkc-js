@@ -1,41 +1,30 @@
 {
     "author": {
-        "subplebbit": {
+        "community": {
             "firstCommentTimestamp": 1725537080,
             "lastCommentCid": "Qmc93vcfpHhcscUMvXaJJTpk9CxCyMniAtxCmREF8LSBbS",
             "postScore": 2,
             "replyScore": 1
         }
     },
-    "cid": "QmQ9mK33zshLf4Bj8dVSQimdbyXGgw5QFRoUQpsCqqz6We",
+    "cid": "QmaW6r4dPEZHHiyhaX3YmvQqqT1F9kjSowzf4g4k8PG72d",
     "downvoteCount": 0,
     "protocolVersion": "1.0.0",
     "replyCount": 0,
+    "updatedAt": 1796662056,
+    "upvoteCount": 0,
     "signature": {
+        "signature": "OrEQaZw3xVf/2c6w0fiLTZwnrsYOpZ7rlb9jZCOi6czRmd7Vt9zNjLvB2OqyJaGf40oPlxkTpjFqwzskjMmnBw",
         "publicKey": "tkPPciAVI7kfzmSHjazd0ekx8z9bCt9RlE5RnEpFRGo",
-        "signature": "4YgWlGdkFIjBT8L4bS8AT9PTXDYmUtVGz0NGtvSw5uggCJCq2wdNUeId4CVyWPQoifys44N7UvCsG2qO3YcNBw",
+        "type": "ed25519",
         "signedPropertyNames": [
             "cid",
             "upvoteCount",
             "downvoteCount",
             "replyCount",
-            "edit",
-            "flairs",
-            "spoiler",
-            "pinned",
-            "locked",
-            "archived",
-            "removed",
-            "reason",
             "updatedAt",
             "author",
-            "lastChildCid",
-            "lastReplyTimestamp",
-            "protocolVersion",
-            "replies"
-        ],
-        "type": "ed25519"
-    },
-    "updatedAt": 1725537110,
-    "upvoteCount": 0
+            "protocolVersion"
+        ]
+    }
 }

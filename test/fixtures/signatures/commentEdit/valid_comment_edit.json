@@ -1,15 +1,25 @@
 {
-    "author": { "address": "12D3KooWMZPQsQdYtrakc4D1XtzGXwN1X3DBnAobcCjcPYYXTB6o" },
-    "subplebbitAddress": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
+    "author": {
+        "displayName": "Edit Author"
+    },
     "protocolVersion": "1.0.0",
     "timestamp": 1737116685,
     "commentCid": "QmbKFFGL9EMwdMVrkJUqz2yQAorzUBExchK1qogsU8BJ7e",
     "content": "Just so",
     "reason": "New comment edit",
+    "communityPublicKey": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
     "signature": {
-        "signature": "bfGMCrfT1OWElsSn+SdXgdOVr3fpuwsdiZMGXM8PmVWgLvRXCs40ZlLgk62+Xqa33wmgRzysUFaEDWI+MMe3AQ",
+        "signature": "AFk/5mEL823TvWj1m4zCqXy0cmxYrIMSMT3lGGNfVWug7o48xQp6R5MxXlHxCNmgGCZFAWSqD3iqURi1dsyoBA",
         "publicKey": "rnXv4wh/fpRm6rEw+yX6wYfjRg7wU5lLpk1jwFrLJsg",
         "type": "ed25519",
-        "signedPropertyNames": ["author", "subplebbitAddress", "protocolVersion", "timestamp", "commentCid", "content", "reason"]
+        "signedPropertyNames": [
+            "author",
+            "communityPublicKey",
+            "protocolVersion",
+            "timestamp",
+            "commentCid",
+            "content",
+            "reason"
+        ]
     }
 }

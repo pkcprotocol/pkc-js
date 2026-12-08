@@ -2370,11 +2370,6 @@ export function jsonifyCommunityAndRemoveInternalProps(community: RemoteCommunit
     delete jsonfied["modQueue"]["clients"];
     delete jsonfied["raw"]["runtimeFieldsFromRpc"];
     delete jsonfied["raw"]["localCommunity"];
-    // Normalize old raw key to new key for backward compat comparison
-    if (jsonfied["raw"]["subplebbitIpfs"] && !jsonfied["raw"]["communityIpfs"]) {
-        jsonfied["raw"]["communityIpfs"] = jsonfied["raw"]["subplebbitIpfs"];
-        delete jsonfied["raw"]["subplebbitIpfs"];
-    }
     _stripNameResolvedFromPages(jsonfied["posts"]);
     _stripNameResolvedFromPages(jsonfied["modQueue"]);
 

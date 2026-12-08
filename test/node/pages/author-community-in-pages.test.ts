@@ -17,7 +17,7 @@ function makePageIpfsComment(extraCommentUpdateAuthorFields?: Record<string, unk
             signature: {
                 publicKey: "ojU0zK7ZudZomVjSQPir7/ZT1u0G7J0IvlqbSx7s1S0",
                 signature: "gwJxMTDNb5dV+pA5ztgseaQYxRF18AaqvMal45K7yV6YBHpahLmDN1rVyjXK4ZWeOYH8V90FaMDwolfGtOD6Cg",
-                signedPropertyNames: ["content", "title", "author", "subplebbitAddress", "protocolVersion", "timestamp"],
+                signedPropertyNames: ["content", "title", "author", "communityPublicKey", "protocolVersion", "timestamp"],
                 type: "ed25519"
             },
             communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",

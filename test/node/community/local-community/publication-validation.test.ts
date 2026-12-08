@@ -133,7 +133,7 @@ describe("publication-validation: a role key gives authority only to the exact n
             rolesToCheckAgainst: ["moderator", "admin", "owner"],
             authorIdentityMatcher: createAuthorIdentityMatcher({
                 community,
-                publication: { author: { address: authorName }, signature: { publicKey: signer.publicKey } }
+                publication: { author: { name: authorName }, signature: { publicKey: signer.publicKey } }
             })
         });
     };

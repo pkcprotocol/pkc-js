@@ -43,7 +43,7 @@ const MOCK_SIGNATURE: JsonSignature = {
     type: "ed25519",
     signature: "mocksignature",
     publicKey: "mockpublickey",
-    signedPropertyNames: ["author", "content", "timestamp", "subplebbitAddress"]
+    signedPropertyNames: ["author", "content", "timestamp", "communityPublicKey"]
 };
 const depthsToTest = [1, 2, 3, 15, 30];
 

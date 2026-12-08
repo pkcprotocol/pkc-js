@@ -161,7 +161,9 @@ const COMMUNITY_ADDRESS = "12D3KooWTestCommunityAddressV51";
 const now = Math.floor(Date.now() / 1000);
 const ALIASED_POST_CID = "QmV51AliasedPost";
 const PLAIN_POST_CID = "QmV51PlainPost";
-const author = { address: "12D3KooWAuthorV51" };
+// A signed author never carries `address` (a row that has one is in the pre-rename format, which v52 purges)
+const author = { displayName: "Author" };
+const authorSignerAddress = "12D3KooWAuthorV51";
 const ALIAS_AUTHOR_PUBLIC_KEY = "C7w0aldmfDgBIL2cf9flHSxf3+o3zS9b9AWyxr9vLXg";
 const signature = {
     type: "ed25519",
@@ -240,7 +242,7 @@ describeSkipIfRpc("v50 → v51 DB migration (drops commentUpdates.pseudonymityAu
         );
         insertPost.run(
             ALIASED_POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             ALIASED_POST_CID,
             COMMUNITY_ADDRESS,
@@ -252,7 +254,7 @@ describeSkipIfRpc("v50 → v51 DB migration (drops commentUpdates.pseudonymityAu
         );
         insertPost.run(
             PLAIN_POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             PLAIN_POST_CID,
             COMMUNITY_ADDRESS,
@@ -267,7 +269,7 @@ describeSkipIfRpc("v50 → v51 DB migration (drops commentUpdates.pseudonymityAu
         db.prepare(
             `INSERT INTO pseudonymityAliases (commentCid, aliasPrivateKey, originalAuthorPublicKey, originalAuthorSignerAddress, mode, insertedAt)
              VALUES (?, ?, ?, ?, 'per-post', ?)`
-        ).run(ALIASED_POST_CID, "aliasPrivKey", ALIAS_AUTHOR_PUBLIC_KEY, author.address, now - 300);
+        ).run(ALIASED_POST_CID, "aliasPrivKey", ALIAS_AUTHOR_PUBLIC_KEY, authorSignerAddress, now - 300);
 
         // The update rows a v50 community had stored: the aliased post's row carries a tag.
         const insertUpdate = db.prepare(

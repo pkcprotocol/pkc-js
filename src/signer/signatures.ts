@@ -55,7 +55,7 @@ import type {
     CommentUpdateSignature,
     CommentUpdateType
 } from "../publications/comment/types.js";
-import { CommentEditSignedPropertyNames } from "../publications/comment-edit/schema.js";
+import { CommentEditReservedFields, CommentEditSignedPropertyNames } from "../publications/comment-edit/schema.js";
 import { VoteSignedPropertyNames } from "../publications/vote/schema.js";
 import {
     CommentIpfsReservedFields,
@@ -86,7 +86,7 @@ import type {
     CommunityEditPubsubMessagePublication
 } from "../publications/community-edit/types.js";
 import { CommunityEditPublicationSignedPropertyNames } from "../publications/community-edit/schema.js";
-import { AuthorCommentIpfsReservedFields, AuthorReservedFields } from "../schema/schema.js";
+import { AuthorReservedFields } from "../schema/schema.js";
 import {
     CommunityListEntryReservedFields,
     CommunityListReservedFields,
@@ -661,7 +661,7 @@ async function _verifyCrosspost({
     // 2. no reserved/runtime fields on the embedded record
     if (_isThereReservedFieldInRecord(crosspost.comment, CommentIpfsReservedFields))
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_INCLUDES_RESERVED_FIELD };
-    if (crosspost.comment.author && intersection(Object.keys(crosspost.comment.author), AuthorCommentIpfsReservedFields).length > 0)
+    if (crosspost.comment.author && intersection(Object.keys(crosspost.comment.author), AuthorReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_CROSSPOST_COMMENT_AUTHOR_INCLUDES_RESERVED_FIELD };
     // Every level of a chain descends through here, so this covers each embedded record and author
     if (forbiddenKeysOf(crosspost.comment).length > 0)
@@ -775,7 +775,7 @@ export async function verifyCommentIpfs(opts: {
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_RECORD_INCLUDES_RESERVED_FIELD };
 
     // Reject CommentIpfs records where author contains reserved fields (e.g. nameResolved)
-    if (opts.comment.author && intersection(Object.keys(opts.comment.author), AuthorCommentIpfsReservedFields).length > 0)
+    if (opts.comment.author && intersection(Object.keys(opts.comment.author), AuthorReservedFields).length > 0)
         return { valid: false, reason: messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD };
 
     // The author object is merged into comment.author on every reader
@@ -1041,6 +1041,13 @@ export async function verifyCommentUpdate({
         // signedPropertyNames is not itself signed, so a community could drop "deleted" from it and add deleted: true
         if (!_allFieldsOfRecordInSignedPropertyNames(edit))
             return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
+        // The same reserved fields a community refuses on an incoming edit, so an edit in the format from before the
+        // community rename (subplebbitAddress, author.address) is refused here too, however well it is signed (#669)
+        if (
+            intersection(Object.keys(edit), CommentEditReservedFields).length > 0 ||
+            (edit.author && intersection(Object.keys(edit.author), AuthorReservedFields).length > 0)
+        )
+            return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD };
     }
 
     const cacheKey = sha256(

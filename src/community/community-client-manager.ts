@@ -228,7 +228,7 @@ export class CommunityClientsManager extends PKCClientsManager {
     }
 
     private _deriveAddressFromWireRecord(communityJson: CommunityIpfsType): string {
-        // Old records have address in the wire format, new records use name || publicKey
+        // A record names itself with `name`; without one its address is the key that signed it
         return (
             getCommunityNameFromWire(communityJson as Record<string, unknown>) ||
             getPKCAddressFromPublicKeySync(communityJson.signature.publicKey)

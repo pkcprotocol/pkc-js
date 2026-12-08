@@ -67,7 +67,7 @@ describeSkipIfRpc("db-handler duplicate signature purge at scale (issue #652)", 
         return {
             cid,
             authorSignerAddress,
-            author: { address: authorSignerAddress },
+            author: { displayName: authorSignerAddress },
             link: null,
             linkWidth: null,
             linkHeight: null,

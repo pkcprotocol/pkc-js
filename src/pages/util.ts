@@ -307,7 +307,7 @@ export function parseRawPages(
         return { pages: pages.pages }; // already parsed
     else {
         pages = pages as PagesTypeJson;
-        // Backward compat: old serialized flat pages may have subplebbitAddress but not communityAddress
+        // A serialized flat page may lack the runtime communityAddress
         for (const page of Object.values(pages.pages)) {
             if (!page) continue;
             for (const comment of page.comments) {

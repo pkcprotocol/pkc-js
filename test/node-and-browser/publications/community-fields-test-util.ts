@@ -30,16 +30,13 @@ export async function buildSignedRecord({
 }
 
 /**
- * Build a CommentIpfs record from the fixture with new-format community fields.
+ * Build a CommentIpfs record from the fixture, signed for the given community.
  */
 export async function buildNewFormatCommentIpfs(opts: { communityPublicKey: string; communityName?: string; signer: SignerType }) {
     const base = { ...validCommentIpfsFixture } as Record<string, unknown>;
-    delete base.subplebbitAddress;
 
     const newSignedPropertyNames = [
-        ...validCommentIpfsFixture.signature.signedPropertyNames.filter((k: string) => k !== "subplebbitAddress"),
-        "communityPublicKey",
-        ...(opts.communityName ? ["communityName"] : [])
+        ...new Set([...validCommentIpfsFixture.signature.signedPropertyNames, "communityPublicKey", "communityName"])
     ];
 
     return buildSignedRecord({
@@ -49,40 +46,21 @@ export async function buildNewFormatCommentIpfs(opts: { communityPublicKey: stri
         overrides: {
             communityPublicKey: opts.communityPublicKey,
             ...(opts.communityName ? { communityName: opts.communityName } : {}),
-            author: { address: opts.signer.address, displayName: "Mock Author" }
+            author: { displayName: "Mock Author" }
         }
     });
 }
 
 /**
- * Build an old-format CommentIpfs record with communityAddress.
- */
-export async function buildOldFormatCommentIpfs(opts: { subplebbitAddress: string; signer: SignerType }) {
-    const base = { ...validCommentIpfsFixture } as Record<string, unknown>;
-    return buildSignedRecord({
-        baseRecord: base,
-        signer: opts.signer,
-        signedPropertyNames: [...validCommentIpfsFixture.signature.signedPropertyNames],
-        overrides: {
-            subplebbitAddress: opts.subplebbitAddress,
-            author: { address: opts.signer.address, displayName: "Mock Author" }
-        }
-    });
-}
-
-/**
- * Build a CommentPubsubMessage (no depth/previousCid) with new-format community fields.
+ * Build a CommentPubsubMessage (no depth/previousCid), signed for the given community.
  */
 export async function buildNewFormatCommentPubsubMessage(opts: { communityPublicKey: string; communityName?: string; signer: SignerType }) {
     const base = { ...validCommentIpfsFixture } as Record<string, unknown>;
-    delete base.subplebbitAddress;
     delete base.depth;
     delete base.previousCid;
 
     const newSignedPropertyNames = [
-        ...validCommentIpfsFixture.signature.signedPropertyNames.filter((k: string) => k !== "subplebbitAddress"),
-        "communityPublicKey",
-        ...(opts.communityName ? ["communityName"] : [])
+        ...new Set([...validCommentIpfsFixture.signature.signedPropertyNames, "communityPublicKey", "communityName"])
     ];
 
     return buildSignedRecord({
@@ -92,7 +70,7 @@ export async function buildNewFormatCommentPubsubMessage(opts: { communityPublic
         overrides: {
             communityPublicKey: opts.communityPublicKey,
             ...(opts.communityName ? { communityName: opts.communityName } : {}),
-            author: { address: opts.signer.address, displayName: "Mock Author" }
+            author: { displayName: "Mock Author" }
         }
     });
 }
@@ -123,7 +101,7 @@ export async function buildSignedPubsubMessage(opts: {
         signer: opts.signer,
         signedPropertyNames,
         overrides: {
-            author: { address: opts.signer.address },
+            author: { displayName: "Mock Author" },
             timestamp: Math.floor(Date.now() / 1000),
             protocolVersion: "1.0.0",
             ...opts.extraFields,

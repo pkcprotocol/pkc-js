@@ -27,15 +27,14 @@ export function validatePageSortFile(rawFile: unknown): PageSortFile {
 // The community identity rule (issue #401): which rows belong in this community's pages and counts, by the community
 // fields the comment's author signed. It is the rule client page verification applies (verifyPageComment), so the
 // community never hides a row a client would accept: a community with a name admits rows whose communityName is absent
-// or is exactly that name; a community without a name admits rows whose communityPublicKey is absent or
-// is its key. The JS twin of DbHandler's community identity clause. Always on, it is not a page sort option.
+// or is exactly that name; a community without a name admits rows whose communityPublicKey is its key. The JS twin of DbHandler's community identity clause. Always on, it is not a page sort option.
 export function createCommunityIdentityRowFilter(
     communityAddress: string
 ): (comment: { communityPublicKey?: string; communityName?: string }) => boolean {
     if (isStringDomain(communityAddress)) {
         return (comment) => !comment.communityName || comment.communityName === communityAddress;
     }
-    return (comment) => !comment.communityPublicKey || comment.communityPublicKey === communityAddress;
+    return (comment) => comment.communityPublicKey === communityAddress;
 }
 
 // The reserved exclusions applied to page entries in JS, plus the always-on community identity rule. Mirrors the SQL

@@ -147,6 +147,8 @@ export const CommentChallengeRequestToEncryptSchema = CreateCommentOptionsSchema
 
 // These are the props added by the community before adding the comment to ipfs
 export const CommentIpfsSchema = CommentPubsubMessageWithFlexibleAuthorSchema.extend({
+    // Every stored comment names the key of the community it was signed for. Optional only as a create option
+    communityPublicKey: CommentPubsubMessageWithFlexibleAuthorSchema.shape.communityPublicKey.unwrap(),
     depth: z.number().nonnegative().int(),
     thumbnailUrl: z.string().min(1).optional(),
     thumbnailUrlWidth: z.number().positive().optional(),
@@ -315,6 +317,8 @@ export const CommentUpdateTableRowSchema = CommentUpdateSchema.extend({
 // Comment pubsub reserved fields
 
 const additionalCommentReservedFields = [
+    // How a publication named its community before the rename. No record carries it (issue #669)
+    "subplebbitAddress",
     "original",
     "shortCid",
     "shortCommunityAddress",

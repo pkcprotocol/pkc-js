@@ -88,8 +88,7 @@ export function parseCommentModerationRow(row: unknown): CommentModerationTableR
 
 // A compiled mapper for the page queries (issue #351): the same comment/CommentUpdate entry the prefixed schema row
 // parser produces, from a `.raw(true)` array row instead of an object row. Per column it applies the parser's
-// coercions (booleans from 0/1, JSON columns parsed), drops null, spreads `extraProps` into the comment (the legacy
-// `subplebbitAddress` rows lose the community fields, as before) and drops `postCid` at depth 0. Column order is the
+// coercions (booleans from 0/1, JSON columns parsed), drops null, spreads `extraProps` into the comment and drops `postCid` at depth 0. Column order is the
 // mapper's own select list; any trailing column a query adds (tree_parent, tree_level) is ignored.
 //
 // Every object it builds lists its keys in sorted order (columns are assigned sorted, parsed JSON values are
@@ -158,11 +157,6 @@ export function createPositionalCommentRowMapper(cols: {
                     if (value === null || value === undefined)
                         delete comment[key]; // a null extra prop hid the column, as the spread did
                     else comment[key] = value;
-                }
-                if ("subplebbitAddress" in comment) {
-                    // pre-wire-format rows: the original CommentIpfs had no community fields, keep its CID reproducible
-                    delete comment.communityPublicKey;
-                    delete comment.communityName;
                 }
                 comment = withSortedKeys(comment);
             }
