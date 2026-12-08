@@ -88,6 +88,7 @@ async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.
     const options: PreviewOptions = {
         maxBytes: THUMBNAIL_PAGE_MAX_BYTES,
         timeout: timeoutMs,
+        maxRedirects: THUMBNAIL_MAX_REDIRECTS,
         includeBodyContent: true,
         fetch: fetchImpl
     };
