@@ -897,13 +897,26 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
     } catch (e) {
         log.error("delete: Failed to unpin the comments of this community before deleting it", e);
         // The queue is in the database that just failed, and nothing unpins through it once the database is moved away.
-        // The cids of the last record are known without it.
+        // The cids of the last record are known without it, and a database that refuses writes (another connection
+        // holding its write lock) can still be read: what it names is unpinned straight through Kubo, a slice at a time.
+        const stillPinned: string[] = [];
         try {
-            const stillPinned = await unpinCidsWithoutTheQueue(community, cidsOfTheRecord);
-            if (stillPinned.length > 0) log.error("delete: Failed to unpin these cids of the community's last record", stillPinned);
+            stillPinned.push(...(await unpinCidsWithoutTheQueue(community, cidsOfTheRecord)));
+            if (community._dbHandler) {
+                stillPinned.push(...(await unpinCidsWithoutTheQueue(community, community._dbHandler.queryEveryUnreferencedPin())));
+                for (const slice of community._dbHandler.iterateCommentCidsAndTheirPageCids(DELETE_UNPIN_SLICE_SIZE))
+                    stillPinned.push(
+                        ...(await unpinCidsWithoutTheQueue(
+                            community,
+                            slice.flatMap((comment) => [comment.cid, ...comment.allPageCids])
+                        ))
+                    );
+            }
         } catch (unpinError) {
-            log.error("delete: Failed to unpin the cids of the community's last record", unpinError);
+            log.error("delete: Failed to unpin what the community's database names without its queue", unpinError);
         }
+        if (stillPinned.length > 0)
+            log.error(`delete: Failed to unpin ${stillPinned.length} cids of the community`, stillPinned.slice(0, 100));
     }
     try {
         await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true });

@@ -380,7 +380,21 @@ async function publishCommunityRecordToIpns(
     // behind (issue #328). One cadence bounds cache staleness at roughly one generation while
     // costing caches at most one extra resolve per publish.
     const ttl = `${community._pkc.publishInterval * 1}ms`;
-    const publishRes = await publishIpnsRecordContinuingStoredSequence({ community, kuboRpcClient, path: file.path, ttl });
+    const cidsOfTheNewRecord = [
+        file.path,
+        ...(newCommunityRecord.statsCid ? [newCommunityRecord.statsCid] : []),
+        ...Object.values(build.newPostsAllPageCids ?? {}).flat()
+    ];
+    let publishRes: Awaited<ReturnType<typeof publishIpnsRecordContinuingStoredSequence>>;
+    try {
+        publishRes = await publishIpnsRecordContinuingStoredSequence({ community, kuboRpcClient, path: file.path, ttl });
+    } catch (e) {
+        // Kubo can apply a publish and still answer with an error (its routing put failing after it stored the record,
+        // or the answer not arriving), and readers resolving the name are then pointed at this record. Its pins wait
+        // for the next publish that succeeds, which supersedes it either way, and then for their grace period.
+        community._dbHandler.queueCidsSupersededBeforePublish(cidsOfTheNewRecord);
+        throw e;
+    }
     log(
         `_resolveIpnsAndLogIfPotentialProblematicSequence: Published a new IPNS record for community(${community.address}) on IPNS (${publishRes.name}) that points to file (${publishRes.value}) with updatedAt (${newCommunityRecord.updatedAt}) and TTL (${ttl})`
     );
@@ -389,11 +403,7 @@ async function publishCommunityRecordToIpns(
     // and its posts pages. Not left until the state below is stored, because the steps in between can fail or the
     // process can stop, and the next cycle (or stop()) would then unpin what the community has just published. A
     // failure in that window leaves these pins without a record of them instead, as before this table (issue #671).
-    community._dbHandler.forgetPinsNowReferenced([
-        file.path,
-        ...(newCommunityRecord.statsCid ? [newCommunityRecord.statsCid] : []),
-        ...Object.values(build.newPostsAllPageCids ?? {}).flat()
-    ]);
+    community._dbHandler.forgetPinsNowReferenced(cidsOfTheNewRecord);
 
     community._clientsManager.updateKuboRpcState("stopped", kuboRpcClient.url);
     addOldPageCidsToCidsToUnpin(community, community.raw.communityIpfs?.modQueue, newIpns.modQueue).catch((err) =>

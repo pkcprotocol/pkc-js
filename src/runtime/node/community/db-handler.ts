@@ -1440,6 +1440,12 @@ export class DbHandler {
         return rows.map((row) => row.cid);
     }
 
+    // Every row, whatever its time, read without a write: for delete() when the database refuses its writes
+    queryEveryUnreferencedPin(): string[] {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return [];
+        return (this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE}`).all() as { cid: string }[]).map((row) => row.cid);
+    }
+
     countCidsQueuedForUnpin({ includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}): number {
         if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
         return (

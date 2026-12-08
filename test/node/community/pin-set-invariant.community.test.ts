@@ -571,6 +571,45 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         await expectNoLeakedPins(community.address);
     });
 
+    // Kubo can apply a name.publish and still answer with an error (its routing put failing after the local record
+    // was stored, or the response not arriving). Readers resolving the name are then pointed at that record, so the
+    // next cycle must not unpin it as a pin nothing came to name: only a newer record supersedes it, with its grace.
+    it("keeps the record of a publish that errored after Kubo applied it pinned through the next cycle", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(community, pkc);
+
+        const client = kuboClientOf(pkc);
+        const publishBefore = client.name.publish;
+        let appliedButErrored: string | undefined;
+        client.name.publish = (async (...args: Parameters<KuboClient["name"]["publish"]>) => {
+            const result = await publishBefore(...args);
+            if (appliedButErrored === undefined) {
+                appliedButErrored = String(args[0]).replace(/^\/ipfs\//, "");
+                throw Error("pin-set invariant test: kubo applied the publish and answered with an error");
+            }
+            return result;
+        }) as KuboClient["name"]["publish"];
+        community.on("error", () => {});
+        try {
+            const vote = await publishVote({ commentCid: post.cid!, communityAddress: community.address, vote: 1, pkc });
+            await vote.stop();
+            await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
+            // the next cycle, which publishes a newer record
+            const updatedAtBefore = community.updatedAt!;
+            await resolveWhenConditionIsTrue({
+                toUpdate: community,
+                predicate: async () => community.updatedAt! > updatedAtBefore && community.updateCid !== appliedButErrored
+            });
+        } finally {
+            client.name.publish = publishBefore;
+        }
+        expect(
+            await isPinned(client, appliedButErrored!),
+            "the record Kubo published was unpinned before its grace period as a newer record's predecessor"
+        ).to.equal(true);
+        await community.stop();
+    });
+
     it("after delete(), nothing the community pinned is still pinned", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         await publishPostWithReply(community, pkc);
@@ -610,5 +649,41 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         const stillPinned: string[] = [];
         for (const cid of cidsOfTheRecord) if (await isPinned(client, cid)) stillPinned.push(cid);
         expect(stillPinned, "cids of the last record still pinned after the community was deleted").to.deep.equal([]);
+    });
+
+    // Another connection writing to the community's database (another process that has the community open) for
+    // longer than the busy timeout: every write delete() tries is refused, while reading still works.
+    it("after delete() while another connection holds the database's write lock, nothing the community pinned is still pinned", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+        await community.stop();
+
+        const otherConnection = new Database(path.join(pkc.dataPath!, "communities", community.address));
+        otherConnection.exec("BEGIN IMMEDIATE");
+        // Let go once delete() has given up on its writes and reads what to unpin instead: Windows will not move a
+        // database file another connection has open
+        const releaseTheLock = () => {
+            if (!otherConnection.open) return;
+            otherConnection.exec("ROLLBACK");
+            otherConnection.close();
+        };
+        const dbHandler = community._dbHandler;
+        const queryEveryUnreferencedPin = dbHandler.queryEveryUnreferencedPin.bind(dbHandler);
+        dbHandler.queryEveryUnreferencedPin = () => {
+            releaseTheLock();
+            return queryEveryUnreferencedPin();
+        };
+        try {
+            await community.delete();
+        } finally {
+            releaseTheLock();
+            dbHandler.queryEveryUnreferencedPin = queryEveryUnreferencedPin;
+        }
+
+        const client = kuboClientOf(pkc);
+        const stillPinned: string[] = [];
+        for (const [cid, content] of pinned)
+            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
+        expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
 });
