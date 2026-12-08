@@ -110,6 +110,7 @@ const createMigratedDb = async ({
         // the other mark of the old format: the author's address signed inside `author`
         if (opts?.signedAuthorAddress) wire.author = { ...(<Bag | undefined>wire.author), address: post.signer!.address };
         if (opts?.crosspostOf) wire.crosspost = { cid: cids[opts.crosspostOf], comment: commentIpfsOf[opts.crosspostOf] };
+        if (opts?.extraProps) Object.assign(wire, opts.extraProps); // signed keys the schema does not know
         const parentCid = parentLabel ? cids[parentLabel] : undefined;
         const parent = parentCid ? dbHandler.queryComment(parentCid) : undefined;
         if (parentLabel && !parent) throw Error(`the parent ${parentLabel} is not stored`);
@@ -143,7 +144,14 @@ const createMigratedDb = async ({
                 ...(wire.crosspost ? { crosspost: wire.crosspost } : {}),
                 ...numbers,
                 insertedAt: Math.floor(Date.now() / 1000) + counter++,
-                ...("legacyAddress" in signedFor ? { extraProps: { subplebbitAddress: signedFor.legacyAddress } } : {})
+                ...("legacyAddress" in signedFor || opts?.extraProps
+                    ? {
+                          extraProps: {
+                              ...opts?.extraProps,
+                              ...("legacyAddress" in signedFor ? { subplebbitAddress: signedFor.legacyAddress } : {})
+                          }
+                      }
+                    : {})
             })]);
     };
 
@@ -289,7 +297,7 @@ type Store = {
         label: string,
         signedFor: SignedFor,
         parentLabel?: string,
-        opts?: { signedAuthorAddress?: boolean; crosspostOf?: string }
+        opts?: { signedAuthorAddress?: boolean; crosspostOf?: string; extraProps?: Bag }
     ) => Promise<void>;
     edit: (commentLabel: string, signedFor: SignedFor) => Promise<void>;
     vote: (commentLabel: string) => void;
@@ -334,7 +342,15 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
 
     describe("a community named board.bso upgrading from v51", () => {
         let db: MigratedDb;
-        const KEPT = ["new-post", "new-reply-under-new-post", "new-key-only-post", "post-of-old-banned-author", "post-of-banned-author"];
+        const KEPT = [
+            "new-post",
+            "new-reply-under-new-post",
+            "new-key-only-post",
+            "post-of-old-banned-author",
+            "post-of-banned-author",
+            "new-post-with-look-alike-extra-prop",
+            "new-crosspost-of-a-new-post-with-look-alike-extra-prop"
+        ];
         const PURGED = [
             "old-post",
             "old-reply-under-old-post",
@@ -371,6 +387,16 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
                     // An old reply in a thread that stays takes only what is under it
                     await comment("old-reply-under-new-post", OLD, "new-post", { signedAuthorAddress: true });
                     await comment("new-reply-under-old-reply-under-new-post", NEW, "old-reply-under-new-post");
+                    // A crosspost in the current format whose embedded comment has an extra prop shaped like the old fields:
+                    // only the crosspost.comment chain is the record, so this one stays
+                    await comment("new-post-with-look-alike-extra-prop", NEW, undefined, {
+                        extraProps: {
+                            metadata: { subplebbitAddress: COMMUNITY_KEY, comment: { author: { address: COMMUNITY_KEY } } }
+                        }
+                    });
+                    await comment("new-crosspost-of-a-new-post-with-look-alike-extra-prop", NEW, undefined, {
+                        crosspostOf: "new-post-with-look-alike-extra-prop"
+                    });
                     // A post in the current format that embeds one in the old format: no reader can verify it either
                     await comment("old-post-that-is-crossposted", OLD, undefined, { signedAuthorAddress: true });
                     await comment("new-crosspost-of-an-old-post", NEW, undefined, { crosspostOf: "old-post-that-is-crossposted" });

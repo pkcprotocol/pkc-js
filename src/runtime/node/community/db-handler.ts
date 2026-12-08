@@ -132,9 +132,13 @@ const OLDEST_MIGRATABLE_DB_VERSION = 37;
 // stayed in the author column, where a record in the current format never has one
 const PRE_RENAME_MARKS = `json_extract(extraProps, '$.subplebbitAddress') IS NOT NULL OR json_extract(author, '$.address') IS NOT NULL`;
 // A comment also counts when its crosspost embeds a record in that format, at any depth: no reader can verify it either,
-// and the signature sweep after the migration would delete it without the cleanup queued below
+// and the signature sweep after the migration would delete it without the cleanup queued below. Only the records of the
+// chain count ($.comment, $.comment.crosspost.comment, ...): a path is one of them when removing every
+// ".crosspost.comment" from it leaves "$.comment". A key with the same name inside an extra prop of an embedded record
+// is not a mark of the format
 const EMBEDS_A_PRE_RENAME_RECORD = `EXISTS (SELECT 1 FROM json_tree(crosspost) WHERE
-    (key = 'subplebbitAddress' AND path LIKE '%.comment') OR (key = 'address' AND path LIKE '%.comment.author'))`;
+    (key = 'subplebbitAddress' AND replace(path, '.crosspost.comment', '') = '$.comment') OR
+    (key = 'address' AND replace(path, '.crosspost.comment', '') = '$.comment.author'))`;
 const IN_THE_PRE_RENAME_FORMAT: MigrationPurgeSelection = {
     where: `(${PRE_RENAME_MARKS})`,
     whereOnComments: `(${PRE_RENAME_MARKS} OR (crosspost IS NOT NULL AND ${EMBEDS_A_PRE_RENAME_RECORD}))`,
