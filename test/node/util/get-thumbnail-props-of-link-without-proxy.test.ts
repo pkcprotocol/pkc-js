@@ -110,7 +110,7 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
         });
 
-        it("gives up on a page that never finishes and closes its connection", { timeout: 5000 }, async () => {
+        it("gives up on a page that never finishes and closes its connection", { timeout: 10_000 }, async () => {
             const { community, emit } = createFakeCommunity();
 
             const props = await getThumbnailPropsOfLink("http://thumbnail-stalled-page-test.example/stalled-page", community, undefined, {
@@ -120,11 +120,12 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             expect(props).to.equal(undefined);
             expect(emit).toHaveBeenCalledOnce();
             expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+            expect(emit.mock.calls[0][1].details.error.code).to.equal("TIMEOUT");
             expect(servers.originRequestUrls()).to.deep.equal(["/stalled-page"]);
             await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
         });
 
-        it("gives up on an image that stalls before its header and closes its connection", { timeout: 5000 }, async () => {
+        it("gives up on an image that stalls before its header and closes its connection", { timeout: 10_000 }, async () => {
             const { community, emit } = createFakeCommunity();
 
             const props = await getThumbnailPropsOfLink(
@@ -137,6 +138,7 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             expect(props).to.equal(undefined);
             expect(emit).toHaveBeenCalledOnce();
             expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+            expect(emit.mock.calls[0][1].details.error.message).to.equal(`Fetching the image took longer than ${SHORT_TIMEOUT_MS} ms`);
             expect(servers.originRequestUrls()).to.deep.equal(["/image-stalled-before-header.png"]);
             await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
         });

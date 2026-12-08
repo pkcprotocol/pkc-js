@@ -54,9 +54,12 @@ describe.skipIf(isRpcFlagOn())("settings.fetchThumbnailUrls without settings.fet
     });
 
     afterAll(async () => {
-        await community?.delete();
-        await pkc?.destroy();
-        await servers?.close();
+        try {
+            await community?.delete();
+            await pkc?.destroy();
+        } finally {
+            await servers?.close();
+        }
     });
 
     it("a post's link and its og:image are fetched directly, and the post gets the thumbnail and its probed size", async () => {
