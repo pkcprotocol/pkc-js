@@ -339,6 +339,11 @@ So a name has exactly one valid spelling, and any other is refused. It is never 
 -   **A name in a record that is already published is not a reason to reject the record.** An author in a page whose
     name is not in normalized form keeps its comment, and the name gets `nameResolved: false`: the resolver's answer
     is definite, and the name must never be shown as verified or pending. Names stored before this rule are not purged.
+-   **A local community stored under a name that is not in normalized form can not be loaded.** The old check only
+    refused an ASCII capital letter, so a node could have named a community with, say, an accented capital or a soft
+    hyphen. `createCommunity` now throws `ERR_COMMUNITY_NAME_NOT_NORMALIZED` for it, by its name and by its key (the
+    key is mapped to the stored name first), so it can not be renamed after the upgrade either. No such community is
+    known to exist, so this was accepted: rename it before upgrading.
 
 ### Identity lists
 
