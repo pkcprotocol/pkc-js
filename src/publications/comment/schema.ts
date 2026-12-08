@@ -169,6 +169,13 @@ export const AuthorWithCommentUpdateSchema = CommentPubsubMessagePublicationSche
     })
     .loose();
 
+// The author edit a CommentUpdate embeds. A stored record like CommentIpfs, so it must name the key of the community it was
+// signed for (BSIP-7, issue #689); communityPublicKey is optional only on the publication input. The value is not
+// compared with the comment's: after a key migration the comment and a later edit carry different keys.
+export const CommentUpdateEditSchema = CommentEditPubsubMessagePublicationWithFlexibleAuthorSchema.extend({
+    communityPublicKey: CommentEditPubsubMessagePublicationWithFlexibleAuthorSchema.shape.communityPublicKey.unwrap()
+});
+
 export const CommentUpdateSchema = z
     .object({
         cid: CidStringSchema, // cid of the comment, need it in signature to prevent attack
@@ -178,7 +185,7 @@ export const CommentUpdateSchema = z
         childCount: z.number().nonnegative().int().optional(), // the direct replies replyCount counts, does not include indirect replies
         number: z.number().int().positive().optional(),
         postNumber: z.number().int().positive().optional(),
-        edit: CommentEditPubsubMessagePublicationWithFlexibleAuthorSchema.optional(), // most recent edit by comment author, commentUpdate.edit.content, commentUpdate.edit.deleted, commentUpdate.edit.flairs override Comment instance props. Validate commentUpdate.edit.signature
+        edit: CommentUpdateEditSchema.optional(), // most recent edit by comment author, commentUpdate.edit.content, commentUpdate.edit.deleted, commentUpdate.edit.flairs override Comment instance props. Validate commentUpdate.edit.signature
         flairs: FlairSchema.array().optional(), // arbitrary colored strings to describe the comment, added by mods, override comment.flairs and comment.edit.flairs (which are added by author)
         spoiler: z.boolean().optional(),
         nsfw: z.boolean().optional(),

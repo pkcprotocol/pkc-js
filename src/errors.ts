@@ -206,6 +206,7 @@ export enum messages {
     ERR_AUTHOR_EDIT_IS_NOT_SIGNED_BY_AUTHOR = "Author edit is not signed by original author of comment",
     ERR_COMMENT_UPDATE_EDIT_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES = "The author edit of comment (commentUpdate.edit) includes a field that is not in commentUpdate.edit.signature.signedPropertyNames",
     ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD = "The author edit of comment (commentUpdate.edit) includes a reserved field, at the top level or in its author",
+    ERR_COMMENT_UPDATE_EDIT_MISSING_COMMUNITY_PUBLIC_KEY = "The author edit of comment (commentUpdate.edit) does not carry communityPublicKey",
     ERR_COMMENT_UPDATE_EDIT_IS_FOR_A_DIFFERENT_COMMENT = "The author edit of comment (commentUpdate.edit) is an edit of a different comment: commentUpdate.edit.commentCid !== commentUpdate.cid",
     ERR_COMMENT_UPDATE_DIFFERENT_CID_THAN_COMMENT = "CommentUpdate.cid is different than calculated or provided comment.cid",
     ERR_PAGE_COMMENT_POST_HAS_POST_CID_DEFINED_WITH_DEPTH_0 = "pageComment.comment.postCid is defined even though depth = 0, comments in page need to adhere to strict CommentIpfs and CommentUpdate props",

@@ -990,6 +990,29 @@ function _isThereReservedFieldInRecord(
     return intersection(Object.keys(record), reservedFields).length > 0;
 }
 
+// The checks a client runs on the fields of commentUpdate.edit, apart from its signature and which comment it belongs
+// to. A community runs them too on the edit it reads back from its DB before storing it (assertStoredAuthorEditIsVerbatim),
+// so it never stores an edit that would make its own CommentUpdate invalid.
+export function commentUpdateEditFieldsInvalidReason(
+    edit: NonNullable<CommentUpdateType["edit"]> | CommentEditPubsubMessagePublication
+): messages | undefined {
+    // signedPropertyNames is not itself signed, so a community could drop "deleted" from it and add deleted: true
+    if (!_allFieldsOfRecordInSignedPropertyNames(edit)) return messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES;
+    // The same reserved fields a community refuses on an incoming edit, so an edit in the format from before the
+    // community rename (subplebbitAddress, author.address) is refused here too, however well it is signed (#669)
+    if (
+        intersection(Object.keys(edit), CommentEditReservedFields).length > 0 ||
+        (edit.author && intersection(Object.keys(edit.author), AuthorReservedFields).length > 0)
+    )
+        return messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD;
+    // BSIP-7: only its presence is checked (it is signed, by the check above). Its value is not compared with the
+    // comment's: after a key migration a named community's comments stay signed under the old key, while edits
+    // published afterwards carry the new one (#689)
+    if (typeof edit.communityPublicKey !== "string" || edit.communityPublicKey.length === 0)
+        return messages.ERR_COMMENT_UPDATE_EDIT_MISSING_COMMUNITY_PUBLIC_KEY;
+    return undefined;
+}
+
 export async function verifyCommentUpdate({
     update,
     resolveAuthorNames,
@@ -1038,16 +1061,8 @@ export async function verifyCommentUpdate({
             return { valid: false, reason: messages.ERR_AUTHOR_EDIT_IS_NOT_SIGNED_BY_AUTHOR };
         // Otherwise a community could attach the author's genuine edit (or deletion) of one comment to another of their comments
         if (edit.commentCid !== update.cid) return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_IS_FOR_A_DIFFERENT_COMMENT };
-        // signedPropertyNames is not itself signed, so a community could drop "deleted" from it and add deleted: true
-        if (!_allFieldsOfRecordInSignedPropertyNames(edit))
-            return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
-        // The same reserved fields a community refuses on an incoming edit, so an edit in the format from before the
-        // community rename (subplebbitAddress, author.address) is refused here too, however well it is signed (#669)
-        if (
-            intersection(Object.keys(edit), CommentEditReservedFields).length > 0 ||
-            (edit.author && intersection(Object.keys(edit.author), AuthorReservedFields).length > 0)
-        )
-            return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD };
+        const editFieldsInvalidReason = commentUpdateEditFieldsInvalidReason(edit);
+        if (editFieldsInvalidReason) return { valid: false, reason: editFieldsInvalidReason };
     }
 
     const cacheKey = sha256(
