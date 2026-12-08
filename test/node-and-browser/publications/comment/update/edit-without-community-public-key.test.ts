@@ -21,12 +21,17 @@ const loadTimeoutMs = 60_000;
 
 type StaticFixture = Awaited<ReturnType<typeof publishStaticCommunityWithPostInPages>>;
 
+// A gateway client wraps the schema error in a FailedToFetch...FromGateways error, one inner error per gateway
 const errorCodesOf = (error: PKCError): string[] => {
     const codes = [error.code];
     const gatewayToError = (error.details as { gatewayToError?: Record<string, PKCError> } | undefined)?.gatewayToError;
     if (gatewayToError) for (const gatewayError of Object.values(gatewayToError)) codes.push(gatewayError.code);
     return codes;
 };
+
+// A transient fetch failure is emitted as an error too (updatingState waiting-retry) and retried, so the red cases look
+// for the schema error among the errors instead of taking the first error as the verdict
+const hasErrorWithCode = (errors: PKCError[], code: string) => errors.some((error) => errorCodesOf(error).includes(code));
 
 getAvailablePKCConfigsToTestAgainst().map((config) => {
     describe.concurrent(`commentUpdate.edit without communityPublicKey (issue #689) - ${config.name}`, () => {
@@ -71,14 +76,18 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 const errors: PKCError[] = [];
                 post.on("error", (error) => errors.push(error as PKCError));
                 await post.update();
-                await vi.waitFor(() => expect(errors.length > 0 || typeof post.updatedAt === "number").to.be.true, {
-                    timeout: loadTimeoutMs,
-                    interval: 50
-                });
+                await vi.waitFor(
+                    () =>
+                        expect(hasErrorWithCode(errors, "ERR_INVALID_COMMENT_UPDATE_SCHEMA") || typeof post.updatedAt === "number").to.be
+                            .true,
+                    {
+                        timeout: loadTimeoutMs,
+                        interval: 50
+                    }
+                );
                 await post.stop();
                 expect(post.edit?.content, "the client accepted the CommentUpdate carrying the edit").to.be.undefined;
-                // A gateway client wraps it in ERR_FAILED_TO_FETCH_COMMENT_UPDATE_FROM_GATEWAYS, one inner error per gateway
-                for (const error of errors) expect(errorCodesOf(error)).to.include("ERR_INVALID_COMMENT_UPDATE_SCHEMA");
+                expect(hasErrorWithCode(errors, "ERR_INVALID_COMMENT_UPDATE_SCHEMA")).to.be.true;
                 expect(post.updatedAt).to.be.undefined;
                 expect(post.edit).to.be.undefined;
                 expect(post.content).to.not.equal(fixture.editContent);
@@ -104,14 +113,18 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 const errors: PKCError[] = [];
                 community.on("error", (error) => errors.push(error as PKCError));
                 await community.update();
-                await vi.waitFor(() => expect(errors.length > 0 || typeof community.updatedAt === "number").to.be.true, {
-                    timeout: loadTimeoutMs,
-                    interval: 50
-                });
+                await vi.waitFor(
+                    () =>
+                        expect(hasErrorWithCode(errors, "ERR_INVALID_COMMUNITY_IPFS_SCHEMA") || typeof community.updatedAt === "number").to
+                            .be.true,
+                    {
+                        timeout: loadTimeoutMs,
+                        interval: 50
+                    }
+                );
                 await community.stop();
                 expect(community.updatedAt, "the client accepted the community record carrying the edit").to.be.undefined;
-                // A gateway client wraps it in ERR_FAILED_TO_FETCH_COMMUNITY_FROM_GATEWAYS, one inner error per gateway
-                for (const error of errors) expect(errorCodesOf(error)).to.include("ERR_INVALID_COMMUNITY_IPFS_SCHEMA");
+                expect(hasErrorWithCode(errors, "ERR_INVALID_COMMUNITY_IPFS_SCHEMA")).to.be.true;
                 expect(community.updatedAt).to.be.undefined;
                 expect(community.posts.pages.hot).to.be.undefined;
             });
