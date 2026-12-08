@@ -859,6 +859,38 @@ describeSkipIfRpc(`commentupdate`, async () => {
         });
     });
 
+    // An edit in the format from before the community rename, genuinely signed by the comment's author, is refused like
+    // the comment itself would be (issue #669): the same reserved fields a community refuses on an incoming edit
+    for (const [label, preRenameFields] of [
+        ["subplebbitAddress", { subplebbitAddress: signers[0].address }],
+        ["author.address", { author: { address: "12D3KooWJJcSwMHrFvsFL7YCNDLD93kBczEfkHpPNdxcjZwR2X2Y" } }]
+    ] as const)
+        it(`A commentUpdate.edit signed by the author that carries ${label} is rejected`, async () => {
+            const authorSigner = await pkc.createSigner();
+            const update = clone(validCommentUpdateWithAuthorEditFixture) as CommentUpdateType;
+            const { signature: _signature, ...editWithoutSignature } = update.edit!;
+            const edit = { ...editWithoutSignature, ...preRenameFields };
+            update.edit = {
+                ...edit,
+                signature: await _signJson(Object.keys(edit), edit, authorSigner, testLog)
+            } as CommentUpdateType["edit"];
+            update.signature = await signCommentUpdate({ update, signer: signers[0], log: testLog });
+            const verification = await verifyCommentUpdate({
+                update,
+                resolveAuthorNames: pkc.resolveAuthorNames,
+                clientsManager: community._clientsManager,
+                community: community,
+                comment: {
+                    ...authorEditCommentForVerify,
+                    signature: { ...authorEditCommentForVerify.signature, publicKey: authorSigner.publicKey }
+                },
+                validatePages: true,
+                validateUpdateSignature: true,
+                log: testLog
+            });
+            expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD });
+        });
+
     describe(`a cached verification does not skip the edit checks of a page's commentUpdate`, () => {
         // Pages verify their commentUpdates with validateUpdateSignature: false (the page cid already binds the content), so
         // the community can serve an honest update first and then a forged one that reuses the honest update's signature

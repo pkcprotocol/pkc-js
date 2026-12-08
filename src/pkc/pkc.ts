@@ -933,8 +933,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             if (preservedRuntimeFields) deepMergeRuntimeFields(community, preservedRuntimeFields);
         };
 
-        if ("raw" in options && options.raw && "subplebbitIpfs" in options.raw)
-            throw new PKCError("ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS", { useInstead: "raw.communityIpfs" });
         if ("raw" in options && options.raw.communityIpfs) {
             await community.initCommunityIpfsPropsNoMerge(options.raw.communityIpfs); // we're setting CommunityIpfs
             reapplyPreservedRuntimeFields();
@@ -1055,6 +1053,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     ): Promise<RemoteCommunity | RpcRemoteCommunity | RpcLocalCommunity | LocalCommunity> {
         const log = this._log;
         throwIfAbortSignalAborted(opts?.abortSignal);
+        throwIfOptionsUseRawSubplebbitIpfs(options);
         if ("clients" in options) return this._createCommunityInstanceFromJsonifiedCommunity(<CommunityJson>options);
         const parsedOptions = <z.infer<typeof CreateCommunityFunctionArgumentsSchema>>options;
         log.trace("createCommunity: Received options: ", withoutSignerSecrets(parsedOptions));
@@ -1565,6 +1564,14 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             });
         log("destroy: Destroyed pkc instance");
     }
+}
+
+// A community instance serialized before the rename kept its record under raw.subplebbitIpfs. Refused before
+// createCommunity picks the local or the remote path, so every serialized instance is checked (issue #669)
+export function throwIfOptionsUseRawSubplebbitIpfs(options: object) {
+    const raw = "raw" in options ? options.raw : undefined;
+    if (raw && typeof raw === "object" && "subplebbitIpfs" in raw)
+        throw new PKCError("ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS", { useInstead: "raw.communityIpfs" });
 }
 
 // `subplebbitAddress` named a publication's community before the rename. It is refused by name, so the caller is told

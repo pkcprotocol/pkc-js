@@ -120,8 +120,9 @@ const TABLES = Object.freeze({
 // A moderation's `author` that sets the author's ban: a positive timestamp, future (a ban) or past (an unban).
 // A 0 only removes the mark from the comment it was published on (commentUpdate.authorBanExpiresAt), so the author
 // aggregate skips it and falls through to the newest row that does carry a timestamp (issue #363).
-// The rows of a publication table a migration purges: a SQL condition over the table's own columns, and its parameters
-type MigrationPurgeSelection = { where: string; params: string[] };
+// The rows of a publication table a migration purges: a SQL condition over the table's own columns, and its parameters.
+// `whereOnComments`, when set, replaces `where` on the comments table, for a condition on a column only comments have
+type MigrationPurgeSelection = { where: string; params: string[]; whereOnComments?: string };
 
 // The oldest DB version a migration can start from (issue #669)
 const OLDEST_MIGRATABLE_DB_VERSION = 37;
@@ -129,8 +130,14 @@ const OLDEST_MIGRATABLE_DB_VERSION = 37;
 // A comment, comment edit or comment moderation in the format from before the community rename (issue #669). Either
 // mark is enough: the v37 migration kept the signed `subplebbitAddress` in extraProps, and the signed `author.address`
 // stayed in the author column, where a record in the current format never has one
+const PRE_RENAME_MARKS = `json_extract(extraProps, '$.subplebbitAddress') IS NOT NULL OR json_extract(author, '$.address') IS NOT NULL`;
+// A comment also counts when its crosspost embeds a record in that format, at any depth: no reader can verify it either,
+// and the signature sweep after the migration would delete it without the cleanup queued below
+const EMBEDS_A_PRE_RENAME_RECORD = `EXISTS (SELECT 1 FROM json_tree(crosspost) WHERE
+    (key = 'subplebbitAddress' AND path LIKE '%.comment') OR (key = 'address' AND path LIKE '%.comment.author'))`;
 const IN_THE_PRE_RENAME_FORMAT: MigrationPurgeSelection = {
-    where: `(json_extract(extraProps, '$.subplebbitAddress') IS NOT NULL OR json_extract(author, '$.address') IS NOT NULL)`,
+    where: `(${PRE_RENAME_MARKS})`,
+    whereOnComments: `(${PRE_RENAME_MARKS} OR (crosspost IS NOT NULL AND ${EMBEDS_A_PRE_RENAME_RECORD}))`,
     params: []
 };
 
@@ -760,6 +767,7 @@ export class DbHandler {
                 `Purging duplicate signatures among ${this._countRows(TABLES.COMMENTS)} comments, ${this._countRows(TABLES.COMMENT_EDITS)} comment edits and ${this._countRows(TABLES.COMMENT_MODERATIONS)} comment moderations`,
                 () => this._purgePublicationTablesWithDuplicateSignatures()
             );
+            if (currentDbVersion < 52) this._purgeModerationsOfCommentsNoLongerStored();
             if (currentDbVersion < 29) this._backfillApprovedCommentNumbers();
             if (currentDbVersion < 31) this._backfillTargetAuthorSignerAddress();
             if (currentDbVersion < 32) this._backfillTargetAuthorDomain();
@@ -1158,13 +1166,16 @@ export class DbHandler {
     private _queueCleanupOfCommentsAMigrationWillPurge(purged: MigrationPurgeSelection) {
         if (!this._tableExists(TABLES.COMMENTS)) return;
         const columnsOf = (table: string) => (this._db.pragma(`table_info(${table})`) as { name: string }[]).map((column) => column.name);
+        // the schema before the migration: a version that predates the crosspost column (v41) has no crosspost to look into
+        const commentsWhere =
+            purged.whereOnComments && columnsOf(TABLES.COMMENTS).includes("crosspost") ? purged.whereOnComments : purged.where;
         const commentUpdateColumns = this._tableExists(TABLES.COMMENT_UPDATES) ? columnsOf(TABLES.COMMENT_UPDATES) : [];
         const hasBucket = commentUpdateColumns.includes("postUpdatesBucket");
         const hasReplies = commentUpdateColumns.includes("replies");
         const rows = this._db
             .prepare(
                 `WITH RECURSIVE toPurge(cid) AS (
-                     SELECT cid FROM ${TABLES.COMMENTS} WHERE ${purged.where}
+                     SELECT cid FROM ${TABLES.COMMENTS} WHERE ${commentsWhere}
                      UNION
                      SELECT child.cid FROM ${TABLES.COMMENTS} child JOIN toPurge ON child.parentCid = toPurge.cid
                  )
@@ -1210,7 +1221,9 @@ export class DbHandler {
     // so that a ban outlives the comment it was issued on: an author ban issued through a purged moderation ends here.
     private _purgePublicationsAMigrationSelects(purged: MigrationPurgeSelection) {
         const cids = (
-            this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE ${purged.where} ORDER BY rowid ASC`).all(...purged.params) as {
+            this._db
+                .prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE ${purged.whereOnComments ?? purged.where} ORDER BY rowid ASC`)
+                .all(...purged.params) as {
                 cid: string;
             }[]
         ).map((row) => row.cid);
@@ -1269,23 +1282,32 @@ export class DbHandler {
     // v52 (issue #669). Before the community rename a publication named its community with one signed
     // `subplebbitAddress`, and its author with a signed `author.address`. Nothing reads that format any more: a client
     // rejects every page that carries such a comment, and nobody but its author could sign it again. They are purged
-    // here, once, on the upgrade to v52, with the comment edits and comment moderations in that format.
-    // The same step deletes every moderation whose comment is no longer stored, the purge moderations among them,
-    // except the ones that act on the author: a ban or an author flair applies to every comment of that author and
-    // outlives the comment it was issued on. This part is a cleanup of what had piled up and not a rule: a later purge
-    // leaves its moderations as before.
+    // here, once, on the upgrade to v52, with the comment edits and comment moderations in that format, and with the
+    // comments whose crosspost embeds such a record.
     private _purgePublicationsInThePreRenameFormat() {
         const { purgedComments, purgedEdits, purgedModerations } = this._purgePublicationsAMigrationSelects(IN_THE_PRE_RENAME_FORMAT);
-        const purgedModerationsOfMissingComments = this._db
+        if (purgedComments > 0 || purgedEdits > 0 || purgedModerations > 0)
+            this._log(
+                `Community (${this._community.address}) purged ${purgedComments} comments that were in the format from before the community rename or were under one, ${purgedEdits} comment edits and ${purgedModerations} comment moderations in that format (issue #669)`
+            );
+    }
+
+    // v52 (issue #669): every moderation whose comment is no longer stored is deleted, the purge moderations among them,
+    // except the ones that act on the author: a ban or an author flair applies to every comment of that author and
+    // outlives the comment it was issued on. A cleanup of what had piled up and not a rule: a later purge leaves its
+    // moderations as before. Runs after every step of the migration that deletes comments (the purge above and the
+    // signature sweeps), so a moderation of a comment any of them took goes too.
+    private _purgeModerationsOfCommentsNoLongerStored() {
+        const purged = this._db
             .prepare(
                 `DELETE FROM ${TABLES.COMMENT_MODERATIONS}
                  WHERE NOT EXISTS (SELECT 1 FROM ${TABLES.COMMENTS} c WHERE c.cid = ${TABLES.COMMENT_MODERATIONS}.commentCid)
                    AND json_extract(commentModeration, '$.author') IS NULL`
             )
             .run().changes;
-        if (purgedComments > 0 || purgedEdits > 0 || purgedModerations > 0 || purgedModerationsOfMissingComments > 0)
+        if (purged > 0)
             this._log(
-                `Community (${this._community.address}) purged ${purgedComments} comments that were in the format from before the community rename or were under one, ${purgedEdits} comment edits and ${purgedModerations} comment moderations in that format, and ${purgedModerationsOfMissingComments} comment moderations of comments that are no longer stored (issue #669)`
+                `Community (${this._community.address}) deleted ${purged} comment moderations of comments that are no longer stored, keeping the ones that ban or flair an author (issue #669)`
             );
     }
 

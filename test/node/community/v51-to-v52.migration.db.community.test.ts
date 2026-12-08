@@ -89,6 +89,7 @@ const createMigratedDb = async ({
     await dbHandler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
     await dbHandler.createOrMigrateTablesIfNeeded();
     const cids: Record<string, string> = {};
+    const commentIpfsOf: Record<string, Bag> = {}; // the stored CommentIpfs of each comment, for a crosspost to embed
     const signers: Record<string, SignerType> = {};
     let counter = 0;
 
@@ -108,6 +109,7 @@ const createMigratedDb = async ({
         }
         // the other mark of the old format: the author's address signed inside `author`
         if (opts?.signedAuthorAddress) wire.author = { ...(<Bag | undefined>wire.author), address: post.signer!.address };
+        if (opts?.crosspostOf) wire.crosspost = { cid: cids[opts.crosspostOf], comment: commentIpfsOf[opts.crosspostOf] };
         const parentCid = parentLabel ? cids[parentLabel] : undefined;
         const parent = parentCid ? dbHandler.queryComment(parentCid) : undefined;
         if (parentLabel && !parent) throw Error(`the parent ${parentLabel} is not stored`);
@@ -122,6 +124,7 @@ const createMigratedDb = async ({
         await resignVerbatim(<WirePublication>(<unknown>wire), post.signer!);
         const cid = await calculateIpfsHash(deterministicStringify({ ...wire, depth })!);
         cids[label] = cid;
+        commentIpfsOf[label] = { ...wire, depth };
         signers[label] = post.signer!;
         const numbers = dbHandler.getNextCommentNumbers(depth);
         dbHandler.insertComments([<CommentsTableRowInsert>(<unknown>{
@@ -137,6 +140,7 @@ const createMigratedDb = async ({
                 parentCid: parent?.cid,
                 signature: wire.signature,
                 protocolVersion: wire.protocolVersion,
+                ...(wire.crosspost ? { crosspost: wire.crosspost } : {}),
                 ...numbers,
                 insertedAt: Math.floor(Date.now() / 1000) + counter++,
                 ...("legacyAddress" in signedFor ? { extraProps: { subplebbitAddress: signedFor.legacyAddress } } : {})
@@ -281,7 +285,12 @@ const createMigratedDb = async ({
 };
 
 type Store = {
-    comment: (label: string, signedFor: SignedFor, parentLabel?: string, opts?: { signedAuthorAddress?: boolean }) => Promise<void>;
+    comment: (
+        label: string,
+        signedFor: SignedFor,
+        parentLabel?: string,
+        opts?: { signedAuthorAddress?: boolean; crosspostOf?: string }
+    ) => Promise<void>;
     edit: (commentLabel: string, signedFor: SignedFor) => Promise<void>;
     vote: (commentLabel: string) => void;
     moderate: (
@@ -334,7 +343,9 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
             "old-reply-under-new-post",
             "new-reply-under-old-reply-under-new-post",
             "old-key-post",
-            "author-address-only-post"
+            "author-address-only-post",
+            "old-post-that-is-crossposted",
+            "new-crosspost-of-an-old-post"
         ];
         const farFuture = Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 60 * 60;
 
@@ -360,6 +371,9 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
                     // An old reply in a thread that stays takes only what is under it
                     await comment("old-reply-under-new-post", OLD, "new-post", { signedAuthorAddress: true });
                     await comment("new-reply-under-old-reply-under-new-post", NEW, "old-reply-under-new-post");
+                    // A post in the current format that embeds one in the old format: no reader can verify it either
+                    await comment("old-post-that-is-crossposted", OLD, undefined, { signedAuthorAddress: true });
+                    await comment("new-crosspost-of-an-old-post", NEW, undefined, { crosspostOf: "old-post-that-is-crossposted" });
 
                     await edit("new-post", NEW);
                     await edit("new-post", OLD);
@@ -374,6 +388,7 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
                     published("old-post", { postUpdatesBucket: 604800, replyPageCids: ["QmPageOfRepliesUnderAnOldPost"] });
                     published("old-key-post", { postUpdatesBucket: 2592000 });
                     published("new-reply-under-old-post", { replyPageCids: ["QmPageOfRepliesUnderAReplyUnderAnOldPost"] });
+                    published("new-crosspost-of-an-old-post", { postUpdatesBucket: 172800 });
 
                     // in the current format, on a comment that stays: stay
                     moderate("new-post", NEW, { pinned: true });
@@ -388,6 +403,7 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
                         "new-key-only-post"
                     );
                     // in the current format, on a comment this migration purges: go with it, unless they act on the author
+                    moderate("new-crosspost-of-an-old-post", NEW, { pinned: true });
                     moderate("new-reply-under-old-post", NEW, { removed: true });
                     moderate("new-reply-under-new-reply-under-old-post", NEW, { author: { banExpiresAt: farFuture } });
                     // in the current format, on a comment that was already gone
@@ -465,6 +481,7 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
         it("deletes the moderations of a comment that is no longer stored, the purge moderation included", () => {
             expect(db.moderationsOfCid("QmPurgedBefore1")).toBe(0);
             expect(db.moderationsOf("new-reply-under-old-post")).toBe(0);
+            expect(db.moderationsOf("new-crosspost-of-an-old-post")).toBe(0);
         });
 
         it("keeps a moderation of a comment that is no longer stored when it carries an author ban or an author flair", () => {
@@ -486,7 +503,10 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
             const queued = [...db.community._mfsPathsToRemove];
             expect(queued.filter((mfsPath) => mfsPath.endsWith(`/604800/${db.cids["old-post"]}/update`))).toHaveLength(1);
             expect(queued.filter((mfsPath) => mfsPath.endsWith(`/2592000/${db.cids["old-key-post"]}/update`))).toHaveLength(1);
-            expect(queued).toHaveLength(2);
+            expect(queued.filter((mfsPath) => mfsPath.endsWith(`/172800/${db.cids["new-crosspost-of-an-old-post"]}/update`))).toHaveLength(
+                1
+            );
+            expect(queued).toHaveLength(3);
         });
 
         it("unpins the reply pages of the purged comments, and not those of a post that stays", () => {

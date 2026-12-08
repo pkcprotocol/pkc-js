@@ -55,7 +55,7 @@ import type {
     CommentUpdateSignature,
     CommentUpdateType
 } from "../publications/comment/types.js";
-import { CommentEditSignedPropertyNames } from "../publications/comment-edit/schema.js";
+import { CommentEditReservedFields, CommentEditSignedPropertyNames } from "../publications/comment-edit/schema.js";
 import { VoteSignedPropertyNames } from "../publications/vote/schema.js";
 import {
     CommentIpfsReservedFields,
@@ -1041,6 +1041,13 @@ export async function verifyCommentUpdate({
         // signedPropertyNames is not itself signed, so a community could drop "deleted" from it and add deleted: true
         if (!_allFieldsOfRecordInSignedPropertyNames(edit))
             return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
+        // The same reserved fields a community refuses on an incoming edit, so an edit in the format from before the
+        // community rename (subplebbitAddress, author.address) is refused here too, however well it is signed (#669)
+        if (
+            intersection(Object.keys(edit), CommentEditReservedFields).length > 0 ||
+            (edit.author && intersection(Object.keys(edit.author), AuthorReservedFields).length > 0)
+        )
+            return { valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD };
     }
 
     const cacheKey = sha256(

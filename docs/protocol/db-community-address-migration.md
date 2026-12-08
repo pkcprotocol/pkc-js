@@ -12,8 +12,9 @@ Nothing reads the old format any more, so the migration to v52 removes what is l
 
 - A row of `comments`, `commentEdits` or `commentModerations` is in the old format when it has `extraProps.subplebbitAddress` or an `address` in its `author` column. Either one is enough.
 - An old-format comment is purged with everything under it, whatever format its replies are in, together with the votes, edits, aliases and stored updates of those comments. An old-format reply under a comment in the current format takes only its own replies with it.
+- A comment whose crosspost embeds an old-format record, at any depth, is purged the same way: no reader can verify it either.
 - Every old-format comment edit and comment moderation is deleted, whether or not its comment stays. A removal, pin or author ban issued through an old-format moderation ends here.
-- Every moderation whose comment is no longer stored is deleted, the purge moderations included, unless it carries `commentModeration.author` (a ban or an author flair), which applies to all of the author's comments. This is a cleanup of what had piled up, not a rule: a later purge keeps its moderations as before.
+- Every moderation whose comment is no longer stored is deleted, the purge moderations included, unless it carries `commentModeration.author` (a ban or an author flair), which applies to all of the author's comments. This runs after every step of the migration that deletes comments, the signature sweeps included. It is a cleanup of what had piled up, not a rule: a later purge keeps its moderations as before.
 - A surviving comment keeps a `previousCid` that points at a purged comment. The field is signed.
 - The purged comments and their reply pages are unpinned, and a purged post's CommentUpdate file is removed from postUpdates. The migration queues this in the community's stored state before it changes anything, and the first publish cycle after the upgrade does it.
 
@@ -27,6 +28,7 @@ It is invalid, with no special case:
 
 - `communityPublicKey` is required on a CommentIpfs, and `subplebbitAddress` is a reserved field of a comment and of a comment edit.
 - `address` is a reserved field of `author`, in a CommentIpfs as in a publication.
+- An author edit embedded in a CommentUpdate (`commentUpdate.edit`) is checked against the same reserved fields a community applies to an incoming edit, `subplebbitAddress` and `author.address` included (`ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD`).
 - `address` is a reserved field of a community record, which names itself with `name` only.
 
 One invalid comment rejects the page that carries it, and a page preloaded in a community record rejects the record. A community still on a version from before this change that serves old-format comments cannot be loaded by a current client.
@@ -38,4 +40,4 @@ Only inputs, never records:
 - A domain passed as `author.address` to a create function is signed as `author.name`.
 - `communityEdit` accepts `address` as an alias of `name`.
 
-`subplebbitAddress` and `raw.subplebbitIpfs` are refused as inputs with an error that names the field to use (`ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS`, `ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS`). A community rejects an incoming publication that carries `subplebbitAddress`, `communityAddress` or `author.address`.
+`subplebbitAddress` and `raw.subplebbitIpfs` are refused as inputs, on every path including a serialized local community and the RPC client, with an error that names the field to use (`ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS`, `ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS`). A community rejects an incoming publication that carries `subplebbitAddress`, `communityAddress` or `author.address`.

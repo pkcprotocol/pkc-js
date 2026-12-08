@@ -1,4 +1,4 @@
-import { PKC, withoutSignerSecrets } from "./pkc.js";
+import { PKC, throwIfOptionsUseRawSubplebbitIpfs, withoutSignerSecrets } from "./pkc.js";
 import type { InputPKCOptions, GetCommunityArgs, GetCommentArgs } from "../types.js";
 import { parseCreateRpcCommunityFunctionArgumentSchemaWithPKCErrorIfItFails } from "../schema/schema-util.js";
 import { CreateRpcCommunityFunctionArgumentSchema } from "../community/schema.js";
@@ -185,6 +185,7 @@ export class PKCWithRpcClient extends PKC {
     ): Promise<RpcLocalCommunity | RpcRemoteCommunity> {
         const log = this._log;
         throwIfAbortSignalAborted(opts?.abortSignal);
+        throwIfOptionsUseRawSubplebbitIpfs(options);
 
         // No need to parse if it's a jsonified instance
         const parsedRpcOptions =
