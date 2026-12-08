@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.177](https://github.com/pkcprotocol/pkc-js/compare/v0.0.176...v0.0.177) (2026-12-08)
+
+### ⚠ BREAKING CHANGES
+
+* **community:** the upgrade to DB version 52 permanently deletes every comment, comment edit and comment moderation in the format from before the community rename (signed subplebbitAddress or author.address), with every reply under such a comment, and every comment moderation whose comment is no longer stored except author bans and author flairs. The pre-migration backup is removed after a successful upgrade, so back up the community data directory before upgrading if you want to keep these records. A database below version 37 is refused: open it once with 0.0.171 first. subplebbitAddress in any create* options and raw.subplebbitIpfs in createCommunity options now throw an error naming the field to use, and records carrying subplebbitAddress, author.address or a community address field are invalid.
+
+### Features
+
+* **community:** purge pre-rename records and stop reading them ([#677](https://github.com/pkcprotocol/pkc-js/issues/677)) ([b29ade0](https://github.com/pkcprotocol/pkc-js/commit/b29ade0e3d20c2595862e8b66447b7e0e1883eaf)), closes [#669](https://github.com/pkcprotocol/pkc-js/issues/669)
+
 ## [0.0.176](https://github.com/pkcprotocol/pkc-js/compare/v0.0.175...v0.0.176) (2026-12-08)
 
 ### Bug Fixes
