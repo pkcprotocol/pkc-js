@@ -2186,6 +2186,10 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
     withReplyOnSecondPageOfPostPageCids?: boolean;
     // The record carries no posts pages, so the post's CommentUpdate can only come from postUpdates
     withPostOnlyInPostUpdates?: boolean;
+    // The post's CommentUpdate (in the posts page and in postUpdates) carries an edit its author signed, changing its
+    // content to the returned editContent. withoutCommunityPublicKey leaves communityPublicKey out of the signed edit,
+    // which clients must reject (BSIP-7, issue #689)
+    withAuthorEditInPostUpdate?: { withoutCommunityPublicKey: boolean };
 }) {
     if (opts?.withCommentsClaimingName && !opts.withSelfResolvingName)
         throw Error("withCommentsClaimingName requires withSelfResolvingName");
@@ -2211,9 +2215,10 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
         createOptions: Omit<Parameters<typeof commentPKC.createComment>[0], "signer" | "communityAddress">,
         depth: number
     ) => {
+        const authorSigner = await commentPKC.createSigner();
         const commentToPublish = await commentPKC.createComment({
             ...createOptions,
-            signer: await commentPKC.createSigner(),
+            signer: authorSigner,
             communityAddress,
             ...(opts?.withCommentsClaimingName ? { communityName } : {})
         });
@@ -2239,7 +2244,7 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
             updatedAt: timestamp(),
             protocolVersion: commentIpfs.protocolVersion
         };
-        return { commentIpfs, commentIpfsJson, commentCid, commentUpdateWithoutSignature };
+        return { commentIpfs, commentIpfsJson, commentCid, commentUpdateWithoutSignature, authorSigner };
     };
 
     try {
@@ -2307,6 +2312,23 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
                 replies: { pages: {}, pageCids: { new: firstPageCid, old: firstPageCid } }
             };
         }
+        let editContent: string | undefined;
+        if (opts?.withAuthorEditInPostUpdate) {
+            editContent = `Static edited content - ${Date.now()}`;
+            // Signed with every field it carries, so the edit is valid except for what the option leaves out
+            const edit: Record<string, unknown> = {
+                commentCid,
+                content: editContent,
+                timestamp: timestamp(),
+                protocolVersion: post.commentIpfs.protocolVersion,
+                ...(opts.withAuthorEditInPostUpdate.withoutCommunityPublicKey ? {} : { communityPublicKey: communityAddress })
+            };
+            edit.signature = await _signJson(Object.keys(edit), edit, post.authorSigner, testLog);
+            postCommentUpdateWithoutSignature = {
+                ...postCommentUpdateWithoutSignature,
+                edit: <CommentUpdateType["edit"]>edit
+            };
+        }
         const commentUpdate = {
             ...postCommentUpdateWithoutSignature,
             signature: await signCommentUpdate({ update: postCommentUpdateWithoutSignature, signer: ipnsObj.signer, log: testLog })
@@ -2343,6 +2365,7 @@ export async function publishStaticCommunityWithPostInPages(opts?: {
             commentCid,
             replyCid,
             replyPageCids,
+            editContent,
             postUpdatesFolderCid: folderCid,
             communityRecord,
             ipnsObj
