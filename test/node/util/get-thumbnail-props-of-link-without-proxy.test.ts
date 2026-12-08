@@ -156,6 +156,25 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             expect(servers.originRequests[0].bytesSent).to.be.lessThan(10 * 1024 * 1024);
         });
 
+        it("does not follow a page that redirects more than 5 times", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-redirect-test.example/redirect/6/page", community);
+
+            expect(props).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+            // The first request and 5 redirects, and not the 6th redirect to /page
+            expect(servers.originRequestUrls()).to.deep.equal([
+                "/redirect/6/page",
+                "/redirect/5/page",
+                "/redirect/4/page",
+                "/redirect/3/page",
+                "/redirect/2/page",
+                "/redirect/1/page"
+            ]);
+        });
+
         it("does not follow an image that redirects more than 5 times", async () => {
             const { community, emit } = createFakeCommunity();
 
