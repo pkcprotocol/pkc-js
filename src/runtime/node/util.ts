@@ -78,7 +78,7 @@ function createThumbnailFetch(proxyHttpUrl?: string): { fetch: typeof globalThis
     return { fetch: fetchThroughProxy, close: () => dispatcher.destroy() };
 }
 
-async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.fetch) {
+async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.fetch, timeoutMs: number) {
     const imageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
     const lowerCaseLink = url.toLowerCase();
     if (imageExtensions.some((ext) => lowerCaseLink.endsWith(ext))) {
@@ -87,7 +87,7 @@ async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.
 
     const options: PreviewOptions = {
         maxBytes: THUMBNAIL_PAGE_MAX_BYTES,
-        timeout: THUMBNAIL_FETCH_TIMEOUT_MS,
+        timeout: timeoutMs,
         includeBodyContent: true,
         fetch: fetchImpl
     };
@@ -104,14 +104,16 @@ async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.
 }
 
 // Should be moved to community.ts
+// timeoutMs is only passed by tests, so that a stalled host fails in less than THUMBNAIL_FETCH_TIMEOUT_MS
 export async function getThumbnailPropsOfLink(
     url: string,
     community: RemoteCommunity,
-    proxyHttpUrl?: string
+    proxyHttpUrl?: string,
+    { timeoutMs = THUMBNAIL_FETCH_TIMEOUT_MS }: { timeoutMs?: number } = {}
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
     let thumbnailFetch: ReturnType<typeof createThumbnailFetch> | undefined;
     try {
-        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, () => {
+        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, timeoutMs, () => {
             thumbnailFetch = createThumbnailFetch(proxyHttpUrl);
             return thumbnailFetch.fetch;
         });
@@ -124,6 +126,7 @@ async function _getThumbnailPropsOfLink(
     url: string,
     community: RemoteCommunity,
     proxyHttpUrl: string | undefined,
+    timeoutMs: number,
     createFetch: () => typeof globalThis.fetch
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
     const log = community._log;
@@ -134,7 +137,7 @@ async function _getThumbnailPropsOfLink(
     try {
         // Created here so that a malformed fetchThumbnailUrlsProxyUrl ends in the same error as a failed fetch
         fetchImpl = createFetch();
-        thumbnailOg = await _getThumbnailUrlOfLink(url, fetchImpl);
+        thumbnailOg = await _getThumbnailUrlOfLink(url, fetchImpl, timeoutMs);
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK", {
             error: e,
@@ -157,7 +160,7 @@ async function _getThumbnailPropsOfLink(
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
         if (typeof thumbnailHeight !== "number" || thumbnailHeight === 0 || isNaN(thumbnailHeight)) {
-            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl);
+            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl, timeoutMs);
             if (probedDimensions) {
                 thumbnailHeight = probedDimensions.height;
                 thumbnailWidth = probedDimensions.width;
@@ -184,13 +187,11 @@ async function _getThumbnailPropsOfLink(
 // THUMBNAIL_IMAGE_MAX_BYTES are read, and probe-image-size stops as soon as it has the dimensions.
 async function fetchDimensionsOfImage(
     imageUrl: string,
-    fetchImpl: typeof globalThis.fetch
+    fetchImpl: typeof globalThis.fetch,
+    timeoutMs: number
 ): Promise<{ width: number; height: number } | undefined> {
     const controller = new AbortController();
-    const timer = setTimeout(
-        () => controller.abort(new Error(`Fetching the image took longer than ${THUMBNAIL_FETCH_TIMEOUT_MS} ms`)),
-        THUMBNAIL_FETCH_TIMEOUT_MS
-    );
+    const timer = setTimeout(() => controller.abort(new Error(`Fetching the image took longer than ${timeoutMs} ms`)), timeoutMs);
     try {
         let url = imageUrl;
         for (let redirects = 0; ; redirects++) {
