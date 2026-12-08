@@ -728,21 +728,24 @@ export class DbHandler {
         let backupDbPath: string | undefined;
         const dbExistsAlready = fs.existsSync(dbPath);
 
-        this._hasUnreferencedPinsTable({ create: true }); // before the migration, which queues into it
+        if (needToMigrate && dbExistsAlready && currentDbVersion > 0) {
+            backupDbPath = path.join(
+                path.dirname(dbPath),
+                ".backup_before_migration",
+                `${path.basename(dbPath)}.${currentDbVersion}.${timestamp()}`
+            );
+            if (!fs.existsSync(path.dirname(backupDbPath))) await fs.promises.mkdir(path.dirname(backupDbPath), { recursive: true });
+            // Through the open connection, which is not closed: start() migrates on the connection it runs on
+            await this._timeMigrationStep(`Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`, () =>
+                this._db.backup(backupDbPath!)
+            );
+        }
+
+        // After the copy, which is the database as the version it came from left it: creating the table moves the cids
+        // an older stored state had waiting to be unpinned into it. Before the migration, which queues into it.
+        this._hasUnreferencedPinsTable({ create: true });
 
         if (needToMigrate) {
-            if (dbExistsAlready && currentDbVersion > 0) {
-                backupDbPath = path.join(
-                    path.dirname(dbPath),
-                    ".backup_before_migration",
-                    `${path.basename(dbPath)}.${currentDbVersion}.${timestamp()}`
-                );
-                if (!fs.existsSync(path.dirname(backupDbPath))) await fs.promises.mkdir(path.dirname(backupDbPath), { recursive: true });
-                // Through the open connection, which is not closed: start() migrates on the connection it runs on
-                await this._timeMigrationStep(`Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`, () =>
-                    this._db.backup(backupDbPath!)
-                );
-            }
             this._db.exec("PRAGMA foreign_keys = OFF");
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
             for (const tableName of tablesToDrop) this._db.exec(`DROP TABLE IF EXISTS ${tableName}`);

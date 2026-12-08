@@ -31,7 +31,7 @@ import {
 } from "./exchange-end.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
-import { repinCommentUpdateIfNeeded, unpinStaleCids } from "./cleanup.js";
+import { repinCommentUpdateIfNeeded, unpinCidsWithoutTheQueue, unpinStaleCids } from "./cleanup.js";
 import {
     importCommunitySignerIntoIpfsIfNeeded,
     setChallengesToDefaultIfNotDefined,
@@ -896,6 +896,14 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
         }
     } catch (e) {
         log.error("delete: Failed to unpin the comments of this community before deleting it", e);
+        // The queue is in the database that just failed, and nothing unpins through it once the database is moved away.
+        // The cids of the last record are known without it.
+        try {
+            const stillPinned = await unpinCidsWithoutTheQueue(community, cidsOfTheRecord);
+            if (stillPinned.length > 0) log.error("delete: Failed to unpin these cids of the community's last record", stillPinned);
+        } catch (unpinError) {
+            log.error("delete: Failed to unpin the cids of the community's last record", unpinError);
+        }
     }
     try {
         await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true });

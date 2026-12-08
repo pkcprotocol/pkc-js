@@ -192,6 +192,26 @@ export async function unpinStaleCids(
     log.trace(`unpinStaleCids: unpinned ${unpinned.length} stale cids from ipfs node for community (${community.address})`);
 }
 
+// For delete() when the community's database cannot be written: the queue lives there, and the cids of the last record
+// are known without it. Returns the cids still pinned after it.
+export async function unpinCidsWithoutTheQueue(community: LocalCommunity, cids: string[]): Promise<string[]> {
+    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const limit = pLimit(50);
+    const stillPinned: string[] = [];
+    await Promise.all(
+        [...new Set(cids)].map((cid) =>
+            limit(async () => {
+                try {
+                    await kuboRpc._client.pin.rm(cid, { recursive: true });
+                } catch (e) {
+                    if (!(<Error>e).message.startsWith("not pinned")) stillPinned.push(cid);
+                }
+            })
+        )
+    );
+    return stillPinned;
+}
+
 // The pins a cycle made and never got to name in a stored row or record, because it failed or the process died
 // (issue #671). Called before a cycle generates anything, and they are unpinned here, not in the publish step: a
 // community whose cycles keep failing never reaches that step, which is how one repo collected 1.46 million such pins.

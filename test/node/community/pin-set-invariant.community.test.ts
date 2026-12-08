@@ -507,4 +507,31 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
         expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
+
+    // delete() goes on when its database cannot be written, for example while another connection holds the write
+    // lock (ERR_COMMUNITY_STATE_LOCKED). The comments are only listed in that database, but the cids of the last
+    // record are known without it, and nothing will ever unpin them once the database is moved away.
+    it("after delete() with a database it cannot write to, the pins of the last record are gone", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+        await community.stop();
+        const cidsOfTheRecord = [community.updateCid!, ...Object.values(community.raw.communityIpfs?.posts?.pageCids ?? {})];
+        expect(cidsOfTheRecord.length).to.be.greaterThan(1);
+        const dbHandler = community._dbHandler;
+        const locked = () => {
+            throw Object.assign(new Error("the community's state is locked by another connection"), { code: "ERR_COMMUNITY_STATE_LOCKED" });
+        };
+        vi.spyOn(dbHandler, "queuePinsLeftUnreferenced").mockImplementation(locked);
+        vi.spyOn(dbHandler, "queueCidsForUnpin").mockImplementation(locked);
+        try {
+            await community.delete();
+        } finally {
+            vi.restoreAllMocks();
+        }
+
+        const client = kuboClientOf(pkc);
+        const stillPinned: string[] = [];
+        for (const cid of cidsOfTheRecord) if (await isPinned(client, cid)) stillPinned.push(cid);
+        expect(stillPinned, "cids of the last record still pinned after the community was deleted").to.deep.equal([]);
+    });
 });

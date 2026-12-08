@@ -398,6 +398,49 @@ describeSkipIfRpc("v52 -> v53 DB migration, the cases a small database does not 
         }
     });
 
+    // The copy taken before a migration is what an owner restores to go back to the version they upgraded from. It
+    // must be the database as that version left it: with the cids still waiting in the stored state, which the older
+    // version unpins, and without a table it does not know. A failed migration keeps its copy, so it can be read here.
+    it("takes the copy before the migration while the cids waiting to be unpinned are still in the stored state", async () => {
+        const dataPath = path.join(process.cwd(), ".tmp", `v52-to-v53-backup-${Date.now()}`);
+        await fs.promises.mkdir(path.join(dataPath, "communities"), { recursive: true });
+        const handler = await createV52Database({
+            dataPath,
+            state: {
+                settings: { challenges: [{ path: "/a/challenge/file/that/is/not/there.js" }] },
+                _cidsToUnPin: ["QmV53WaitingWhenTheCopyIsTaken"]
+            },
+            repliesByCid: {}
+        });
+        opened.push(handler);
+        try {
+            await expect(handler.createOrMigrateTablesIfNeeded()).rejects.toThrow();
+            const backupDir = path.join(dataPath, "communities", ".backup_before_migration");
+            const backups = await fs.promises.readdir(backupDir);
+            expect(backups).to.have.length(1);
+            const { default: BetterSqlite3 } = await import("better-sqlite3");
+            const backup = new BetterSqlite3(path.join(backupDir, backups[0]), { readonly: true });
+            try {
+                expect(backup.pragma("user_version", { simple: true })).to.equal(52);
+                const tables = (backup.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map(
+                    (row) => row.name
+                );
+                expect(tables, "the copy has a table the older version does not know").to.not.include("unreferencedPins");
+                const stored = backup
+                    .prepare("SELECT value FROM keyv WHERE key = ?")
+                    .get(`keyv:${STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]}`) as { value: string };
+                expect(stored.value, "the copy lost the cids its stored state had waiting to be unpinned").to.include(
+                    "QmV53WaitingWhenTheCopyIsTaken"
+                );
+            } finally {
+                backup.close();
+            }
+        } finally {
+            handler.destoryConnection();
+            await fs.promises.rm(dataPath, { recursive: true, force: true });
+        }
+    });
+
     // delete() opens the database of a community without migrating it, and unpins everything through the queue
     it("has a queue on a database that was never migrated to v53", async () => {
         const handler = await createV52Database({ state: {}, repliesByCid: {} });
