@@ -319,8 +319,10 @@ So a name has exactly one valid spelling, and any other is refused. It is never 
     `normalize(name) === name`, with the resolver whose `canResolve` accepts the name (`src/name-normalization.ts`).
 -   **A resolver does not resolve any other spelling.** bso-resolver throws for one, as it does for an unsupported
     TLD. pkc-js reads a throw from `resolve()` as "the resolver failed, ask again later", so it tests the spelling
-    before every `resolve()` call, in the one place all resolves go through (`_resolveViaNameResolvers`), and treats a
-    failed test as the definitive "no record".
+    before any `resolve()` call, in the one place all resolves go through (`_resolveViaNameResolvers`), and treats a
+    failed test as the definitive "no record". The test runs once, with every resolver whose `canResolve` accepts the
+    name, and one that rejects the spelling decides it: two resolvers for one TLD built on different Unicode tables
+    can then not make the answer depend on their order (BSIP-10).
 -   **Where a name is refused, with `normalizedName` in the error details when there is one:**
 
     | Where                                                                    | Error                                                    |
