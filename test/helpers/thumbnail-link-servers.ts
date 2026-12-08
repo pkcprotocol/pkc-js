@@ -38,6 +38,8 @@ export const THUMBNAIL_TEST_HTTP_IMAGE_HOST = "thumbnail-image-test.example";
 export const THUMBNAIL_TEST_PUBLIC_ADDRESS = "1.2.3.4";
 // A public-looking hostname that lookupThumbnailTestHost resolves to 127.0.0.1
 export const THUMBNAIL_TEST_PRIVATE_DNS_HOST = "thumbnail-private-dns-test.example";
+// How many bytes /huge-image.jpg sends at most
+const THUMBNAIL_TEST_HUGE_IMAGE_BYTES = 50 * 1024 * 1024;
 
 const isTestHostname = (hostname: string): boolean => hostname.endsWith(".example");
 
@@ -59,6 +61,68 @@ const pageWithDimensions = (ogImage: string) => `<!doctype html><html><head><tit
 const pageWithoutDimensions = (ogImage: string) => `<!doctype html><html><head><title>Linked page</title>
 <meta property="og:image" content="${ogImage}">
 </head><body><p>hello</p></body></html>`;
+
+const padding = Buffer.from(`<meta name="padding" content="${"x".repeat(1000)}">\n`);
+
+// A JPEG start-of-image marker followed by nothing but APP1 segments, which carry no dimensions. probe-image-size
+// keeps reading such a stream to its end, looking for the frame header
+const JPEG_START_OF_IMAGE = Buffer.from([0xff, 0xd8]);
+const JPEG_APP1_SEGMENT = Buffer.concat([Buffer.from([0xff, 0xe1, 0xff, 0xff]), Buffer.alloc(0xffff - 2)]);
+
+// Writes chunk until totalBytes are sent or the response closes, waiting for the socket to drain in between
+const writeRepeatedly = ({
+    res,
+    chunk,
+    totalBytes,
+    onWrite,
+    end
+}: {
+    res: http.ServerResponse;
+    chunk: Buffer;
+    totalBytes: number;
+    onWrite: (bytes: number) => void;
+    end?: string;
+}): void => {
+    let bytesSent = 0;
+    const writeMore = (): void => {
+        while (bytesSent < totalBytes) {
+            bytesSent += chunk.length;
+            onWrite(chunk.length);
+            if (!res.write(chunk)) {
+                res.once("drain", writeMore);
+                return;
+            }
+        }
+        res.end(end);
+    };
+    res.on("close", () => res.removeListener("drain", writeMore));
+    writeMore();
+};
+
+// A page whose og:image comes first, followed by a <head> that never ends, compressed on the fly. It is only
+// compressed as fast as the client reads it, and its padding compresses about a thousandfold, so a client that
+// does not cap the decompressed bytes inflates it until it gives up
+const sendEndlessCompressedPage = (res: http.ServerResponse, encoding: "gzip" | "br"): void => {
+    const compressor =
+        encoding === "gzip"
+            ? zlib.createGzip({ level: 1 })
+            : zlib.createBrotliCompress({ params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 1 } });
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-encoding": encoding });
+    compressor.pipe(res);
+    const page = pageWithDimensions(OG_IMAGE_WITH_DIMENSIONS);
+    compressor.write(page.slice(0, page.indexOf("</head>")));
+    const paddingChunk = Buffer.concat(Array(64).fill(padding));
+    const writeMore = (): void => {
+        while (!res.destroyed) {
+            if (!compressor.write(paddingChunk)) {
+                compressor.once("drain", writeMore);
+                return;
+            }
+        }
+    };
+    res.on("close", () => compressor.destroy());
+    writeMore();
+};
 
 // A PNG that is only its header, which is all an image-size probe reads
 const buildPng = ({ width, height }: { width: number; height: number }): Buffer => {
@@ -106,6 +170,8 @@ export interface ThumbnailLinkOriginRequest {
     clientPort: number;
     /** Whether the connection this request came in on has closed */
     connectionClosed: boolean;
+    /** Body bytes sent so far, counted only for /huge and /huge-image.jpg */
+    bytesSent: number;
 }
 
 export interface ThumbnailLinkServers {
@@ -139,7 +205,7 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     const handleOriginRequest =
         ({ secure }: { secure: boolean }) =>
         (req: http.IncomingMessage, res: http.ServerResponse): void => {
-            const originRequest = { url: req.url!, secure, clientPort: req.socket.remotePort!, connectionClosed: false };
+            const originRequest = { url: req.url!, secure, clientPort: req.socket.remotePort!, connectionClosed: false, bytesSent: 0 };
             originRequests.push(originRequest);
             req.socket.once("close", () => (originRequest.connectionClosed = true));
             const sendHtml = (html: string): void => {
@@ -168,12 +234,38 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                 sendHtml(
                     `<!doctype html><html><head><title>No og tags</title></head><body><img src="/images/missing.png" width="640" height="480"></body></html>`
                 );
+            else if (req.url!.startsWith("/redirect/")) {
+                // /redirect/<n>/<path> redirects n times, then lands on /<path>
+                const [, , times, ...path] = req.url!.split("/");
+                res.writeHead(302, {
+                    location: Number(times) > 1 ? `/redirect/${Number(times) - 1}/${path.join("/")}` : `/${path.join("/")}`
+                });
+                res.end();
+            } else if (req.url === "/stalled-page") {
+                // Sends the start of a page without an og:image, then stalls without ending the response
+                res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+                res.write("<!doctype html><html><head><title>Stalled page</title>");
+            } else if (req.url === "/endless-gzip-page") sendEndlessCompressedPage(res, "gzip");
+            else if (req.url === "/endless-brotli-page") sendEndlessCompressedPage(res, "br");
             else if (req.url === "/redirect-image-to-loopback") {
                 res.writeHead(302, { location: `http://127.0.0.1:${originPort}/image.png` });
                 res.end();
             } else if (req.url === "/image.png") {
                 res.writeHead(200, { "content-type": "image/png", "content-length": png.length });
                 res.end(png);
+            } else if (req.url === "/image-stalled-before-header.png") {
+                // Sends the PNG signature but not the header that holds the size, then stalls
+                res.writeHead(200, { "content-type": "image/png" });
+                res.write(png.subarray(0, 8));
+            } else if (req.url === "/huge-image.jpg") {
+                res.writeHead(200, { "content-type": "image/jpeg" });
+                res.write(JPEG_START_OF_IMAGE);
+                writeRepeatedly({
+                    res,
+                    chunk: JPEG_APP1_SEGMENT,
+                    totalBytes: THUMBNAIL_TEST_HUGE_IMAGE_BYTES,
+                    onWrite: (bytes) => (originRequest.bytesSent += bytes)
+                });
             } else if (req.url === "/stalled-image.png") {
                 // Sends the PNG header, which is all the probe needs, then stalls without ending the response
                 res.writeHead(200, { "content-type": "image/png" });
@@ -186,19 +278,16 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                 const page = pageWithDimensions(OG_IMAGE_WITH_DIMENSIONS);
                 res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
                 res.write(page.slice(0, page.indexOf("</head>")));
-                const padding = Buffer.from(`<meta name="padding" content="${"x".repeat(1000)}">\n`);
-                const writeMore = (): void => {
-                    while (hugePageBytesSent < THUMBNAIL_TEST_HUGE_PAGE_BYTES) {
-                        hugePageBytesSent += padding.length;
-                        if (!res.write(padding)) {
-                            res.once("drain", writeMore);
-                            return;
-                        }
-                    }
-                    res.end("</head><body></body></html>");
-                };
-                res.on("close", () => res.removeListener("drain", writeMore));
-                writeMore();
+                writeRepeatedly({
+                    res,
+                    chunk: padding,
+                    totalBytes: THUMBNAIL_TEST_HUGE_PAGE_BYTES,
+                    onWrite: (bytes) => {
+                        originRequest.bytesSent += bytes;
+                        hugePageBytesSent += bytes;
+                    },
+                    end: "</head><body></body></html>"
+                });
             } else {
                 res.writeHead(404);
                 res.end();
