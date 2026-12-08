@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.178](https://github.com/pkcprotocol/pkc-js/compare/v0.0.177...v0.0.178) (2026-12-08)
+
+### Bug Fixes
+
+* **names:** test the spelling with every resolver for the name before any lookup ([#688](https://github.com/pkcprotocol/pkc-js/issues/688)) ([ff9cb4c](https://github.com/pkcprotocol/pkc-js/commit/ff9cb4c340cfc125352cd11f23bc79f2b2beddbc)), closes [bitsocialnet/BSIPs#86](https://github.com/bitsocialnet/BSIPs/issues/86)
+
 ## [0.0.177](https://github.com/pkcprotocol/pkc-js/compare/v0.0.176...v0.0.177) (2026-12-08)
 
 ### ⚠ BREAKING CHANGES
