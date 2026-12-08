@@ -30,7 +30,6 @@ import { Comment } from "../publications/comment/comment.js";
 import {
     waitForUpdateInCommunityInstanceWithErrorAndTimeout,
     deepMergeRuntimeFields,
-    doesDomainAddressHaveCapitalLetter,
     hideClassPrivateProps,
     isStringDomain,
     removeUndefinedValuesRecursively,
@@ -153,6 +152,7 @@ import { CreateCommunityListWithCidOptionsSchema, CreateNewCommunityListOptionsS
 import type { CreateCommunityListOptions, CreateCommunityListWithCidOptions } from "../community-list/types.js";
 import type Publication from "../publications/publication.js";
 import { stripNameResolvedFromCrosspost } from "../publications/comment/crosspost-runtime.js";
+import { findNameNormalizationProblem } from "../name-normalization.js";
 import { IndexedTrackedInstanceRegistry, TrackedInstanceRegistry } from "./tracked-instance-registry.js";
 import {
     findUpdatingCommunity,
@@ -300,6 +300,12 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                 Object.defineProperty(resolver, "canResolve", {
                     enumerable: false,
                     value: resolver.canResolve,
+                    writable: true,
+                    configurable: true
+                });
+                Object.defineProperty(resolver, "normalize", {
+                    enumerable: false,
+                    value: resolver.normalize,
                     writable: true,
                     configurable: true
                 });
@@ -746,11 +752,11 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         const finalOptions = clone(pubOptions);
         if (!finalOptions.signer) throw Error("User did not provide a signer to create a local publication");
         const normalizedAuthor = normalizeCreatePublicationAuthor(finalOptions.author);
-        // Communities reject an author.name with an uppercase letter, the same rule as a community name. Fail here,
-        // before signing, rather than at the community after the challenge exchange. Issue #447.
+        // Communities reject an author.name that is not in normalized form, the same rule as a community name. Fail
+        // here, before signing, rather than at the community after the challenge exchange. Issues #447, #673.
         const authorName = getAuthorNameFromWire(normalizedAuthor);
-        if (authorName && doesDomainAddressHaveCapitalLetter(authorName))
-            throw new PKCError("ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER", { authorName });
+        const authorNameProblem = authorName && findNameNormalizationProblem({ name: authorName, nameResolvers: this.nameResolvers });
+        if (authorNameProblem) throw new PKCError("ERR_AUTHOR_NAME_NOT_NORMALIZED", { authorName, ...authorNameProblem });
         let cleanedAuthor = cleanWireAuthor(normalizedAuthor);
         // Strip empty objects from author — empty {} should not be signed
         if (cleanedAuthor) {
@@ -1088,8 +1094,9 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             ((parsedOptions as Record<string, unknown>).name as string | undefined) ||
             ((parsedOptions as Record<string, unknown>).publicKey as string | undefined);
 
-        if (effectiveAddress && doesDomainAddressHaveCapitalLetter(effectiveAddress))
-            throw new PKCError("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER", { ...parsedOptions });
+        const communityNameProblem =
+            effectiveAddress && findNameNormalizationProblem({ name: effectiveAddress, nameResolvers: this.nameResolvers });
+        if (communityNameProblem) throw new PKCError("ERR_COMMUNITY_NAME_NOT_NORMALIZED", { ...parsedOptions, ...communityNameProblem });
 
         // Creating a community when we're connected to RPC will be handled in pkc-with-rpc-client
         // Code below is for NodeJS and browser using IPFS-P2P/gateway

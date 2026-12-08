@@ -4,7 +4,8 @@ import path from "node:path";
 import { clone, isEmpty, keys, omit, omitBy, pick } from "remeda";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { sha256 } from "js-sha256";
-import { doesDomainAddressHaveCapitalLetter, isStringDomain } from "../../../../util.js";
+import { isStringDomain } from "../../../../util.js";
+import { findNameNormalizationProblem } from "../../../../name-normalization.js";
 import { PKCError } from "../../../../pkc-error.js";
 import { parseCommunityEditOptionsSchemaWithPKCErrorIfItFails } from "../../../../schema/schema-util.js";
 import { findStartedCommunity, trackStartedCommunity } from "../../../../pkc/tracked-instance-registry-util.js";
@@ -48,11 +49,11 @@ export async function parseRolesToEdit(
 ): Promise<NonNullable<InternalCommunityRecordAfterFirstUpdateType["roles"]>> {
     for (const [roleAddress, roleValue] of Object.entries(newRawRoles)) {
         if (roleValue === undefined || roleValue === null) continue; // skip removals
-        // A role is matched to an author by the exact name the author published, and a published name is never
-        // spelled with an uppercase letter (ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER), so this entry could not match
-        // anybody. Before the resolve, which costs a network round trip. Issue #636.
-        if (isStringDomain(roleAddress) && doesDomainAddressHaveCapitalLetter(roleAddress))
-            throw new PKCError("ERR_ROLE_ADDRESS_NAME_HAS_CAPITAL_LETTER", { roleAddress });
+        // A role is matched to an author by the exact name the author published, and a published name is only
+        // accepted in normalized form (ERR_AUTHOR_NAME_NOT_NORMALIZED), so this entry could not match anybody.
+        // Before the resolve, which costs a network round trip. Issues #636, #673.
+        const roleNameProblem = findNameNormalizationProblem({ name: roleAddress, nameResolvers: community._pkc.nameResolvers });
+        if (roleNameProblem) throw new PKCError("ERR_ROLE_ADDRESS_NAME_NOT_NORMALIZED", { roleAddress, ...roleNameProblem });
         // Use community._clientsManager (not community._pkc) so nameResolver state changes emit on the community's clients
         if (isStringDomain(roleAddress)) {
             let resolved: string | null;
@@ -78,29 +79,36 @@ export async function parseRolesToEdit(
 }
 
 // The author names an owner types into challenge settings: `exclude[].names`, and the `addresses` option of the
-// built-in whitelist and blacklist. They are matched to an author by the exact name the author published, which never
-// has an uppercase letter, so an entry spelled with one matches nobody: a blacklist entry `Spammer.bso` would let
-// `spammer.bso` through without a word. Checked here, when the owner saves the settings, and not in the challenges'
+// built-in whitelist and blacklist. They are matched to an author by the exact name the author published, which is
+// only accepted in normalized form, so an entry in any other spelling matches nobody: a blacklist entry `Spammer.bso`
+// would let `spammer.bso` through without a word. Checked here, when the owner saves the settings, and not in the challenges'
 // validateChallengeSettings hooks: those also run when a community starts, and settings stored before this rule must
-// not stop a community from starting. Issue #636.
+// not stop a community from starting. Issues #636, #673.
 const CHALLENGES_WITH_ADDRESS_LIST = ["whitelist", "blacklist"];
-function throwIfChallengeSettingsListANameWithCapitalLetter(
+function throwIfChallengeSettingsListANameThatIsNotNormalized(
+    community: LocalCommunity,
     challengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
 ): void {
+    const nameResolvers = community._pkc.nameResolvers;
     for (const [challengeIndex, setting] of challengeSettings.entries()) {
         for (const [excludeIndex, exclude] of (setting.exclude ?? []).entries())
-            for (const name of exclude.names ?? [])
-                if (doesDomainAddressHaveCapitalLetter(name))
-                    throw new PKCError("ERR_CHALLENGE_EXCLUDE_NAME_HAS_CAPITAL_LETTER", { name, challengeIndex, excludeIndex });
+            for (const name of exclude.names ?? []) {
+                const problem = findNameNormalizationProblem({ name, nameResolvers });
+                if (problem)
+                    throw new PKCError("ERR_CHALLENGE_EXCLUDE_NAME_NOT_NORMALIZED", { name, challengeIndex, excludeIndex, ...problem });
+            }
         const addresses = setting.name && CHALLENGES_WITH_ADDRESS_LIST.includes(setting.name) ? setting.options?.addresses : undefined;
         if (typeof addresses !== "string") continue;
-        for (const address of addresses.split(",").map((entry) => entry.trim()))
-            if (isStringDomain(address) && doesDomainAddressHaveCapitalLetter(address))
-                throw new PKCError("ERR_CHALLENGE_ADDRESS_LIST_NAME_HAS_CAPITAL_LETTER", {
+        for (const address of addresses.split(",").map((entry) => entry.trim())) {
+            const problem = findNameNormalizationProblem({ name: address, nameResolvers });
+            if (problem)
+                throw new PKCError("ERR_CHALLENGE_ADDRESS_LIST_NAME_NOT_NORMALIZED", {
                     address,
                     challengeIndex,
-                    challengeName: setting.name
+                    challengeName: setting.name,
+                    ...problem
                 });
+        }
     }
 }
 
@@ -147,7 +155,7 @@ export async function parseChallengesToEdit(
     community: LocalCommunity,
     newChallengeSettings: NonNullable<NonNullable<CommunityEditOptions["settings"]>["challenges"]>
 ): Promise<NonNullable<Pick<InternalCommunityRecordAfterFirstUpdateType, "challenges" | "_usingDefaultChallenge">>> {
-    throwIfChallengeSettingsListANameWithCapitalLetter(newChallengeSettings);
+    throwIfChallengeSettingsListANameThatIsNotNormalized(community, newChallengeSettings);
     return {
         challenges: await Promise.all(
             newChallengeSettings.map(
@@ -215,8 +223,8 @@ export async function validateNewAddressBeforeEditing(community: LocalCommunity,
             currentCommunityAddress: community.address,
             communityPublicKey: communityIdentityPublicKey(community)
         });
-    if (doesDomainAddressHaveCapitalLetter(newAddress))
-        throw new PKCError("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER", { communityAddress: newAddress });
+    const nameProblem = findNameNormalizationProblem({ name: newAddress, nameResolvers: community._pkc.nameResolvers });
+    if (nameProblem) throw new PKCError("ERR_COMMUNITY_NAME_NOT_NORMALIZED", { communityAddress: newAddress, ...nameProblem });
     // Check if any other community already has the new address as its name or its key. This
     // community's own entry is skipped by its key, which unlike its address does not change with the edit. Not
     // community.publicKey: that is undefined on a domain-addressed community that has not published a record yet

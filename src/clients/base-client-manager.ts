@@ -45,6 +45,7 @@ import { InflightResourceTypes } from "../util/inflight-fetch-manager.js";
 import { NameResolutionCache } from "./name-resolution-cache.js";
 import { invalidateSharedPubsubTopicList, noteSubscribedPubsubTopic, noteUnsubscribedPubsubTopic } from "./shared-pubsub-topic-list.js";
 import type { NameResolveCacheOptions } from "../schema.js";
+import { isNameNormalizedForResolver } from "../name-normalization.js";
 
 export type LoadType = "community" | "comment-update" | "comment" | "page-ipfs" | "generic-ipfs";
 
@@ -1207,6 +1208,15 @@ export class BaseClientsManager {
         for (const nameResolver of nameResolvers) {
             if (!nameResolver.canResolve({ name })) continue;
             anyResolverCanHandle = true;
+
+            // A resolver answers for the normalized spelling of a name only, and throws when asked for any other
+            // (asking would also be pointless: names are compared as exact strings, so the record of the
+            // normalized name is not this name's record). That is a definitive "no record", not a failure to
+            // retry, and this is the one place every resolve goes through. Issue #673.
+            if (!isNameNormalizedForResolver({ name, nameResolver })) {
+                anyResolverAnswered = true;
+                continue;
+            }
 
             // Persistent cache lookup (skipped when cache.maxAge === 0; obeys cache.maxAge threshold)
             const cached = await persistentCache.get({

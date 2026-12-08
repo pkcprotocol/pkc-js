@@ -153,12 +153,17 @@ function resolveSelfResolvingMockName(name: string): string | undefined {
     }
 }
 
+// The `normalize` of the mock resolvers: the two ENSIP-15 mappings the tests use, which is what bso-resolver applies to
+// a .bso name. Every script is lowercased and the soft hyphen (U+00AD) is dropped. Issue #673.
+export const mockNormalizeName: NameResolver["normalize"] = ({ name }) => name.replace(/\u00AD/g, "").toLowerCase();
+
 export function createMockNameResolver({
     records,
     includeDefaultRecords = false,
     key = `mock-resolver-${uuidv4()}`,
     provider = "mock",
     canResolve,
+    normalize,
     resolveFunction
 }: {
     records?: MockResolverRecords;
@@ -166,11 +171,13 @@ export function createMockNameResolver({
     key?: string;
     provider?: string;
     canResolve?: NameResolver["canResolve"];
+    normalize?: NameResolver["normalize"];
     resolveFunction?: NameResolver["resolve"];
 } = {}): NameResolver {
     return {
         key,
         canResolve: canResolve || (() => true),
+        normalize: normalize || mockNormalizeName,
         resolve:
             resolveFunction ||
             (async ({ name }) => {

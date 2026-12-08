@@ -343,11 +343,6 @@ export function getErrorCodeFromMessage(message: string): keyof typeof messages 
     throw Error(`No error code was found for message (${message})`);
 }
 
-export function doesDomainAddressHaveCapitalLetter(domainAddress: string) {
-    if (!domainAddress.includes(".")) return false;
-    return /[A-Z]/.test(domainAddress); // Regex test for capital letters in English only
-}
-
 export function getPostUpdateTimestampRange(postUpdates: CommunityIpfsType["postUpdates"], postTimestamp: number) {
     if (!postUpdates) throw Error("community has no post updates");
     if (!postTimestamp) throw Error("post has no timestamp");

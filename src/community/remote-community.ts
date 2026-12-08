@@ -1,6 +1,5 @@
 import {
     createAbortError,
-    doesDomainAddressHaveCapitalLetter,
     hideClassPrivateProps,
     ipnsNameToIpnsOverPubsubTopic,
     isIpns,
@@ -50,6 +49,7 @@ import {
     untrackUpdatingCommunity
 } from "../pkc/tracked-instance-registry-util.js";
 import { findCommunityRecordNameMismatch, getCommunityNameFromWire } from "./community-wire.js";
+import { findNameNormalizationProblem } from "../name-normalization.js";
 
 export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Omit<Partial<CommunityIpfsType>, "posts"> {
     // public
@@ -512,8 +512,8 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     setAddress(newAddress: string) {
         // check if domain or ipns
         // else, throw an error
-        if (doesDomainAddressHaveCapitalLetter(newAddress))
-            throw new PKCError("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER", { communityAddress: newAddress });
+        const nameProblem = findNameNormalizationProblem({ name: newAddress, nameResolvers: this._pkc.nameResolvers });
+        if (nameProblem) throw new PKCError("ERR_COMMUNITY_NAME_NOT_NORMALIZED", { communityAddress: newAddress, ...nameProblem });
         const isDomain = newAddress.includes(".");
         if (!isDomain && !isIpns(newAddress))
             throw new PKCError("ERR_INVALID_COMMUNITY_ADDRESS_SCHEMA", { communityAddress: newAddress, isDomain, isIpns: false });

@@ -5,7 +5,8 @@ import {
     mockRemotePKC,
     mockPKCNoDataPathWithOnlyKuboClient,
     resolveWhenConditionIsTrue,
-    mockRpcRemotePKC
+    mockRpcRemotePKC,
+    mockNormalizeName
 } from "../../../dist/node/test/test-util.js";
 import { itIfRpc, describeIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -197,6 +198,7 @@ describe("PKC options", async () => {
         const mockResolver = {
             key: "test-resolver",
             resolve: async (): Promise<{ publicKey: string; [key: string]: string } | undefined> => undefined,
+            normalize: mockNormalizeName,
             canResolve: (): boolean => true,
             provider: "test-provider"
         };
@@ -310,6 +312,7 @@ describe(`pkc.destroy`, async () => {
         const mockResolver = {
             key: "test-resolver",
             resolve: async (): Promise<{ publicKey: string; [key: string]: string } | undefined> => undefined,
+            normalize: mockNormalizeName,
             canResolve: (): boolean => true,
             provider: "test-provider",
             destroy: async () => {

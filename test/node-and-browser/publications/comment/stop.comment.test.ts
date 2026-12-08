@@ -6,7 +6,8 @@ import {
     mockPKCNoDataPathWithOnlyKuboClient,
     publishRandomPost,
     resolveWhenConditionIsTrue,
-    getAvailablePKCConfigsToTestAgainst
+    getAvailablePKCConfigsToTestAgainst,
+    mockNormalizeName
 } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { sha256 } from "js-sha256";
@@ -56,6 +57,7 @@ function createBlockedNameResolver(key: string, onlyForName?: string) {
         getReceivedSignal: (callIndex = receivedCalls.length - 1) => receivedCalls[callIndex]?.signal,
         resolver: {
             key,
+            normalize: mockNormalizeName,
             canResolve: ({ name }: { name: string }) => (onlyForName ? name === onlyForName : true),
             provider: `${key}-provider`,
             resolve: async ({ name, abortSignal }: { name: string; abortSignal?: AbortSignal }) => {
