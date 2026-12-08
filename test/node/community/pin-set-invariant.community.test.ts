@@ -110,7 +110,10 @@ async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address:
     let leftInTable: { cid: string; unpinAfter: number | null }[];
     try {
         named = cidsTheDatabaseNames(db);
-        leftInTable = unreferencedPinsLeftInDatabase(db);
+        // A row waiting for the next publish is a page the record readers have still names: tracked, and to stay pinned
+        const awaitingPublish = unreferencedPinsLeftInDatabase(db).filter((row) => row.unpinAfter === Number.MAX_SAFE_INTEGER);
+        for (const row of awaitingPublish) named.add(row.cid);
+        leftInTable = unreferencedPinsLeftInDatabase(db).filter((row) => row.unpinAfter !== Number.MAX_SAFE_INTEGER);
     } finally {
         db.close();
     }
@@ -417,6 +420,45 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         }
     });
 
+    // A migration rebuilds every CommentUpdate row, so the rows stop naming the reply pages the published record
+    // names. stop() unpins what is waiting without the grace period, but those were never superseded for readers.
+    it("keeps the pages of the published record pinned when the community stops after a migration and before it publishes", async () => {
+        const beforeMigration = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(beforeMigration, pkc);
+        await beforeMigration.stop();
+        const db = new Database(path.join(pkc.dataPath!, "communities", beforeMigration.address));
+        const replies = (db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(post.cid) as { replies: string }).replies;
+        const pagesOfPublishedRecord = Object.values(JSON.parse(replies) as Record<string, { allPageCids?: string[] }>).flatMap(
+            (sort) => sort.allPageCids ?? []
+        );
+        db.pragma(`user_version = ${env.DB_VERSION - 1}`);
+        db.close();
+        expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
+
+        const client = kuboClientOf(pkc);
+        const namePublish = client.name.publish;
+        let failedPublishes = 0;
+        client.name.publish = (async () => {
+            failedPublishes++;
+            throw Error("pin-set invariant test: the IPNS publish fails");
+        }) as typeof client.name.publish;
+        try {
+            await nextSecond();
+            const afterMigration = (await pkc.createCommunity({ address: beforeMigration.address })) as LocalCommunity;
+            forceEveryPageIntoItsOwnBlock(afterMigration);
+            afterMigration.on("error", () => {});
+            await afterMigration.start();
+            await vi.waitFor(() => expect(failedPublishes).to.be.at.least(1), { timeout: 60_000, interval: 100 });
+            await afterMigration.stop();
+        } finally {
+            client.name.publish = namePublish;
+        }
+
+        const notPinned: string[] = [];
+        for (const cid of pagesOfPublishedRecord) if (!(await isPinned(client, cid))) notPinned.push(cid);
+        expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
+    });
+
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
         const firstRun = await startCommunityWithPagesInBlocks(pkc);
         const { post } = await publishPostWithReply(firstRun, pkc);
@@ -459,7 +501,10 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
 
         const client = kuboClientOf(pkc);
         const stillPinned: string[] = [];
-        for (const [cid, content] of pinned) if (await isPinned(client, cid)) stillPinned.push(`${cid} ${content}`);
+        // the all-zero stats block of a new community is the same block for every community on the node (see
+        // findLeakedPins), so another suite can be holding it
+        for (const [cid, content] of pinned)
+            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
         expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
 });

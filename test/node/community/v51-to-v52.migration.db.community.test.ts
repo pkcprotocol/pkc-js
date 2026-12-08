@@ -401,6 +401,15 @@ describeSkipIfRpc("v51 -> v52 DB migration, the cases a small database does not 
         expect(handler.queryCidsQueuedForUnpin(Date.now())).to.deep.equal(["QmV52QueuedWithoutAMigration"]);
         expect(handler.queuePinsLeftUnreferenced()).to.equal(0);
     });
+
+    // delete() of a community that was never started after the upgrade: the cids its stored state still had waiting
+    // to be unpinned are in that state only, and delete() unpins through the queue
+    it("takes in the cids waiting in the stored state of a database that was never migrated to v52", async () => {
+        const handler = await createV51Database({ state: { _cidsToUnPin: ["QmV52WaitingInAnUnmigratedState"] }, repliesByCid: {} });
+        opened.push(handler);
+        handler.queueCidsForUnpin(["QmV52UpdateCid"], 0); // what delete() queues first: the cids of its record
+        expect(handler.queryCidsQueuedForUnpin()).to.include("QmV52WaitingInAnUnmigratedState");
+    });
 });
 
 // The rules of the table, on a database at the current version. Uses DbHandler directly (Node-only), so it cannot
