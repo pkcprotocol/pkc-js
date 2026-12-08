@@ -1,0 +1,20 @@
+# Security updates only. Version updates stay off (open-pull-requests-limit: 0);
+# every security fix found in one run lands in a single grouped PR instead of one
+# PR per package, so CI runs once. Requires "Dependabot security updates" to be
+# enabled in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: "fix"
+      prefix-development: "chore"
+      include: "scope"
+    groups:
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
