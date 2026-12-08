@@ -248,7 +248,7 @@ describeSkipIfRpc("v40 → v41 DB migration (crosspost column on comments)", fun
         ).run(
             "QmLegacyPost",
             "12D3KooWLegacy",
-            JSON.stringify({ address: "12D3KooWLegacy" }),
+            JSON.stringify({ displayName: "12D3KooWLegacy" }),
             "QmLegacyPost",
             COMMUNITY_ADDRESS,
             "pre-v41 content",
@@ -324,7 +324,7 @@ describeSkipIfRpc("v40 → v41 DB migration (crosspost column on comments)", fun
             .run(
                 "QmNewCrosspost",
                 "12D3KooWNew",
-                JSON.stringify({ address: "12D3KooWNew" }),
+                JSON.stringify({ displayName: "12D3KooWNew" }),
                 "QmNewCrosspost",
                 COMMUNITY_ADDRESS,
                 "post-migration crosspost",

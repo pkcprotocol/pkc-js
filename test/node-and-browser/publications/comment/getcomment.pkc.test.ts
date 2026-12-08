@@ -10,7 +10,7 @@ import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { describe, it, beforeAll, afterAll, vi, expect } from "vitest";
 import { CID } from "kubo-rpc-client";
 import validCommentFixture from "../../../fixtures/signatures/comment/commentUpdate/valid_comment_ipfs.json" with { type: "json" };
-import validCommentAuthorAddressDomainFixture from "../../../fixtures/signatures/comment/valid_comment_author_address_as_domain.json" with { type: "json" };
+import validCommentAuthorNameDomainFixture from "../../../fixtures/signatures/comment/valid_comment_author_name_as_domain.json" with { type: "json" };
 import { messages } from "../../../../dist/node/errors.js";
 import { getPKCAddressFromPublicKeySync } from "../../../../dist/node/signer/util.js";
 import { _signJson, cleanUpBeforePublishing } from "../../../../dist/node/signer/signatures.js";
@@ -20,7 +20,6 @@ import type { PKCError } from "../../../../dist/node/pkc-error.js";
 
 // Helper type for accessing internal methods on Comment
 type CommentWithInternals = { updateOnce: () => Promise<void>; _setUpdatingState: () => Promise<void> };
-type LegacyRawAuthor = { address?: string; name?: string; publicKey?: string };
 
 // comment.crosspost is a runtime copy of the signed chain, and the one runtime field written onto it
 // is each level's author.nameResolved once the name cache holds a verdict for that author (see
@@ -173,46 +172,84 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
                 );
         });
 
-        it("loads a legacy comment fixture with base58 wire author.address and computes runtime author.publicKey", async () => {
-            // Use a byte-distinct payload so this test does not warm caches for later tests that reuse the raw fixture CID.
-            const legacyCommentCid = await addStringToIpfs(JSON.stringify(validCommentFixture, null, 2));
-            const loadedComment = await pkc.getComment({ cid: legacyCommentCid });
-            const expectedPublicKey = getPKCAddressFromPublicKeySync(validCommentFixture.signature.publicKey);
-
-            expect(loadedComment.author.publicKey).to.equal(expectedPublicKey);
-            expect(loadedComment.author.name).to.be.undefined;
-            expect(loadedComment.author.address).to.equal(expectedPublicKey);
-
-            const rawAuthor = loadedComment.raw.comment.author as LegacyRawAuthor;
-            expect(rawAuthor.address).to.equal(validCommentFixture.author.address);
-            expect(rawAuthor.name).to.be.undefined;
-            expect(rawAuthor.publicKey).to.be.undefined;
+        // Records in the format from before the community rename are invalid, with no special case (issue #669)
+        const signCommentIpfsVerbatim = async (commentIpfs: Record<string, unknown>) => {
+            const log = Logger({ namespace: "pkc-js:test:getcomment:pre-rename-format" });
+            const signature = await _signJson(Object.keys(commentIpfs), cleanUpBeforePublishing(commentIpfs), signers[7], log);
+            return addStringToIpfs(JSON.stringify({ ...commentIpfs, signature }));
+        };
+        const currentFormatCommentIpfs = () => ({
+            content: `Pre-rename format ${Date.now()} ${Math.random()}`,
+            title: "Pre-rename format title",
+            author: { displayName: "Test Author" },
+            communityPublicKey: communitySigner.address,
+            protocolVersion: "1.0.0",
+            timestamp: Math.floor(Date.now() / 1000),
+            depth: 0
         });
 
-        it("loads a legacy comment fixture with domain wire author.address and computes runtime author.name", async () => {
-            const legacyCommentCid = await addStringToIpfs(JSON.stringify(validCommentAuthorAddressDomainFixture));
-            const loadedComment = await pkc.getComment({ cid: legacyCommentCid });
-            const expectedPublicKey = getPKCAddressFromPublicKeySync(validCommentAuthorAddressDomainFixture.signature.publicKey);
+        it("rejects a CommentIpfs whose signed author carries address", async () => {
+            const cid = await signCommentIpfsVerbatim({
+                ...currentFormatCommentIpfs(),
+                author: { address: signers[7].address, displayName: "Test Author" }
+            });
+            try {
+                await pkc.getComment({ cid });
+                expect.fail("should not succeed");
+            } catch (e) {
+                const error = e as PKCError;
+                expect(error.code).to.equal("ERR_COMMENT_IPFS_SIGNATURE_IS_INVALID");
+                expect(error.details.commentIpfsValidation.reason).to.equal(messages.ERR_COMMENT_IPFS_AUTHOR_INCLUDES_RESERVED_FIELD);
+            }
+        });
+
+        it("rejects a CommentIpfs signed with subplebbitAddress next to communityPublicKey", async () => {
+            const cid = await signCommentIpfsVerbatim({ ...currentFormatCommentIpfs(), subplebbitAddress: communitySigner.address });
+            try {
+                await pkc.getComment({ cid });
+                expect.fail("should not succeed");
+            } catch (e) {
+                const error = e as PKCError;
+                expect(error.code).to.equal("ERR_COMMENT_IPFS_SIGNATURE_IS_INVALID");
+                expect(error.details.commentIpfsValidation.reason).to.equal(messages.ERR_COMMENT_IPFS_RECORD_INCLUDES_RESERVED_FIELD);
+            }
+        });
+
+        it("rejects a CommentIpfs signed with subplebbitAddress and no communityPublicKey", async () => {
+            const { communityPublicKey, ...withoutKey } = currentFormatCommentIpfs();
+            const cid = await signCommentIpfsVerbatim({ ...withoutKey, subplebbitAddress: communityPublicKey });
+            try {
+                await pkc.getComment({ cid });
+                expect.fail("should not succeed");
+            } catch (e) {
+                expect((e as PKCError).code).to.equal("ERR_INVALID_COMMENT_IPFS_SCHEMA");
+            }
+        });
+
+        it("loads a comment whose author is named by a domain and computes the runtime author fields", async () => {
+            const commentCid = await addStringToIpfs(JSON.stringify(validCommentAuthorNameDomainFixture));
+            const loadedComment = await pkc.getComment({ cid: commentCid });
+            const expectedPublicKey = getPKCAddressFromPublicKeySync(validCommentAuthorNameDomainFixture.signature.publicKey);
 
             expect(loadedComment.author.publicKey).to.equal(expectedPublicKey);
-            expect(loadedComment.author.name).to.equal("plebbit.eth");
-            expect(loadedComment.author.address).to.equal("plebbit.eth");
+            expect(loadedComment.author.name).to.equal("plebbit.bso");
+            expect(loadedComment.author.address).to.equal("plebbit.bso");
 
-            const rawAuthor = loadedComment.raw.comment.author as LegacyRawAuthor;
-            expect(rawAuthor.address).to.equal("plebbit.eth");
-            expect(rawAuthor.name).to.be.undefined;
+            const rawAuthor = loadedComment.raw.comment.author as Record<string, unknown>;
+            expect(rawAuthor.name).to.equal("plebbit.bso");
+            expect(rawAuthor.address).to.be.undefined;
             expect(rawAuthor.publicKey).to.be.undefined;
         });
 
         it("loads a new-format CommentIpfs (no wire author.address) and derives author.publicKey and author.address from signature", async () => {
             const signer = signers[7];
             const log = Logger({ namespace: "pkc-js:test:getcomment:new-format-derivation" });
-            const signedPropertyNames = ["content", "title", "author", "subplebbitAddress", "protocolVersion", "timestamp", "depth"];
+            const signedPropertyNames = ["content", "title", "author", "communityPublicKey", "protocolVersion", "timestamp", "depth"];
             const commentIpfs = {
                 content: `New format no author.address ${Date.now()}`,
                 title: `New format title ${Date.now()}`,
                 author: { displayName: "Test Author" },
-                subplebbitAddress: communitySigner.address,
+                communityPublicKey: communitySigner.address,
                 protocolVersion: "1.0.0",
                 timestamp: Math.floor(Date.now() / 1000),
                 depth: 0
@@ -232,12 +269,12 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
         it("loads a new-format CommentIpfs with domain author.name and derives author.publicKey from signature", async () => {
             const signer = signers[7];
             const log = Logger({ namespace: "pkc-js:test:getcomment:new-format-domain" });
-            const signedPropertyNames = ["content", "title", "author", "subplebbitAddress", "protocolVersion", "timestamp", "depth"];
+            const signedPropertyNames = ["content", "title", "author", "communityPublicKey", "protocolVersion", "timestamp", "depth"];
             const commentIpfs = {
                 content: `New format domain author ${Date.now()}`,
                 title: `New format domain title ${Date.now()}`,
                 author: { name: "plebbit.bso", displayName: "Domain Author" },
-                subplebbitAddress: communitySigner.address,
+                communityPublicKey: communitySigner.address,
                 protocolVersion: "1.0.0",
                 timestamp: Math.floor(Date.now() / 1000),
                 depth: 0
@@ -348,7 +385,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             // The caller passes the old communityPublicKey, but the CommentIpfs has the real (new) key.
             // getComment should load the record and use the community fields from the CommentIpfs.
             const commentIpfsCid = await addStringToIpfs(JSON.stringify(validCommentFixture));
-            const realCommunityAddress = validCommentFixture.subplebbitAddress; // the actual community key in the record
+            const realCommunityAddress = validCommentFixture.communityPublicKey; // the actual community key in the record
             const oldKey = signers[6].address; // differs from the real key
             expect(oldKey).to.not.equal(realCommunityAddress);
 

@@ -3,7 +3,6 @@ import {
     validCommentIpfsFixture,
     DUMMY_CID,
     buildNewFormatCommentIpfs,
-    buildOldFormatCommentIpfs,
     buildNewFormatCommentPubsubMessage,
     expectDeferredUnsignedLocalPublication,
     expectEagerSignedLocalPublication
@@ -227,23 +226,14 @@ describe("Comment - community fields", () => {
             expect(comment.communityName).to.be.undefined;
         });
 
-        it("backward compat: old communityAddress (domain) sets communityName, communityPublicKey undefined", async () => {
-            const commentIpfs = await buildOldFormatCommentIpfs({
-                subplebbitAddress: "test.eth",
-                signer: signers[0]
+        // `subplebbitAddress` named the community before the rename. It is refused as an input, by name (issue #669)
+        it("throws when the options carry subplebbitAddress, and names the fields to use", async () => {
+            await expect(
+                pkc.createComment({ ...validCommentIpfsFixture, subplebbitAddress: signers[0].address, cid: DUMMY_CID } as any)
+            ).rejects.toMatchObject({
+                code: "ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS",
+                details: { useInstead: ["communityAddress", "communityPublicKey", "communityName"] }
             });
-
-            const comment = await pkc.createComment({ ...commentIpfs, cid: DUMMY_CID } as any);
-            expect(comment.communityAddress).to.equal("test.eth");
-            expect(comment.communityName).to.equal("test.eth");
-            expect(comment.communityPublicKey).to.be.undefined;
-        });
-
-        it("backward compat: old communityAddress (IPNS key) sets communityPublicKey, communityName undefined", async () => {
-            const comment = await pkc.createComment({ ...validCommentIpfsFixture, cid: DUMMY_CID } as any);
-            expect(comment.communityAddress).to.equal(signers[0].address);
-            expect(comment.communityPublicKey).to.equal(signers[0].address);
-            expect(comment.communityName).to.be.undefined;
         });
     });
 

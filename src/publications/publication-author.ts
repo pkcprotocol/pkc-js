@@ -20,6 +20,8 @@ export function cleanWireAuthor(author?: LooseAuthor): AuthorPubsubType | undefi
     return wireAuthor as AuthorPubsubType;
 }
 
+// An input convenience of the create functions, not a wire format: a caller may name the author through a domain
+// `author.address`, which is signed as `author.name`. No signed record carries `author.address`
 export function normalizeCreatePublicationAuthor(author?: LooseAuthor): LooseAuthor | undefined {
     if (!author) return undefined;
     if (typeof author.name === "string") return author;
@@ -32,16 +34,11 @@ export function normalizeCreatePublicationAuthor(author?: LooseAuthor): LooseAut
 }
 
 export function getAuthorNameFromWire(author?: LooseAuthor): string | undefined {
-    const wireAuthor = omitRuntimeAuthorFields(author);
-    if (typeof wireAuthor.name === "string") return wireAuthor.name;
-    if (typeof author?.address === "string" && isStringDomain(author.address)) return author.address;
-    return undefined;
+    return typeof author?.name === "string" ? author.name : undefined;
 }
 
-export function getAuthorNameFromRuntime(author?: Pick<RuntimeAuthorType, "name" | "address"> | undefined): string | undefined {
-    if (typeof author?.name === "string") return author.name;
-    if (typeof author?.address === "string" && isStringDomain(author.address)) return author.address;
-    return undefined;
+export function getAuthorNameFromRuntime(author?: Pick<RuntimeAuthorType, "name"> | undefined): string | undefined {
+    return typeof author?.name === "string" ? author.name : undefined;
 }
 
 export function buildRuntimeAuthor({

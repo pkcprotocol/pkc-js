@@ -2,7 +2,6 @@ import { beforeAll, afterAll, expect } from "vitest";
 import signers from "../../fixtures/signers.js";
 import { getAvailablePKCConfigsToTestAgainst } from "../../../dist/node/test/test-util.js";
 import { clone } from "remeda";
-import validCommunityFixture from "../../fixtures/signatures/community/valid_community_ipfs.json" with { type: "json" };
 import newFormatFixture from "../../fixtures/signatures/community/valid_community_ipfs_new_format.json" with { type: "json" };
 import newFormatWithNameFixture from "../../fixtures/signatures/community/valid_community_ipfs_new_format_with_name.json" with { type: "json" };
 import { parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails } from "../../../dist/node/schema/schema-util.js";
@@ -31,7 +30,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
         it(`address stays immutable when loading new-format record with name`, async () => {
             const community = await pkc.createCommunity({ address: signers[0].address });
             community.initCommunityIpfsPropsNoMerge(clone(newFormatWithNameFixture) as CommunityIpfsType);
-            expect(community.name).to.equal("test-sub.eth");
+            expect(community.name).to.equal("test-sub.bso");
             expect(community.address).to.equal(signers[0].address); // address is immutable
         });
 
@@ -39,13 +38,6 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             const community = await pkc.createCommunity({ address: signers[0].address });
             community.initCommunityIpfsPropsNoMerge(clone(newFormatFixture) as CommunityIpfsType);
             // No name, so address should be the IPNS key derived from signature.publicKey
-            expect(community.address).to.equal(signers[0].address);
-        });
-
-        it(`address is computed correctly when loading old-format record with IPNS address`, async () => {
-            const community = await pkc.createCommunity({ address: signers[0].address });
-            // Old fixture has address = signers[0].address (IPNS key)
-            community.initCommunityIpfsPropsNoMerge(clone(validCommunityFixture) as CommunityIpfsType);
             expect(community.address).to.equal(signers[0].address);
         });
 
@@ -90,11 +82,9 @@ describe.concurrent("Wire format migration — helper functions", async () => {
         expect(getCommunityNameFromWire({ name: "memes.eth" })).to.equal("memes.eth");
     });
 
-    it(`getCommunityNameFromWire falls back to address if it's a domain (old format)`, () => {
-        expect(getCommunityNameFromWire({ address: "memes.eth" })).to.equal("memes.eth");
-    });
-
-    it(`getCommunityNameFromWire returns undefined for IPNS address (old format)`, () => {
+    // A record names itself with `name` only (issue #669): `address` is a runtime field and is never read as the name
+    it(`getCommunityNameFromWire does not read address as the name`, () => {
+        expect(getCommunityNameFromWire({ address: "memes.bso" })).to.be.undefined;
         expect(getCommunityNameFromWire({ address: signers[0].address })).to.be.undefined;
     });
 
@@ -178,14 +168,6 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
 });
 
 describe.concurrent("Wire format migration — backward compat parsing", async () => {
-    it(`parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails accepts old record with address`, () => {
-        const result = parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails(clone(validCommunityFixture) as CommunityIpfsType);
-        // Old record with address should parse successfully
-        expect(result).to.have.property("signature");
-        // Address is preserved as a passthrough field
-        expect((result as Record<string, unknown>).address).to.equal(signers[0].address);
-    });
-
     it(`parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails accepts new record without address`, () => {
         const result = parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails(clone(newFormatFixture) as CommunityIpfsType);
         expect(result).to.have.property("signature");
@@ -195,7 +177,7 @@ describe.concurrent("Wire format migration — backward compat parsing", async (
     it(`parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails accepts new record with name`, () => {
         const result = parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails(clone(newFormatWithNameFixture) as CommunityIpfsType);
         expect(result).to.have.property("signature");
-        expect(result.name).to.equal("test-sub.eth");
+        expect(result.name).to.equal("test-sub.bso");
     });
 
     it(`parseCommunityIpfsSchemaPassthroughWithPKCErrorIfItFails accepts a record without statsCid`, () => {

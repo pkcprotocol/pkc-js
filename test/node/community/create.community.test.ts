@@ -237,12 +237,13 @@ describe(`pkc.createCommunity (local)`, async () => {
         await differentPKC.destroy();
     });
 
-    it(`Fail to create a community with ENS address has a capital letter`, async () => {
+    // Skipped under RPC: an RPC client holds no name resolvers, so it can not test the spelling of a name (issue #673)
+    itSkipIfRpc(`Fail to create a community with ENS address has a capital letter`, async () => {
         try {
             await pkc.createCommunity({ address: "testBso.bso" });
             expect.fail("Should have thrown");
         } catch (e) {
-            expect((e as { code: string }).code).to.equal("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER");
+            expect((e as { code: string }).code).to.equal("ERR_COMMUNITY_NAME_NOT_NORMALIZED");
         }
     });
 

@@ -89,7 +89,7 @@ export interface CommentIpfsWithCidPostCidDefined extends CommentIpfsWithCidDefi
 // community.posts.pages.hot.comments[0] will have this shape
 export interface CommentWithinRepliesPostsPageJson extends CommentIpfsWithCidPostCidDefined, Omit<CommentUpdateType, "replies"> {
     communityAddress: string;
-    communityPublicKey?: string;
+    communityPublicKey: string;
     communityName?: string;
     shortCid: string;
     shortCommunityAddress: string;
@@ -101,7 +101,7 @@ export interface CommentWithinRepliesPostsPageJson extends CommentIpfsWithCidPos
 
 export interface CommentWithinModQueuePageJson extends CommentIpfsWithCidPostCidDefined, CommentUpdateForChallengeVerification {
     communityAddress: string;
-    communityPublicKey?: string;
+    communityPublicKey: string;
     communityName?: string;
     shortCid: string;
     shortCommunityAddress: string;

@@ -178,7 +178,9 @@ const extraPropsGallerySignature = {
     signedPropertyNames: ["communityPublicKey", "author", "timestamp", "gallery"]
 };
 const extraPropsGallery = [{ url: "https://example.com/a.png", htmlTagName: "img" }];
-const author = { address: "12D3KooWAuthor" };
+// A signed author never carries `address` (a row that has one is in the pre-rename format, which v52 purges)
+const author = { displayName: "Author" };
+const authorSignerAddress = "12D3KooWAuthor";
 
 interface FakeCommunity {
     address: string;
@@ -252,7 +254,7 @@ describeSkipIfRpc("v44 → v45 DB migration (comments.gallery column)", function
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             LINK_POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             "https://example.com/cover.png",
             800,
@@ -277,7 +279,7 @@ describeSkipIfRpc("v44 → v45 DB migration (comments.gallery column)", function
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
             EXTRA_PROPS_GALLERY_POST_CID,
-            author.address,
+            authorSignerAddress,
             JSON.stringify(author),
             EXTRA_PROPS_GALLERY_POST_CID,
             COMMUNITY_ADDRESS,

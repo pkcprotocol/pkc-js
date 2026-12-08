@@ -55,10 +55,12 @@ const getRandomAddress = () => String(Math.random());
 
 // Issue #267: author identity is bound to signature.publicKey. Mock requests sign with a shared default signer and the
 // mock domains used by the whitelist/role configs below resolve to it.
+// They are .sol, not .bso: several configs below let any author named *.bso through (publication-match on author.name),
+// which would make a whitelist or role test pass whether or not the whitelist or the role decided it.
 const DEFAULT_SIGNER = signers[8];
 const DEFAULT_SIGNATURE = { publicKey: DEFAULT_SIGNER.publicKey };
-mockResolverRecords["whitelisted-author.bso"] = DEFAULT_SIGNER.address;
-mockResolverRecords["mod-author.bso"] = DEFAULT_SIGNER.address;
+mockResolverRecords["whitelisted-author.sol"] = DEFAULT_SIGNER.address;
+mockResolverRecords["mod-author.sol"] = DEFAULT_SIGNER.address;
 // the cascading suite signs with the comment fixture's key
 mockResolverRecords["whitelisted-user.bso"] = getPKCAddressFromPublicKeySync(validCommentIpfsFixture.signature.publicKey);
 
@@ -629,7 +631,7 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
                     // C1: whitelist — succeeds if author address is whitelisted
                     {
                         name: "whitelist",
-                        options: { addresses: "whitelisted-author.bso" },
+                        options: { addresses: "whitelisted-author.sol" },
                         exclude: [{ roles: ["moderator", "admin", "owner"] }, { challenges: [0] }, { challenges: [2] }]
                     },
                     // C2: spam-blocker — pending iframe
@@ -689,7 +691,7 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
         // C0 excluded (by C1), C2-C4 excluded, so getChallenge() should NOT fire
         const community = createCommunity() as unknown as LocalCommunity;
         const request = {
-            comment: { author: { address: "whitelisted-author.bso" }, signature: DEFAULT_SIGNATURE }
+            comment: { author: { name: "whitelisted-author.sol" }, signature: DEFAULT_SIGNATURE }
         } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
 
         const result = (await getPendingChallengesOrChallengeVerification({
@@ -754,7 +756,7 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
                     },
                     {
                         name: "whitelist",
-                        options: { addresses: "whitelisted-author.bso" },
+                        options: { addresses: "whitelisted-author.sol" },
                         exclude: [{ roles: ["moderator", "admin", "owner"] }, { challenges: [0] }, { challenges: [2] }]
                     },
                     {
@@ -1166,9 +1168,9 @@ describe.skip("cascading challenge fallthrough (whitelist → mintpass → spam-
         description: "Mock spam blocker challenge"
     });
 
-    const whitelistedAuthor = { address: "whitelisted-user.bso" };
-    const nftHolderAuthor = { address: "nft-holder.bso", wallets: { eth: { address: "0xabc", signature: "0x..." } } };
-    const regularAuthor = { address: `regular-user-${Math.random()}.bso` };
+    const whitelistedAuthor = { name: "whitelisted-user.bso" };
+    const nftHolderAuthor = { name: "nft-holder.bso", wallets: { eth: { address: "0xabc", signature: "0x..." } } };
+    const regularAuthor = { name: `regular-user-${Math.random()}.bso` };
 
     const createCascadingCommunity = () => {
         const pkc = {
@@ -1372,8 +1374,8 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     });
 
     type CommunityVariant = { spamBlocker: SpamBlockerMode; aiAllow?: boolean; aiReview?: boolean };
-    const MOD_ADDRESS = "mod-author.bso";
-    const WHITELISTED_ADDRESS = "whitelisted-author.bso";
+    const MOD_ADDRESS = "mod-author.sol";
+    const WHITELISTED_ADDRESS = "whitelisted-author.sol";
 
     const createCommunity = (variant: CommunityVariant) => {
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
@@ -1453,9 +1455,14 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
         publicationType?: "commentModeration" | "communityEdit";
     };
     const buildRequest = (variant: RequestVariant) => {
+        // A community edit carries the author on the communityEdit itself and has no comment, so the challenges read the
+        // publication the request is about
+        if (variant.publicationType === "communityEdit")
+            return {
+                communityEdit: { communityAddress: "test.bso", author: variant.author, signature: DEFAULT_SIGNATURE }
+            } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
         const req: Record<string, unknown> = { comment: { author: variant.author, signature: DEFAULT_SIGNATURE } };
         if (variant.publicationType === "commentModeration") req.commentModeration = { commentCid: "Qm-mod-target" };
-        if (variant.publicationType === "communityEdit") req.communityEdit = { communityAddress: "test.bso" };
         return req as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
     };
 
@@ -1464,7 +1471,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
         // spam-blocker mode is irrelevant — should never be called
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
         // the mod publishes under its domain; the role key is matched through the signature (issue #267)
-        const request = buildRequest({ author: { address: MOD_ADDRESS } });
+        const request = buildRequest({ author: { address: MOD_ADDRESS, name: MOD_ADDRESS } });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1523,7 +1530,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     it("scenario 4: community-edit publication by mod → all Phase-1-excluded (role + publicationType combined)", async () => {
         reset();
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
-        const request = buildRequest({ author: { address: MOD_ADDRESS }, publicationType: "communityEdit" });
+        const request = buildRequest({ author: { address: MOD_ADDRESS, name: MOD_ADDRESS }, publicationType: "communityEdit" });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1537,7 +1544,7 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     it("scenario 5: whitelisted author with would-fail spam-blocker → C1 success excludes the rest, no expensive call", async () => {
         reset();
         const community = createCommunity({ spamBlocker: "fail" }) as unknown as LocalCommunity;
-        const request = buildRequest({ author: { address: WHITELISTED_ADDRESS } });
+        const request = buildRequest({ author: { address: WHITELISTED_ADDRESS, name: WHITELISTED_ADDRESS } });
         const result = (await getPendingChallengesOrChallengeVerification({
             challengeRequestMessage: request,
             community
@@ -1678,7 +1685,7 @@ describe("whitelist/blacklist match a listed name only as the exact name the aut
         const challengeSettings = { name, options: { addresses: listed } };
         const challengeFile = pkcJsChallenges[name]({ challengeSettings, log: testLog });
         const challengeRequestMessage = {
-            comment: { author: { address: authorName }, signature: { publicKey: signer.publicKey } }
+            comment: { author: { name: authorName }, signature: { publicKey: signer.publicKey } }
         } as unknown as DecryptedChallengeRequestMessageTypeWithCommunityAuthor;
         return challengeFile.getChallenge({
             challengeRequestMessage,

@@ -154,29 +154,17 @@ describe("CommentModeration - community fields", () => {
         expect(mod.communityName).to.equal("test.eth");
     });
 
-    it("backward compat: signed PubsubMessage with old communityAddress (domain) sets communityName", async () => {
-        const signedMsg = await buildSignedPubsubMessage({
-            signer: signers[0],
-            subplebbitAddress: "test.eth",
-            ...MOD_FIELDS
-        });
-
-        const mod = await pkc.createCommentModeration(signedMsg as any);
-        expect(mod.communityAddress).to.equal("test.eth");
-        expect(mod.communityName).to.equal("test.eth");
-        expect(mod.communityPublicKey).to.be.undefined;
-    });
-
-    it("backward compat: signed PubsubMessage with old communityAddress (IPNS key) sets communityPublicKey", async () => {
+    // `subplebbitAddress` named the community before the rename. It is refused as an input, by name (issue #669)
+    it("throws when a signed PubsubMessage carries subplebbitAddress, and names the fields to use", async () => {
         const signedMsg = await buildSignedPubsubMessage({
             signer: signers[0],
             subplebbitAddress: signers[0].address,
             ...MOD_FIELDS
         });
 
-        const mod = await pkc.createCommentModeration(signedMsg as any);
-        expect(mod.communityAddress).to.equal(signers[0].address);
-        expect(mod.communityPublicKey).to.equal(signers[0].address);
-        expect(mod.communityName).to.be.undefined;
+        await expect(pkc.createCommentModeration(signedMsg as any)).rejects.toMatchObject({
+            code: "ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS",
+            details: { useInstead: ["communityAddress", "communityPublicKey", "communityName"] }
+        });
     });
 });

@@ -47,7 +47,7 @@ const buildMatcher = ({
     } as unknown as LocalCommunity;
     const matcher = createAuthorIdentityMatcher({
         community,
-        publication: { author: name ? { address: name } : undefined, signature: { publicKey: signer.publicKey } }
+        publication: { author: name ? { name } : undefined, signature: { publicKey: signer.publicKey } }
     });
     return { matcher, resolveAuthorNameIfNeeded };
 };

@@ -19,14 +19,39 @@ import type Database from "better-sqlite3";
 // upgraded from v49, and afterwards kubo no longer serves the purged post's CommentUpdate file and no longer pins the
 // purged comments or their reply pages, while a post that stays keeps both. The second suite kills the process during
 // the upgrade.
+// The v51 -> v52 migration (issue #669) purges the comments in the format from before the community rename through
+// the same two steps, so the first suite runs for it too.
 // RPC skipped: reaches into a LocalCommunity's DbHandler, cleanup queue and kubo client.
 
 interface DbHandlerPrivate {
     _db: Database.Database;
-    _queueCleanupOfWhatTheV50PurgeWillPurge: () => void;
+    _queueCleanupOfCommentsAMigrationWillPurge: (purged: { where: string; params: string[] }) => void;
+    _signedForAnEthName: () => { where: string; params: string[] };
 }
 
-describeSkipIfRpc("v49 → v50 DB migration: what kubo holds after the purge (#636)", () => {
+// A stopped community's database made to look like one from before an upgrade that purges the given post
+const UPGRADES_THAT_PURGE = [
+    {
+        title: "v49 → v50 DB migration: what kubo holds after the purge (#636)",
+        // the post was signed for a .eth name. Its replies are signed for the community itself and go with it
+        markPostAndStampVersion: (sqlite: Database.Database, postCid: string) => {
+            sqlite.prepare("UPDATE comments SET communityName = 'gone.eth' WHERE cid = ?").run(postCid);
+            sqlite.pragma("user_version = 49");
+        }
+    },
+    {
+        title: "v51 → v52 DB migration: what kubo holds after the purge (#669)",
+        // the post is in the format from before the community rename. Its replies are in the current one and go with it
+        markPostAndStampVersion: (sqlite: Database.Database, postCid: string) => {
+            sqlite
+                .prepare("UPDATE comments SET extraProps = json_object('subplebbitAddress', communityPublicKey) WHERE cid = ?")
+                .run(postCid);
+            sqlite.pragma("user_version = 51");
+        }
+    }
+];
+
+describeSkipIfRpc.each(UPGRADES_THAT_PURGE)("$title", ({ markPostAndStampVersion }) => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let purgedPostCid: string;
@@ -102,13 +127,10 @@ describeSkipIfRpc("v49 → v50 DB migration: what kubo holds after the purge (#6
         const address = community.address;
         await community.stop();
 
-        // The same database as a v49 one in which that post was signed for a .eth name. Its replies are signed for the
-        // community itself and go with it
         const stopped = (await pkc.createCommunity({ address })) as LocalCommunity;
         await stopped._dbHandler.initDbIfNeeded();
         const sqlite = (<DbHandlerPrivate>(<unknown>stopped._dbHandler))._db;
-        sqlite.prepare("UPDATE comments SET communityName = 'gone.eth' WHERE cid = ?").run(purgedPostCid);
-        sqlite.pragma("user_version = 49");
+        markPostAndStampVersion(sqlite, purgedPostCid);
         await stopped._dbHandler.destoryConnection();
     }, 600_000);
 
@@ -231,7 +253,8 @@ describeSkipIfRpc("v49 → v50 DB migration: a process that dies during the upgr
         const board = await boardAtV49WithAPostSignedForEth();
         // The first two steps of the migration, then the process dies: the version is still 49, the post is still
         // stored, and the table that says where its update file is has been dropped
-        (<DbHandlerPrivate>(<unknown>board.stopped._dbHandler))._queueCleanupOfWhatTheV50PurgeWillPurge();
+        const dbHandler = <DbHandlerPrivate>(<unknown>board.stopped._dbHandler);
+        dbHandler._queueCleanupOfCommentsAMigrationWillPurge(dbHandler._signedForAnEthName());
         board.sqlite.exec("DROP TABLE commentUpdates");
         await board.stopped._dbHandler.destoryConnection();
 

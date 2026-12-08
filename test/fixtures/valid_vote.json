@@ -1,13 +1,21 @@
 {
-    "author": { "address": "12D3KooWMZPQsQdYtrakc4D1XtzGXwN1X3DBnAobcCjcPYYXTB6o" },
-    "subplebbitAddress": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
+    "author": {
+        "displayName": "Vote Author"
+    },
     "commentCid": "Qme7V7TVpK3Po9QbiiEjMSQ3mv1VDwsTZ2EnUyu9eutTZU",
-    "timestamp": 1677422961,
+    "timestamp": 1796662026,
     "vote": 1,
+    "communityPublicKey": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
     "signature": {
-        "signature": "x7dTBbXrB9yj8Y2+vqmV68g5fvGKY5IZboWPG7q+Ho5SmJdHkWwNxbFizp9AS7lxD+7qHsEPasP29P3rbQTvDw",
+        "signature": "w6vV3gkxTuJaLnWhe0vjvT+KxDDnyLJWSDR3x65Xk4kcMnIU6VR6BG7+zSz44/am+3oGxHV9/I7YJht5aSAQCw",
         "publicKey": "rnXv4wh/fpRm6rEw+yX6wYfjRg7wU5lLpk1jwFrLJsg",
         "type": "ed25519",
-        "signedPropertyNames": ["subplebbitAddress", "author", "timestamp", "vote", "commentCid"]
+        "signedPropertyNames": [
+            "author",
+            "communityPublicKey",
+            "timestamp",
+            "commentCid",
+            "vote"
+        ]
     }
 }

@@ -30,7 +30,6 @@ import { Comment } from "../publications/comment/comment.js";
 import {
     waitForUpdateInCommunityInstanceWithErrorAndTimeout,
     deepMergeRuntimeFields,
-    doesDomainAddressHaveCapitalLetter,
     hideClassPrivateProps,
     isStringDomain,
     removeUndefinedValuesRecursively,
@@ -153,6 +152,7 @@ import { CreateCommunityListWithCidOptionsSchema, CreateNewCommunityListOptionsS
 import type { CreateCommunityListOptions, CreateCommunityListWithCidOptions } from "../community-list/types.js";
 import type Publication from "../publications/publication.js";
 import { stripNameResolvedFromCrosspost } from "../publications/comment/crosspost-runtime.js";
+import { findNameNormalizationProblem } from "../name-normalization.js";
 import { IndexedTrackedInstanceRegistry, TrackedInstanceRegistry } from "./tracked-instance-registry.js";
 import {
     findUpdatingCommunity,
@@ -300,6 +300,12 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                 Object.defineProperty(resolver, "canResolve", {
                     enumerable: false,
                     value: resolver.canResolve,
+                    writable: true,
+                    configurable: true
+                });
+                Object.defineProperty(resolver, "normalize", {
+                    enumerable: false,
+                    value: resolver.normalize,
                     writable: true,
                     configurable: true
                 });
@@ -742,14 +748,15 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | CreateCommentModerationOptions
             | CreateCommunityEditPublicationOptions
     ): Promise<CommentOptionsToSign | VoteOptionsToSign | CommentEditOptionsToSign | CommunityEditPublicationOptionsToSign> {
+        throwIfOptionsUseSubplebbitAddress(pubOptions);
         const finalOptions = clone(pubOptions);
         if (!finalOptions.signer) throw Error("User did not provide a signer to create a local publication");
         const normalizedAuthor = normalizeCreatePublicationAuthor(finalOptions.author);
-        // Communities reject an author.name with an uppercase letter, the same rule as a community name. Fail here,
-        // before signing, rather than at the community after the challenge exchange. Issue #447.
+        // Communities reject an author.name that is not in normalized form, the same rule as a community name. Fail
+        // here, before signing, rather than at the community after the challenge exchange. Issues #447, #673.
         const authorName = getAuthorNameFromWire(normalizedAuthor);
-        if (authorName && doesDomainAddressHaveCapitalLetter(authorName))
-            throw new PKCError("ERR_AUTHOR_NAME_HAS_CAPITAL_LETTER", { authorName });
+        const authorNameProblem = authorName && findNameNormalizationProblem({ name: authorName, nameResolvers: this.nameResolvers });
+        if (authorNameProblem) throw new PKCError("ERR_AUTHOR_NAME_NOT_NORMALIZED", { authorName, ...authorNameProblem });
         let cleanedAuthor = cleanWireAuthor(normalizedAuthor);
         // Strip empty objects from author — empty {} should not be signed
         if (cleanedAuthor) {
@@ -834,7 +841,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | {
                   cid: CommentUpdateType["cid"];
                   communityAddress?: string;
-                  subplebbitAddress?: string;
                   communityPublicKey?: string;
                   communityName?: string;
               }
@@ -845,6 +851,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             | CommentWithinRepliesPostsPageJson
             | CommentIpfsWithCidDefined
     ): Promise<Comment> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options || "raw" in options || "original" in options || options instanceof Comment)
             return this._createCommentInstanceFromAnotherCommentInstance(
                 options as Comment | CommentWithinRepliesPostsPageJson | CommentJson
@@ -856,9 +863,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         const derivedCommunityAddress =
             ("communityAddress" in options && options.communityAddress
                 ? parseCommunityAddressWithPKCErrorIfItFails(options.communityAddress as string)
-                : undefined) ||
-            ("subplebbitAddress" in options && options.subplebbitAddress
-                ? parseCommunityAddressWithPKCErrorIfItFails(options.subplebbitAddress as string)
                 : undefined) ||
             ("communityName" in options && typeof options.communityName === "string" ? options.communityName : undefined) ||
             ("communityPublicKey" in options && typeof options.communityPublicKey === "string" ? options.communityPublicKey : undefined);
@@ -903,7 +907,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             });
             await commentInstance._signPublicationWithKnownCommunityFieldsIfAvailable();
         } else if ("cid" in options) {
-            // {cid: string, communityAddress?: string} (also accepts subplebbitAddress for backward compat)
+            // {cid: string, communityAddress?: string}
             commentInstance.setCid(parseCidStringSchemaWithPKCErrorIfItFails(options.cid));
         } else {
             throw Error("Make sure you provided a remote comment props or signer to create a new local comment");
@@ -959,14 +963,6 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                     await community.initCommunityIpfsPropsNoMerge(cleanedRecord);
                     reapplyPreservedRuntimeFields();
                 }
-            }
-        }
-
-        // Backward compat: old serialized instances have raw.subplebbitIpfs instead of raw.communityIpfs
-        if (!community.raw.communityIpfs && "raw" in options) {
-            const legacyRaw = (options.raw as Record<string, unknown>).subplebbitIpfs;
-            if (legacyRaw) {
-                community.raw.communityIpfs = legacyRaw as CommunityIpfsType;
             }
         }
     }
@@ -1063,6 +1059,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     ): Promise<RemoteCommunity | RpcRemoteCommunity | RpcLocalCommunity | LocalCommunity> {
         const log = this._log;
         throwIfAbortSignalAborted(opts?.abortSignal);
+        throwIfOptionsUseRawSubplebbitIpfs(options);
         if ("clients" in options) return this._createCommunityInstanceFromJsonifiedCommunity(<CommunityJson>options);
         const parsedOptions = <z.infer<typeof CreateCommunityFunctionArgumentsSchema>>options;
         log.trace("createCommunity: Received options: ", withoutSignerSecrets(parsedOptions));
@@ -1097,8 +1094,9 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             ((parsedOptions as Record<string, unknown>).name as string | undefined) ||
             ((parsedOptions as Record<string, unknown>).publicKey as string | undefined);
 
-        if (effectiveAddress && doesDomainAddressHaveCapitalLetter(effectiveAddress))
-            throw new PKCError("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER", { ...parsedOptions });
+        const communityNameProblem =
+            effectiveAddress && findNameNormalizationProblem({ name: effectiveAddress, nameResolvers: this.nameResolvers });
+        if (communityNameProblem) throw new PKCError("ERR_COMMUNITY_NAME_NOT_NORMALIZED", { ...parsedOptions, ...communityNameProblem });
 
         // Creating a community when we're connected to RPC will be handled in pkc-with-rpc-client
         // Code below is for NodeJS and browser using IPFS-P2P/gateway
@@ -1192,6 +1190,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     }
 
     async createVote(options: CreateVoteOptions | VotePubsubMessagePublication | VoteJson): Promise<Vote> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createVoteInstanceFromJsonfiedVote(options);
         const voteInstance = new Vote(this);
 
@@ -1235,6 +1234,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommentEdit(
         options: CreateCommentEditOptions | CommentEditPubsubMessagePublication | CommentEditTypeJson
     ): Promise<CommentEdit> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommentEditInstanceFromJsonfiedCommentEdit(options);
         const editInstance = new CommentEdit(this);
 
@@ -1278,6 +1278,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommentModeration(
         options: CreateCommentModerationOptions | CommentModerationPubsubMessagePublication | CommentModerationTypeJson
     ): Promise<CommentModeration> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommentModerationInstanceFromJsonfiedCommentModeration(options);
         const modInstance = new CommentModeration(this);
 
@@ -1321,6 +1322,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     async createCommunityEdit(
         options: CreateCommunityEditPublicationOptions | CommunityEditPubsubMessagePublication | CommunityEditJson
     ): Promise<CommunityEdit> {
+        throwIfOptionsUseSubplebbitAddress(options);
         if ("clients" in options) return this._createCommunityEditInstanceFromJsonfiedCommunityEdit(options);
         const communityEditInstance = new CommunityEdit(this);
 
@@ -1569,4 +1571,22 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             });
         log("destroy: Destroyed pkc instance");
     }
+}
+
+// A community instance serialized before the rename kept its record under raw.subplebbitIpfs. Refused before
+// createCommunity picks the local or the remote path, so every serialized instance is checked (issue #669)
+export function throwIfOptionsUseRawSubplebbitIpfs(options: object) {
+    const raw = "raw" in options ? options.raw : undefined;
+    if (raw && typeof raw === "object" && "subplebbitIpfs" in raw)
+        throw new PKCError("ERR_CREATE_COMMUNITY_OPTIONS_USE_REMOVED_RAW_SUBPLEBBIT_IPFS", { useInstead: "raw.communityIpfs" });
+}
+
+// `subplebbitAddress` named a publication's community before the rename. It is refused by name, so the caller is told
+// what to pass instead of getting a publication with no community (issue #669)
+function throwIfOptionsUseSubplebbitAddress(options: object) {
+    if ("subplebbitAddress" in options)
+        throw new PKCError("ERR_CREATE_OPTIONS_USE_REMOVED_SUBPLEBBIT_ADDRESS", {
+            subplebbitAddress: options.subplebbitAddress,
+            useInstead: ["communityAddress", "communityPublicKey", "communityName"]
+        });
 }

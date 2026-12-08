@@ -6,7 +6,8 @@ import {
     mockRemotePKC,
     mockGatewayPKC,
     mockPKCNoDataPathWithOnlyKuboClient,
-    resolveWhenConditionIsTrue
+    resolveWhenConditionIsTrue,
+    mockNormalizeName
 } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
@@ -37,6 +38,7 @@ function createBlockedNameResolver(key: string) {
         getReceivedSignal: () => receivedSignal,
         resolver: {
             key,
+            normalize: mockNormalizeName,
             canResolve: () => true,
             provider: `${key}-provider`,
             resolve: async ({ name, abortSignal }: { name: string; abortSignal?: AbortSignal }) => {

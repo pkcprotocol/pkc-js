@@ -28,7 +28,7 @@ function buildSignature(): JsonSignature {
         type: "ed25519",
         signature: "test-signature",
         publicKey: "test-public-key",
-        signedPropertyNames: ["author", "content", "timestamp", "subplebbitAddress", "protocolVersion"]
+        signedPropertyNames: ["author", "content", "timestamp", "communityPublicKey", "protocolVersion"]
     };
 }
 
@@ -98,7 +98,7 @@ describeSkipIfRpc("runtime author fields must not be stored in DB", () => {
                 author: buildAuthorWithRuntimeFields(),
                 content: "test content",
                 title: "test title",
-                communityAddress: communityAddress,
+                communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
                 timestamp: 1700000000,
                 signature: buildSignature(),
                 protocolVersion: PROTOCOL_VERSION,
@@ -143,7 +143,7 @@ describeSkipIfRpc("runtime author fields must not be stored in DB", () => {
                 authorSignerAddress: "12D3KooWTestSigner",
                 author: { name: "original-author" },
                 content: "original content",
-                communityAddress: communityAddress,
+                communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
                 timestamp: 1700000000,
                 signature: buildSignature(),
                 protocolVersion: PROTOCOL_VERSION,
@@ -156,7 +156,7 @@ describeSkipIfRpc("runtime author fields must not be stored in DB", () => {
                 author: buildAuthorWithRuntimeFields(),
                 commentCid,
                 content: "edited content",
-                communityAddress: communityAddress,
+                communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
                 timestamp: 1700000100,
                 signature: buildSignature(),
                 protocolVersion: PROTOCOL_VERSION
@@ -198,7 +198,7 @@ describeSkipIfRpc("runtime author fields must not be stored in DB", () => {
                 authorSignerAddress: "12D3KooWTestSigner",
                 author: { name: "original-author" },
                 content: "some content",
-                communityAddress: communityAddress,
+                communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
                 timestamp: 1700000000,
                 signature: buildSignature(),
                 protocolVersion: PROTOCOL_VERSION,
@@ -211,7 +211,7 @@ describeSkipIfRpc("runtime author fields must not be stored in DB", () => {
                 author: buildAuthorWithRuntimeFields(),
                 commentCid,
                 commentModeration: { removed: true, reason: "spam" },
-                communityAddress: communityAddress,
+                communityPublicKey: "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
                 timestamp: 1700000200,
                 signature: buildSignature(),
                 protocolVersion: PROTOCOL_VERSION

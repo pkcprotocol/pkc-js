@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { CommunityChallengeSettingSchema, CommunityChallengeSchema, CommunityIpfsSchema } from "../../dist/node/community/schema.js";
 import { messages } from "../../dist/node/errors.js";
 import signers from "../fixtures/signers.js";
-import validCommunityIpfs from "../fixtures/signatures/community/valid_community_ipfs.json" with { type: "json" };
+import validCommunityIpfs from "../fixtures/signatures/community/valid_community_ipfs_new_format.json" with { type: "json" };
 
 // Issue #267: the conflated `exclude.address` is gone. An exclude names its identity explicitly:
 // `publicKeys` (key-derived, verified against the signature) or `names` (domain, resolved to the signer).

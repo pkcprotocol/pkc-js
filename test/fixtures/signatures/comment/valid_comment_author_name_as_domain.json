@@ -1,0 +1,26 @@
+{
+    "content": "Mock post - 1723465331806",
+    "title": "Mock post title",
+    "author": {
+        "displayName": "Mock Author - 1723465331806",
+        "name": "plebbit.bso"
+    },
+    "protocolVersion": "1.0.0",
+    "timestamp": 1723465332,
+    "depth": 0,
+    "previousCid": "QmRCzp6x9QTYAjhFuj3CgGgruknMqvSJb8oJ77GHecTkKb",
+    "communityPublicKey": "12D3KooWN5rLmRJ8fWMwTtkDN7w2RgPPGRM4mtWTnfbjpi1Sh7zR",
+    "signature": {
+        "signature": "ybOeizRlpOto1Klz6l+Vc1dFI4S3JN+PnnsuKYg6jHzPT/8h074QOzCUHxhgu2YWe8qC+U4dVft9TkJ+U5cICg",
+        "publicKey": "fhnnUqE9NCCtgcEfwSRNSk7KCbm2lzD1HGhzaol9n/k",
+        "type": "ed25519",
+        "signedPropertyNames": [
+            "content",
+            "title",
+            "author",
+            "communityPublicKey",
+            "protocolVersion",
+            "timestamp"
+        ]
+    }
+}

@@ -20,7 +20,7 @@ Concise protocol reference for AI agents and contributors. Each doc covers one d
 | [challenge-settings.md](challenge-settings.md) | Private (`settings.challenges`) vs public (`challenges`) boundary, sensitive options |
 | [challenge-authoring.md](challenge-authoring.md) | For challenge package authors: core `optionInputs` validation, the `validateChallengeSettings` hook, publication obligations |
 | [data-permanence.md](data-permanence.md) | What is permanent (IPFS CIDs) vs ephemeral (regenerated) |
-| [db-community-address-migration.md](db-community-address-migration.md) | DB v37 migration: subplebbitAddress → communityPublicKey/communityName, CID preservation |
+| [db-community-address-migration.md](db-community-address-migration.md) | The pre-rename record format (`subplebbitAddress`, signed `author.address`), its purge in DB v52, and what a reader does with such a record |
 | [data-path-migration.md](data-path-migration.md) | Directory layout migration for downstream apps: `.plebbit/` → `.pkc/`, `subplebbits/` → `communities/` |
 | [import-performance.md](import-performance.md) | Import/startup cost (issue #120): how to benchmark it, where the time goes, optimization checklist + history |
 | [../versioning.md](../versioning.md) | Release policy (every release is a `0.0.x` patch and why), when CI publishes, release notes from PR titles, marking breaking changes, upgrading downstream, leaving `0.0.x` |
