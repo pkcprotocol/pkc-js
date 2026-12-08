@@ -7,7 +7,7 @@ import { collectChallengeSettingsValidationFailures } from "../../dist/node/runt
 import { resolvePageSortsAndCollectFailures } from "../../dist/node/runtime/node/community/page-sorts/index.js";
 import { validateChallengeFileFactory } from "../../dist/node/challenges.js";
 import { validatePageSortFileFactory } from "../../dist/node/page-sorts.js";
-import { createMockNameResolver } from "../../dist/node/test/test-util.js";
+import { createMockNameResolver, mockNormalizeName } from "../../dist/node/test/test-util.js";
 import type { DecryptedChallengeRequestMessageTypeWithCommunityAuthor } from "../../dist/node/pubsub-messages/types.js";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 import type { ChallengeFileFactoryInput, ChallengeValidationCommunity, PageSortFileFactoryInput } from "../../dist/node/community/types.js";
@@ -168,6 +168,7 @@ describe("the log handed to a name resolver (#625)", () => {
                 {
                     key: "destroy-resolver",
                     provider: "mock",
+                    normalize: mockNormalizeName,
                     canResolve: () => false,
                     resolve: async () => undefined,
                     destroy: async ({ log }) => {

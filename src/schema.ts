@@ -38,6 +38,11 @@ export interface NameResolverInterface {
         log: Logger;
     }) => Promise<{ publicKey: string; [key: string]: string } | undefined>;
     canResolve: (opts: { name: string }) => boolean;
+    // The one spelling of a name this resolver can resolve, as its naming system defines it (ENSIP-15 for .bso).
+    // Synchronous and local, no network. Returns `name` unchanged when it is already normalized, and throws when it
+    // has no normalized spelling. pkc-js only tests `normalize({ name }) === name`, it never rewrites a name, and it
+    // never calls resolve() with a name that fails the test. Issue #673.
+    normalize: (opts: { name: string }) => string;
     // `log` is the instance's child under `name-resolver:<key>`, with no `name` tag (issue #625)
     destroy?: (opts: { log: Logger }) => Promise<void>;
 }
@@ -61,6 +66,7 @@ export const NameResolverSchema = z.custom<NameResolverInterface>(
             v.key.length > 0 &&
             typeof v.resolve === "function" &&
             typeof v.canResolve === "function" &&
+            typeof v.normalize === "function" &&
             typeof v.provider === "string" &&
             v.provider.length > 0 &&
             (v.destroy === undefined || typeof v.destroy === "function")
@@ -68,7 +74,7 @@ export const NameResolverSchema = z.custom<NameResolverInterface>(
     },
     {
         message:
-            "Invalid name resolver: must have key (string), resolve (function), canResolve (function), provider (string), and optionally destroy (function)"
+            "Invalid name resolver: must have key (string), resolve (function), canResolve (function), normalize (function), provider (string), and optionally destroy (function)"
     }
 );
 

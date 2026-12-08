@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { mockPKCV2 } from "../../dist/node/test/test-util.js";
+import { mockPKCV2, mockNormalizeName } from "../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../helpers/conditional-tests.js";
 import { expect } from "vitest";
 
@@ -25,6 +25,7 @@ describeSkipIfRpc(`nameResolver abortSignal support`, async () => {
                 nameResolvers: [
                     {
                         key: resolverKey,
+                        normalize: mockNormalizeName,
                         canResolve: () => true,
                         provider: "signal-provider",
                         resolve: async ({ abortSignal }: { name: string; abortSignal?: AbortSignal }) => {

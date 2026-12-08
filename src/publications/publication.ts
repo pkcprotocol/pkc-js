@@ -50,6 +50,7 @@ import { isDeepEqual, keys, omit } from "remeda";
 import type { CommunityIpfsType } from "../community/types.js";
 import { findCommunityRecordNameMismatch } from "../community/community-wire.js";
 import { findStartedCommunity, findUpdatingCommunity } from "../pkc/tracked-instance-registry-util.js";
+import { findNameNormalizationProblem } from "../name-normalization.js";
 import type { CommentIpfsType } from "./comment/types.js";
 import {
     parseDecryptedChallengeAnswerWithPKCErrorIfItFails,
@@ -922,6 +923,21 @@ class Publication extends TypedEmitter<PublicationEvents> {
             throw new PKCError("ERR_PUBLICATION_MISSING_FIELD", { type: this.getType(), authorAddress: this.author?.address });
         if (typeof this.communityAddress !== "string")
             throw new PKCError("ERR_PUBLICATION_MISSING_FIELD", { type: this.getType(), communityAddress: this.communityAddress });
+    }
+
+    // The check a community runs on acceptance, before the exchange starts. createComment() and the other create
+    // calls already run it before signing, but an RPC client holds no resolvers and so can not: its server runs it
+    // here, on the signed record the client sent. The same goes for an instance built from an already signed record.
+    // Issue #673.
+    private _validateAuthorNameIsNormalized() {
+        const signed = this.raw.pubsubMessageToPublish as { author?: { name?: unknown } } | undefined;
+        const authorName = signed?.author?.name;
+        if (typeof authorName !== "string") return;
+        const problem = findNameNormalizationProblem({ name: authorName, nameResolvers: this._pkc.nameResolvers });
+        if (!problem) return;
+        // Nothing was sent and the instance is not spent. Leave "publishing" unless stop() already ended the attempt
+        if (this.state === "publishing") this._setStateWithEmission("stopped");
+        throw new PKCError("ERR_AUTHOR_NAME_NOT_NORMALIZED", { authorName, ...problem });
     }
 
     // BSIP-22: run the check a community runs on acceptance before the exchange starts, so an author with an
@@ -2013,6 +2029,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
         await this._validateSignatureHook();
         // Before _isPublishSpent, so an invalid wallet entry fails with nothing sent and the instance stays usable
         this._validateAuthorWalletProofs();
+        this._validateAuthorNameIsNormalized();
         // Stopped during the steps above: stop() settled the states, so do not start an exchange behind it
         if (this._hasPublishEnded()) return;
         // Pre-flight is over. From here a request can leave this instance, so it cannot publish again

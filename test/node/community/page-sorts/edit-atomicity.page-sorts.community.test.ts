@@ -31,7 +31,7 @@ describeSkipIfRpc.concurrent("settings.pages: edit atomicity", () => {
             } catch (e) {
                 thrown = e as { code?: string };
             }
-            expect(thrown?.code).to.equal("ERR_COMMUNITY_NAME_HAS_CAPITAL_LETTER");
+            expect(thrown?.code).to.equal("ERR_COMMUNITY_NAME_NOT_NORMALIZED");
 
             await context.community._dbHandler.initDbIfNeeded();
             expect(context.community.settings?.pages, "settings.pages must not have changed").to.be.undefined;
