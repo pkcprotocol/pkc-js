@@ -127,13 +127,14 @@ async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address:
         if (content.startsWith("floodsub:")) continue;
         const stillPinned = await isPinned(client, cid);
         // A stats record is a handful of counters with nothing of the community in it, so communities of other suites
-        // running against the same node publish the very same block and can pin it at any moment (every new community
-        // starts from the all-zero one). Its pin says nothing about this community's bookkeeping; a stats cid this
-        // community lost track of would still show in its table, which is checked separately.
+        // running against the same node publish the very same block (every new community starts from the all-zero
+        // one, and any two with the same counts share theirs) and can pin or unpin it at any moment. Its pin says
+        // nothing about this community's bookkeeping in either direction; a stats cid this community lost track of
+        // would still show in its table, which is checked separately.
         const sharedWithOtherCommunities = content.startsWith('{"allActiveUserCount"');
         if (!named.has(cid) && stillPinned && !sharedWithOtherCommunities) leaked.push(`${cid} ${content}`);
         // The other direction: unpinning what the database names takes it away from readers at the next GC
-        if (named.has(cid) && !stillPinned) namedButNotPinned.push(`${cid} ${content}`);
+        if (named.has(cid) && !stillPinned && !sharedWithOtherCommunities) namedButNotPinned.push(`${cid} ${content}`);
     }
     return { leaked, leftInTable, namedButNotPinned };
 }
