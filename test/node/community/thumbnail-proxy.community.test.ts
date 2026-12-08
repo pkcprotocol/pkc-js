@@ -37,9 +37,12 @@ describe("settings.fetchThumbnailUrlsProxyUrl", () => {
     });
 
     afterAll(async () => {
-        await community.delete();
-        await pkc.destroy();
-        await servers.close();
+        try {
+            await community?.delete();
+            await pkc?.destroy();
+        } finally {
+            await servers?.close();
+        }
     });
 
     it("a post's link is fetched through the proxy, and the post gets the thumbnail the page declares", async () => {

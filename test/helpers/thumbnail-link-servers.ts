@@ -112,15 +112,20 @@ const sendEndlessCompressedPage = (res: http.ServerResponse, encoding: "gzip" | 
     const page = pageWithDimensions(OG_IMAGE_WITH_DIMENSIONS);
     compressor.write(page.slice(0, page.indexOf("</head>")));
     const paddingChunk = Buffer.concat(Array(64).fill(padding));
+    // The client hangs up mid-stream on purpose, which can make the compressor error
+    compressor.on("error", () => {});
     const writeMore = (): void => {
-        while (!res.destroyed) {
+        while (!res.destroyed && !compressor.destroyed) {
             if (!compressor.write(paddingChunk)) {
                 compressor.once("drain", writeMore);
                 return;
             }
         }
     };
-    res.on("close", () => compressor.destroy());
+    res.on("close", () => {
+        compressor.removeListener("drain", writeMore);
+        compressor.destroy();
+    });
     writeMore();
 };
 
@@ -346,12 +351,14 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     tls.setDefaultCACertificates([...defaultCaCertificates, certificate.cert]);
 
     // Sends the connections createPinnedFetch opens for test hostnames to the HTTP origin (see the top of this file).
-    // createPinnedFetch connects with http.request({ agent: false, lookup }), which calls net.createConnection
-    const createConnection = net.createConnection;
+    // createPinnedFetch connects with http.request({ agent: false, lookup }), which opens the socket through
+    // http.Agent.prototype.createConnection. Patch that rather than net.createConnection: Node 22.19 and 22.20 copy
+    // net.createConnection onto the prototype when node:http loads, so a later net patch would never be called
+    const createConnection = http.Agent.prototype.createConnection;
     const toOrigin = (address: string): string => (address === THUMBNAIL_TEST_PUBLIC_ADDRESS ? "127.0.0.1" : address);
-    net.createConnection = ((options: net.TcpNetConnectOpts, ...rest: unknown[]) => {
+    http.Agent.prototype.createConnection = function (this: http.Agent, options: net.TcpNetConnectOpts, ...rest: unknown[]) {
         const checkedLookup = options?.lookup;
-        if (typeof options === "object" && options.host && isTestHostname(options.host) && checkedLookup) {
+        if (options && typeof options === "object" && options.host && isTestHostname(options.host) && checkedLookup) {
             // The answer is swapped only after createPinnedFetch's lookup has checked it
             const lookup: net.LookupFunction = (hostname, lookupOptions, callback) =>
                 checkedLookup(hostname, lookupOptions, (error, address, family) => {
@@ -366,8 +373,8 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                 });
             options = { ...options, port: originPort, lookup };
         }
-        return Reflect.apply(createConnection, net, [options, ...rest]);
-    }) as typeof net.createConnection;
+        return Reflect.apply(createConnection, this, [options, ...rest]);
+    } as typeof http.Agent.prototype.createConnection;
 
     return {
         originPort,
@@ -384,7 +391,7 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             hugePageBytesSent = 0;
         },
         close: async () => {
-            net.createConnection = createConnection;
+            http.Agent.prototype.createConnection = createConnection;
             tls.setDefaultCACertificates(defaultCaCertificates);
             for (const server of servers) server.closeAllConnections();
             for (const server of servers) await new Promise((resolve) => server.close(resolve));
