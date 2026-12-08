@@ -88,6 +88,46 @@ describeSkipIfRpc("A name that is not in normalized form", () => {
         });
     });
 
+    // BSIP-10: the form is tested once, with every resolver that can resolve the name, before any lookup. Two resolvers
+    // for one TLD can disagree, for example when they are built on different Unicode tables, and one that rejects the
+    // spelling decides it, whatever order the resolvers are in.
+    it("is not resolved by any resolver when one resolver that can resolve it rejects the spelling", async () => {
+        const name = "new-emoji.bso";
+        const rejecting: NameResolverInterface = {
+            key: "older-tables",
+            provider: "older-provider",
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: () => {
+                throw Error("disallowed character");
+            },
+            resolve: async () => {
+                throw Error("must not be asked");
+            }
+        };
+        const accepted: string[] = [];
+        const accepting: NameResolverInterface = {
+            key: "newer-tables",
+            provider: "newer-provider",
+            canResolve: ({ name }) => name.endsWith(".bso"),
+            normalize: ({ name }) => name,
+            resolve: async ({ name }) => {
+                accepted.push(name);
+                return { publicKey: signerAddress };
+            }
+        };
+        for (const nameResolvers of [
+            [rejecting, accepting],
+            [accepting, rejecting]
+        ]) {
+            const pkc = await mockPKCV2({ remotePKC: true, mockResolve: false, pkcOptions: { nameResolvers } });
+            expect(await pkc._clientsManager.resolveAuthorNameIfNeeded({ authorName: name, cache: { maxAge: 0 } })).to.deep.equal({
+                resolvedAuthorName: null
+            });
+            await pkc.destroy();
+        }
+        expect(accepted).to.deep.equal([]);
+    });
+
     describe("is refused when a publication is created, before signing", () => {
         for (const [label, name, normalizedName] of variants) {
             it(`author.name with ${label}`, async () => {

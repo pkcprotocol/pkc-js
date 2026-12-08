@@ -1196,28 +1196,25 @@ export class BaseClientsManager {
 
         throwIfAbortSignalAborted(abortSignal);
 
+        // A resolver answers for the normalized spelling of a name only, and throws when asked for any other (asking
+        // would also be pointless: names are compared as exact strings, so the record of the normalized name is not
+        // this name's record). The spelling is tested once, with every resolver that can resolve the name, before
+        // any lookup: one that rejects it decides it, so two resolvers built on different Unicode tables can not
+        // make the answer depend on their order. That is a definitive "no record", not a failure to retry, and this
+        // is the one place every resolve goes through. Issue #673, BSIP-10.
+        const applicableResolvers = nameResolvers.filter((nameResolver) => nameResolver.canResolve({ name }));
+        if (applicableResolvers.length === 0) throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name });
+        if (applicableResolvers.some((nameResolver) => !isNameNormalizedForResolver({ name, nameResolver }))) return null;
+
         const persistentCache = this._getNameResolutionCache();
         let value: string | undefined;
-        let anyResolverCanHandle = false;
         // Whether any resolver that could handle the name actually produced an answer (a record, or a
         // definitive "no record"). Distinguishes "the resolvers agree there is nothing here" from "we never
         // got an answer because every one of them errored". See issue #353.
         let anyResolverAnswered = false;
         const resolverErrors: Record<string, { provider: string; error: Error }> = {};
 
-        for (const nameResolver of nameResolvers) {
-            if (!nameResolver.canResolve({ name })) continue;
-            anyResolverCanHandle = true;
-
-            // A resolver answers for the normalized spelling of a name only, and throws when asked for any other
-            // (asking would also be pointless: names are compared as exact strings, so the record of the
-            // normalized name is not this name's record). That is a definitive "no record", not a failure to
-            // retry, and this is the one place every resolve goes through. Issue #673.
-            if (!isNameNormalizedForResolver({ name, nameResolver })) {
-                anyResolverAnswered = true;
-                continue;
-            }
-
+        for (const nameResolver of applicableResolvers) {
             // Persistent cache lookup (skipped when cache.maxAge === 0; obeys cache.maxAge threshold)
             const cached = await persistentCache.get({
                 name,
@@ -1271,10 +1268,6 @@ export class BaseClientsManager {
                 }
                 break;
             }
-        }
-
-        if (!anyResolverCanHandle) {
-            throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name });
         }
 
         // Every resolver that could handle this name errored, so we never learned anything about it. This is
