@@ -230,7 +230,6 @@ describeSkipIfRpc("v51 -> v52 DB migration (the unpin queue becomes the unrefere
 
     it("starts the grace period of the pages when the community publishes", () => {
         const thirtyMinutesMs = 30 * 60 * 1000;
-        // @ts-expect-error not implemented yet
         dbHandler!.startGraceOfCidsSupersededBeforePublish();
         expect(dbHandler!.queryCidsQueuedForUnpin(Date.now())).to.deep.equal([]);
         expect(dbHandler!.queryCidsQueuedForUnpin(Date.now() + thirtyMinutesMs)).to.have.lengthOf(8);

@@ -122,7 +122,8 @@ export async function unpinStaleCids(
     // flag: only a cycle whose record was generated after the purge landed can have every
     // pre-purge cid in its queue (issue #336). Callers outside the publish cycle leave it unset,
     // which conservatively keeps the flag armed for the next publish cycle.
-    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number } = {}
+    // neverNamedOnly: only the pins a cycle left behind without ever naming them (see unpinPinsLeftUnreferenced).
+    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number; neverNamedOnly?: boolean } = {}
 ) {
     const log = community._log;
     const dbHandler = community._dbHandler;
@@ -138,10 +139,10 @@ export async function unpinStaleCids(
     // blocks get force-removed right after this function in updateCommunityIpnsIfNeeded, and kubo
     // refuses to rm a pinned block.
     const purgeFlushArmedAtMs = communitiesWithPendingPurgeFlush.get(community);
-    const flushGraceForPendingPurge = purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0;
+    const flushGraceForPendingPurge = !options.neverNamedOnly && (purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0);
     // Each queued cid carries the time its grace period ends, stored with it, so the wait survives a restart
     const cidsToUnpinNow = dbHandler.queryCidsQueuedForUnpin(
-        options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now()
+        options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now()
     );
     if (cidsToUnpinNow.length === 0) {
         log.trace(
@@ -197,8 +198,11 @@ export async function unpinPinsLeftUnreferenced(community: LocalCommunity): Prom
             `unpinPinsLeftUnreferenced: ${left} pins of community (${community.address}) were never named by a stored row or record, unpinning them`
         );
     // Every cycle, also when this one found nothing new: a pin whose removal failed in an earlier cycle is still due,
-    // and no other pass would try it again before the community publishes
-    await unpinStaleCids(community);
+    // and no other pass would try it again before the community publishes.
+    // Only those pins. A superseded cid was published, and until this community publishes again the record readers
+    // have may be the one that names it: those, and the flush of a pending purge, wait for the pass that follows a
+    // successful publish, as they did before this pass existed.
+    await unpinStaleCids(community, { neverNamedOnly: true });
 }
 
 export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { numOfRetries?: number }): Promise<string[]> {

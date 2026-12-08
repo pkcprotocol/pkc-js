@@ -125,6 +125,11 @@ const TABLES = Object.freeze({
 // Not in TABLES: no other table refers to it and a migration has nothing to convert in it.
 const UNREFERENCED_PINS_TABLE = "unreferencedPins";
 const UNREFERENCED_PINS_WRITE_SLICE = 500; // cids per statement, under SQLite's bound-parameter limit
+// The `unpinAfter` of a cid that stored rows stopped naming before the record that drops it was published: no time
+// yet. Readers hold the last record that went out, which names it, until the community publishes again, and that
+// can be a long while when publishing keeps failing or a migration is rebuilding a big board. Its grace period
+// starts at that publish (startGraceOfCidsSupersededBeforePublish). Later than any time, so it is never due by one.
+const UNPIN_AFTER_THE_NEXT_PUBLISH = Number.MAX_SAFE_INTEGER;
 
 // The page cids a stored `replies` or `posts` value names, read from the object or from its JSON as a row holds it.
 // Only page cids: the same value lists comment cids (commentCids), whose pins belong to their comments. The stored form
@@ -1282,7 +1287,7 @@ export class DbHandler {
             .prepare(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE replies IS NOT NULL`)
             .iterate() as Iterable<{ replies: string }>)
             cids.push(...pageCidsOfStoredPages(row.replies));
-        this.queueCidsForUnpin(cids);
+        this.queueCidsSupersededBeforePublish(cids);
     }
 
     // What the stored state is the only record of, and the migration is about to change: the posts pages, which are
@@ -1295,10 +1300,11 @@ export class DbHandler {
         const stored = this.keyvGet<{ posts?: unknown; _cidsToUnPin?: unknown }>(stateKey);
         if (!stored) return;
         this.runInWriteTransaction(() => {
-            this.queueCidsForUnpin([
-                ...pageCidsOfStoredPages(stored.posts),
-                ...(Array.isArray(stored._cidsToUnPin) ? stored._cidsToUnPin.filter((cid): cid is string => typeof cid === "string") : [])
-            ]);
+            // the posts pages are still what the published record names; the array was superseded and published before
+            this.queueCidsSupersededBeforePublish(pageCidsOfStoredPages(stored.posts));
+            this.queueCidsForUnpin(
+                Array.isArray(stored._cidsToUnPin) ? stored._cidsToUnPin.filter((cid): cid is string => typeof cid === "string") : []
+            );
             if ("_cidsToUnPin" in stored) this.keyvSet(stateKey, omit(stored, ["_cidsToUnPin"]));
         });
     }
@@ -1315,13 +1321,16 @@ export class DbHandler {
     }
 
     // Called before the cycle pins these, so a cycle that fails or a process that dies before it stores what names
-    // them leaves a row behind. A cid waiting to be unpinned is pinned again here, so it stops waiting.
+    // them leaves a row behind. A cid left by an earlier cycle (due at once) is pinned again here, so it stops being
+    // due. A superseded cid keeps the end of its grace period: it was published, readers of that record may still be
+    // fetching it, and a cycle that generates the same block again and then fails must not cut that short.
     recordPinsAboutToBeMade(cids: Iterable<string>): void {
         const unique = [...new Set(cids)];
         if (unique.length === 0) return;
         this._hasUnreferencedPinsTable({ create: true });
         const statement = this._prepareCached(
-            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, NULL) ON CONFLICT(cid) DO UPDATE SET unpinAfter = NULL`
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, NULL)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = CASE WHEN unpinAfter = 0 THEN NULL ELSE unpinAfter END`
         );
         this.runInWriteTransaction(() => {
             for (const cid of unique) statement.run(cid);
@@ -1345,6 +1354,20 @@ export class DbHandler {
         this.runInWriteTransaction(() => {
             for (const cid of unique) statement.run(cid, unpinAfterMs);
         });
+    }
+
+    // Rows stopped naming these, and the record that drops them is not published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH
+    queueCidsSupersededBeforePublish(cids: Iterable<string>): void {
+        this.queueCidsForUnpin(cids, UNPIN_AFTER_THE_NEXT_PUBLISH);
+    }
+
+    // The community has just published: what was waiting for that is superseded for readers from now
+    startGraceOfCidsSupersededBeforePublish(unpinAfterMs: number = Date.now() + UNPIN_GRACE_PERIOD_MS): void {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return;
+        this._prepareCached(`UPDATE ${UNREFERENCED_PINS_TABLE} SET unpinAfter = ? WHERE unpinAfter = ?`).run(
+            unpinAfterMs,
+            UNPIN_AFTER_THE_NEXT_PUBLISH
+        );
     }
 
     // The pins of a cycle that did not get to store what names them: every row still without a time when the next
@@ -1769,7 +1792,7 @@ export class DbHandler {
                 const stored = storedReplies.get(update.cid) as { replies: string | null } | undefined;
                 if (stored?.replies) for (const cid of pageCidsOfStoredPages(stored.replies)) replyPagesNamedBefore.add(cid);
             }
-            this.queueCidsForUnpin([...replyPagesNamedBefore].filter((cid) => !replyPagesNamedNow.has(cid)));
+            this.queueCidsSupersededBeforePublish([...replyPagesNamedBefore].filter((cid) => !replyPagesNamedNow.has(cid)));
             this.forgetPinsNowReferenced(replyPagesNamedNow);
             for (const update of items) {
                 // Create default object with null values for all columns

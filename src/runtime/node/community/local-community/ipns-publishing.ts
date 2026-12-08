@@ -410,6 +410,8 @@ async function publishCommunityRecordToIpns(
     // The stats and the posts pages of the superseded record go with it. _postsAllPageCids still lists the pages of
     // the record stored in the DB at this point, so this is also what a restarted community supersedes (issue #671).
     const newPostsPageCids = new Set(Object.values(build.newPostsAllPageCids ?? {}).flat());
+    // and so do the reply pages the stored rows stopped naming before this publish, whose grace period starts now
+    community._dbHandler.startGraceOfCidsSupersededBeforePublish();
     community._dbHandler.queueCidsForUnpin([
         ...(community.updateCid && community.updateCid !== file.path ? [community.updateCid] : []),
         ...(community.statsCid && community.statsCid !== newCommunityRecord.statsCid ? [community.statsCid] : []),
