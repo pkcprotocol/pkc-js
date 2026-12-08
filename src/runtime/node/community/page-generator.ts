@@ -34,7 +34,7 @@ import { MAX_PAGE_SIZE_BYTES } from "../../../pages/page-size.js";
 import type { PageSortScope } from "../../../community/types.js";
 import type { CommunityIpfsType } from "../../../community/types.js";
 import { cleanUpBeforePublishing, signCommentUpdateForChallengeVerification } from "../../../signer/signatures.js";
-import { deriveCommentIpfsFromCommentTableRow } from "../util.js";
+import { allSettledThenThrowFirst, deriveCommentIpfsFromCommentTableRow } from "../util.js";
 import { sha256 } from "js-sha256";
 
 export type PageOptions = {
@@ -717,7 +717,8 @@ export class PageGenerator {
         // Full generation. Preloaded first, then the others, each in configured order; IPFS adds run in parallel
         // under one byte budget for the pages in flight.
         const budget = new PageBytesBudget(serializedEntryCacheBudgetBytes());
-        const results = await Promise.all([
+        // every sort settles before a failure leaves: an add still running would pin after the cycle cleaned up
+        const results = await allSettledThenThrowFirst([
             ...preloaded.map(({ sort, chunks }) =>
                 this._addChunksToIpfs({ chunks, sortName: sort.sortName, serialized, embedFirst: true, source, budget })
             ),

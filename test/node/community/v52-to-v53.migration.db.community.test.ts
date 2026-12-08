@@ -1,4 +1,4 @@
-import { it, beforeAll, afterAll, expect } from "vitest";
+import { it, beforeAll, beforeEach, afterAll, expect } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import fs from "node:fs";
 import path from "node:path";
@@ -206,7 +206,8 @@ describeSkipIfRpc("v52 -> v53 DB migration (the unpin queue becomes the unrefere
 
     it("queues nothing else: not the comments the pages list, nor the record and stats the state still names", () => {
         expect(queuedCids()).to.have.lengthOf(8);
-        expect(queuedCids()).to.not.include.members([POST_CID, REPLY_CID, "QmV53UpdateCid", "QmV53StatsCid"]);
+        const queuedNow = new Set(queuedCids());
+        expect([POST_CID, REPLY_CID, "QmV53UpdateCid", "QmV53StatsCid"].filter((cid) => queuedNow.has(cid))).to.deep.equal([]);
     });
 
     // The record readers have still names every one of these pages until the community publishes again, and the
@@ -215,7 +216,8 @@ describeSkipIfRpc("v52 -> v53 DB migration (the unpin queue becomes the unrefere
         const pages = queuedCids().filter((cid) => cid.includes("Page"));
         expect(pages).to.have.lengthOf(6);
         const tenYearsMs = 10 * 365 * 24 * 60 * 60 * 1000;
-        expect(dbHandler!.queryCidsQueuedForUnpin(Date.now() + tenYearsMs)).to.not.include.members(pages);
+        const dueWithinTenYears = new Set(dbHandler!.queryCidsQueuedForUnpin(Date.now() + tenYearsMs));
+        expect(pages.filter((cid) => dueWithinTenYears.has(cid))).to.deep.equal([]);
     });
 
     it("keeps the grace period of the cids that were superseded before the upgrade", () => {
@@ -484,6 +486,11 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
 
     afterAll(() => dbHandler.destoryConnection());
 
+    // Each rule starts from an empty table and seeds the rows it needs, so any one of them can run alone
+    beforeEach(() => {
+        getPrivate(dbHandler)._db.exec("DELETE FROM unreferencedPins");
+    });
+
     it("a pin about to be made has no time, and is not in the unpin queue", () => {
         dbHandler.recordPinsAboutToBeMade(["QmPageA", "QmPageB", "QmPageA"]);
         expect(rows()).to.deep.equal([
@@ -495,22 +502,24 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
     });
 
     it("a pin a stored row names is forgotten", () => {
+        dbHandler.recordPinsAboutToBeMade(["QmPageA", "QmPageB"]);
         dbHandler.forgetPinsNowReferenced(["QmPageA"]);
         expect(rows()).to.deep.equal([{ cid: "QmPageB", unpinAfter: null }]);
     });
 
     it("a pin nothing came to name is due at once when the next cycle starts", () => {
+        dbHandler.recordPinsAboutToBeMade(["QmPageB"]);
         expect(dbHandler.queuePinsLeftUnreferenced()).to.equal(1);
         expect(dbHandler.queryCidsQueuedForUnpin(Date.now())).to.deep.equal(["QmPageB"]);
         expect(dbHandler.queuePinsLeftUnreferenced()).to.equal(0);
     });
 
     it("a queued cid the cycle pins again stops waiting, and is not removed as unpinned", () => {
+        dbHandler.queueCidsForUnpin(["QmPageB"], 0); // left by an earlier cycle: due at once
         dbHandler.recordPinsAboutToBeMade(["QmPageB"]);
         expect(dbHandler.queryCidsQueuedForUnpin()).to.deep.equal([]);
         dbHandler.removeUnpinnedCidsFromQueue(["QmPageB"]);
         expect(rows()).to.deep.equal([{ cid: "QmPageB", unpinAfter: null }]);
-        dbHandler.forgetPinsNowReferenced(["QmPageB"]);
     });
 
     it("a superseded cid waits out its grace period, and queueing it again does not extend the wait", () => {
@@ -526,12 +535,14 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
     // The cid was published and superseded, so readers of that earlier record may still be fetching it. A cycle that
     // generates the same block again and then fails must not turn it into a pin nothing ever named.
     it("a superseded cid the cycle pins again keeps the end of its grace period", () => {
+        dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
         dbHandler.recordPinsAboutToBeMade(["QmSuperseded"]);
         expect(dbHandler.queuePinsLeftUnreferenced()).to.equal(0);
         expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: 10 }]);
     });
 
     it("a queued cid a stored row names again is forgotten, so it is not unpinned", () => {
+        dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
         dbHandler.forgetPinsNowReferenced(["QmSuperseded"]);
         expect(rows()).to.deep.equal([]);
     });
@@ -540,7 +551,6 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
         dbHandler.queueCidsForUnpin(["QmUnpinned1", "QmUnpinned2"], 0);
         dbHandler.removeUnpinnedCidsFromQueue(["QmUnpinned1"]);
         expect(dbHandler.queryCidsQueuedForUnpin()).to.deep.equal(["QmUnpinned2"]);
-        dbHandler.removeUnpinnedCidsFromQueue(["QmUnpinned2"]);
     });
 
     it("takes more cids in one call than SQLite binds in one statement", () => {

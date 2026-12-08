@@ -21,6 +21,7 @@ import {
     waitTillReplyInParentPages
 } from "../../../dist/node/test/test-util.js";
 import env from "../../../dist/node/version.js";
+import { calculateIpfsCid } from "../../../dist/node/ipfs-cid.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -492,6 +493,81 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         await waitTillReplyInParentPages(secondReply as never, pkc);
         await afterMigration.stop();
         await expectNoLeakedPins(afterMigration.address);
+    });
+
+    // The posts of a slice are calculated at the same time, and so are their reply pages' adds to Kubo. When one add
+    // gives up (Kubo refusing it through every retry), the cycle fails while the add of another post's page is still
+    // on its way, and that add pins its page after stop() has unpinned the pins the failed cycle left behind.
+    it("after a failed cycle whose sibling page add lands after stop() has unpinned what the cycle left", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post: refusedPost } = await publishPostWithReply(community, pkc);
+        const { post: heldPost } = await publishPostWithReply(community, pkc);
+
+        const client = kuboClientOf(pkc);
+        const addBefore = client.add;
+        const refusedMarker = `refused-${Date.now()}`;
+        const heldMarker = `held-${Date.now()}`;
+        let heldContent: string | undefined;
+        let releaseHeldAdd!: () => void;
+        const heldAddMayGo = new Promise<void>((resolve) => (releaseHeldAdd = resolve));
+        let heldAddSettled: Promise<unknown> | undefined;
+        let refusals = 0;
+        client.add = (async (...args: Parameters<KuboClient["add"]>) => {
+            const content = typeof args[0] === "string" ? args[0] : undefined;
+            // only reply pages: a reply's own block has no comments list
+            const isReplyPage = Boolean(args[1]?.pin && content?.startsWith('{"comments"'));
+            if (isReplyPage && content!.includes(refusedMarker)) {
+                refusals++;
+                throw Error("pin-set invariant test: kubo refusing the add of a reply page");
+            }
+            if (isReplyPage && content!.includes(heldMarker) && heldContent === undefined) {
+                heldContent = content;
+                const held = (async () => {
+                    await heldAddMayGo;
+                    return addBefore(...args);
+                })();
+                heldAddSettled = held.catch(() => {});
+                return held;
+            }
+            return addBefore(...args);
+        }) as KuboClient["add"];
+        community.on("error", () => {});
+        try {
+            // The refused post first: its cycle fails, so the next cycle calculates it again together with the held post
+            const refusedReply = await publishRandomReply({
+                parentComment: refusedPost as CommentIpfsWithCidDefined,
+                pkc,
+                commentProps: { content: refusedMarker }
+            });
+            await refusedReply.stop();
+            await vi.waitFor(() => expect(refusals).to.be.at.least(1), { timeout: 60_000, interval: 100 });
+            const heldReply = await publishRandomReply({
+                parentComment: heldPost as CommentIpfsWithCidDefined,
+                pkc,
+                commentProps: { content: heldMarker }
+            });
+            await heldReply.stop();
+            await vi.waitFor(() => expect(heldContent).to.be.a("string"), { timeout: 60_000, interval: 100 });
+            // The held add goes once stop() has unpinned what the failed cycle left, or, if the cycle waits for it,
+            // after the refused adds have used their retries (the first try and three more, 14 seconds apart in all)
+            const dbHandler = community._dbHandler;
+            const removeUnpinnedCidsFromQueue = dbHandler.removeUnpinnedCidsFromQueue.bind(dbHandler);
+            const heldCid = await calculateIpfsCid(heldContent!);
+            dbHandler.removeUnpinnedCidsFromQueue = (cids) => {
+                removeUnpinnedCidsFromQueue(cids);
+                if ([...cids].includes(heldCid)) releaseHeldAdd();
+            };
+            const stopping = community.stop();
+            await Promise.race([heldAddMayGo, new Promise((resolve) => setTimeout(resolve, 20_000))]);
+            releaseHeldAdd();
+            await stopping;
+            dbHandler.removeUnpinnedCidsFromQueue = removeUnpinnedCidsFromQueue;
+        } finally {
+            releaseHeldAdd();
+            await heldAddSettled;
+            client.add = addBefore;
+        }
+        await expectNoLeakedPins(community.address);
     });
 
     it("after delete(), nothing the community pinned is still pinned", async () => {

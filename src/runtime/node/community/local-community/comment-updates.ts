@@ -7,7 +7,7 @@ import { calculateInlineRepliesBudget } from "../../util.js";
 import { cleanUpBeforePublishing, signCommentUpdate, verifyCommentUpdate } from "../../../../signer/signatures.js";
 import { PKCError } from "../../../../pkc-error.js";
 import { getAuthorNameFromWire } from "../../../../publications/publication-author.js";
-import { deriveDbReplies } from "../../util.js";
+import { allSettledThenThrowFirst, deriveDbReplies } from "../../util.js";
 import { commentUpdateToDbRow } from "../comment-update-row.js";
 import type {
     CommentsTableRow,
@@ -286,7 +286,8 @@ export async function updateCommentsThatNeedToBeUpdated(
             if (slice.length === 0) continue;
             const calculated = community._dbHandler.queryCalculatedCommentUpdates({ comments: slice, authorMemo });
             const stored = community._dbHandler.queryCommentUpdateTimestampBucketRepliesByCids(slice.map((comment) => comment.cid));
-            const sliceResults = await Promise.all(
+            // every post of the slice settles before a failure leaves: a page add still running would pin after cleanup
+            const sliceResults = await allSettledThenThrowFirst(
                 slice.map((comment) =>
                     limit(() =>
                         calculateNewCommentUpdate({
