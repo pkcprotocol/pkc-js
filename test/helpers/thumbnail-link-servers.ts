@@ -15,6 +15,15 @@ import forge from "node-forge";
 // Test links use .example hostnames, which never resolve, so a page or image can only be reached through the
 // proxy. The origins also record which client port each request came from, and the proxy records the ports it
 // connected from, so a test can assert that nothing reached an origin without going through the proxy.
+//
+// Without a proxy, getThumbnailPropsOfLink fetches with linkpeek's createPinnedFetch, which resolves each hostname
+// itself, refuses any private answer and connects to the address it checked. Test files for that path mock
+// linkpeek/node so that the real createPinnedFetch resolves with lookupThumbnailTestHost (see
+// get-thumbnail-props-of-link-without-proxy.test.ts). Test hostnames then resolve to THUMBNAIL_TEST_PUBLIC_ADDRESS,
+// except THUMBNAIL_TEST_PRIVATE_DNS_HOST, which resolves to 127.0.0.1. createPinnedFetch refuses 127.0.0.1, so the
+// origin cannot be given as the answer: while the servers are open, a connection to a test hostname goes to the HTTP
+// origin's port, and an answer of THUMBNAIL_TEST_PUBLIC_ADDRESS is swapped for 127.0.0.1 after createPinnedFetch has
+// checked it. Nothing is ever sent to THUMBNAIL_TEST_PUBLIC_ADDRESS.
 
 export const THUMBNAIL_TEST_IMAGE_WIDTH = 640;
 export const THUMBNAIL_TEST_IMAGE_HEIGHT = 360;
@@ -25,6 +34,19 @@ export const THUMBNAIL_TEST_HTTPS_PAGE_HOST = "thumbnail-https-test.example";
 export const THUMBNAIL_TEST_HTTPS_IMAGE_HOST = "thumbnail-https-image-test.example";
 // The host that pages without og:image dimensions point their image at, over plain http
 export const THUMBNAIL_TEST_HTTP_IMAGE_HOST = "thumbnail-image-test.example";
+// What lookupThumbnailTestHost answers for a test hostname: a public address, which createPinnedFetch accepts
+export const THUMBNAIL_TEST_PUBLIC_ADDRESS = "1.2.3.4";
+// A public-looking hostname that lookupThumbnailTestHost resolves to 127.0.0.1
+export const THUMBNAIL_TEST_PRIVATE_DNS_HOST = "thumbnail-private-dns-test.example";
+
+const isTestHostname = (hostname: string): boolean => hostname.endsWith(".example");
+
+// The lookup that test files pass to createPinnedFetch. It answers only for test hostnames, so a link that is not one
+// fails instead of reaching the network.
+export const lookupThumbnailTestHost = async (hostname: string): Promise<{ address: string; family: 4 }[]> => {
+    if (!isTestHostname(hostname)) throw new Error(`lookupThumbnailTestHost only resolves .example hostnames, not ${hostname}`);
+    return [{ address: hostname === THUMBNAIL_TEST_PRIVATE_DNS_HOST ? "127.0.0.1" : THUMBNAIL_TEST_PUBLIC_ADDRESS, family: 4 }];
+};
 
 const OG_IMAGE_WITH_DIMENSIONS = "https://images.example/thumbnail.png";
 
@@ -137,6 +159,8 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             else if (req.url === "/page-with-private-og-image") sendHtml(pageWithoutDimensions(`http://127.0.0.1:${originPort}/image.png`));
             else if (req.url === "/page-with-sized-private-og-image")
                 sendHtml(pageWithDimensions(`http://127.0.0.1:${originPort}/image.png`));
+            else if (req.url === "/page-with-private-dns-og-image")
+                sendHtml(pageWithoutDimensions(`http://${THUMBNAIL_TEST_PRIVATE_DNS_HOST}/image.png`));
             else if (req.url === "/page-with-redirecting-og-image")
                 sendHtml(pageWithoutDimensions(`http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/redirect-image-to-loopback`));
             else if (req.url === "/body-image")
@@ -232,6 +256,30 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     const defaultCaCertificates = tls.getCACertificates("default");
     tls.setDefaultCACertificates([...defaultCaCertificates, certificate.cert]);
 
+    // Sends the connections createPinnedFetch opens for test hostnames to the HTTP origin (see the top of this file).
+    // createPinnedFetch connects with http.request({ agent: false, lookup }), which calls net.createConnection
+    const createConnection = net.createConnection;
+    const toOrigin = (address: string): string => (address === THUMBNAIL_TEST_PUBLIC_ADDRESS ? "127.0.0.1" : address);
+    net.createConnection = ((options: net.TcpNetConnectOpts, ...rest: unknown[]) => {
+        const checkedLookup = options?.lookup;
+        if (typeof options === "object" && options.host && isTestHostname(options.host) && checkedLookup) {
+            // The answer is swapped only after createPinnedFetch's lookup has checked it
+            const lookup: net.LookupFunction = (hostname, lookupOptions, callback) =>
+                checkedLookup(hostname, lookupOptions, (error, address, family) => {
+                    if (error) callback(error, address, family);
+                    else if (Array.isArray(address))
+                        callback(
+                            null,
+                            address.map((entry) => ({ ...entry, address: toOrigin(entry.address) })),
+                            family
+                        );
+                    else callback(null, toOrigin(address), family);
+                });
+            options = { ...options, port: originPort, lookup };
+        }
+        return Reflect.apply(createConnection, net, [options, ...rest]);
+    }) as typeof net.createConnection;
+
     return {
         originPort,
         proxyUrl: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
@@ -247,6 +295,7 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             hugePageBytesSent = 0;
         },
         close: async () => {
+            net.createConnection = createConnection;
             tls.setDefaultCACertificates(defaultCaCertificates);
             for (const server of servers) server.closeAllConnections();
             for (const server of servers) await new Promise((resolve) => server.close(resolve));
