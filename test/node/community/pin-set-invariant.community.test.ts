@@ -122,7 +122,12 @@ async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address:
         // pair per community that a later start pins again and delete() unpins, so not a leak while it exists
         if (content.startsWith("floodsub:")) continue;
         const stillPinned = await isPinned(client, cid);
-        if (!named.has(cid) && stillPinned) leaked.push(`${cid} ${content}`);
+        // A stats record is a handful of counters with nothing of the community in it, so communities of other suites
+        // running against the same node publish the very same block and can pin it at any moment (every new community
+        // starts from the all-zero one). Its pin says nothing about this community's bookkeeping; a stats cid this
+        // community lost track of would still show in its table, which is checked separately.
+        const sharedWithOtherCommunities = content.startsWith('{"allActiveUserCount"');
+        if (!named.has(cid) && stillPinned && !sharedWithOtherCommunities) leaked.push(`${cid} ${content}`);
         // The other direction: unpinning what the database names takes it away from readers at the next GC
         if (named.has(cid) && !stillPinned) namedButNotPinned.push(`${cid} ${content}`);
     }
@@ -356,6 +361,60 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             client.block.rm = blockRm;
         }
         await expectNoLeakedPins(community.address);
+    });
+
+    // The cycle stores a comment's new reply pages before it publishes the record that names them. While publishing
+    // keeps failing, the record readers have is the last one that went out, and it names the old pages: they are
+    // superseded for readers only from the next successful publish, however long that takes.
+    it("keeps the reply pages of the last published record pinned while publishing keeps failing, past the grace period", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        const { post } = await publishPostWithReply(community, pkc);
+        const replyPagesOf = (cid: string): string[] => {
+            const db = new Database(path.join(pkc.dataPath!, "communities", community.address), { readonly: true });
+            try {
+                const row = db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(cid) as { replies: string };
+                return Object.values(JSON.parse(row.replies) as Record<string, { allPageCids?: string[] }>).flatMap(
+                    (sort) => sort.allPageCids ?? []
+                );
+            } finally {
+                db.close();
+            }
+        };
+        const pagesOfPublishedRecord = replyPagesOf(post.cid!);
+        expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
+
+        const client = kuboClientOf(pkc);
+        const namePublish = client.name.publish;
+        let failedPublishes = 0;
+        client.name.publish = (async () => {
+            failedPublishes++;
+            throw Error("pin-set invariant test: the IPNS publish fails");
+        }) as typeof client.name.publish;
+        community.on("error", () => {});
+        const failedPublishesReach = (count: number) =>
+            vi.waitFor(() => expect(failedPublishes).to.be.at.least(count), { timeout: 60_000, interval: 100 });
+        try {
+            await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+            await failedPublishesReach(1);
+            expect(replyPagesOf(post.cid!), "the failed cycle should have stored new reply pages").to.not.deep.equal(
+                pagesOfPublishedRecord
+            );
+
+            // more than the grace period later, and publishing still fails
+            vi.useFakeTimers({ toFake: ["Date"] });
+            vi.setSystemTime(Date.now() + 31 * 60 * 1000);
+            const failedSoFar = failedPublishes;
+            await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+            await failedPublishesReach(failedSoFar + 2); // a whole cycle has started and ended since the clock moved
+
+            const notPinned: string[] = [];
+            for (const cid of pagesOfPublishedRecord) if (!(await isPinned(client, cid))) notPinned.push(cid);
+            expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
+        } finally {
+            vi.useRealTimers();
+            client.name.publish = namePublish;
+            await community.stop();
+        }
     });
 
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {

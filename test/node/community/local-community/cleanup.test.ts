@@ -723,15 +723,30 @@ describe("cleanup: unpinPinsLeftUnreferenced", () => {
         expect(unpinQueue.unpinAfterByCid.size).to.equal(0);
     });
 
-    it("leaves a superseded cid pinned while its grace period lasts", async () => {
+    // A superseded cid was published, so it is let go of by the pass that follows a successful publish: until
+    // then the record readers have may be the one that names it. This pass runs before anything is published.
+    it("leaves a superseded cid pinned, during its grace period and after it", async () => {
         const unpinQueue = createFakeUnpinQueue();
-        unpinQueue.queueCidsForUnpin(["QmSuperseded"]);
+        unpinQueue.queueCidsForUnpin(["QmSupersededRecently"]);
+        unpinQueue.queueCidsForUnpin(["QmSupersededLongAgo"], Date.now() - 1000);
         const pinRm = vi.fn(async (_cid: string) => {});
 
         await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
 
         expect(pinRm).not.toHaveBeenCalled();
-        expect(unpinQueue.queryCidsQueuedForUnpin()).to.deep.equal(["QmSuperseded"]);
+        expect(unpinQueue.queryCidsQueuedForUnpin()).to.have.members(["QmSupersededRecently", "QmSupersededLongAgo"]);
+    });
+
+    it("does not flush the queue of a pending purge, which waits for the record that drops the purged content", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.queueCidsForUnpin(["QmSuperseded"]);
+        const pinRm = vi.fn(async (_cid: string) => {});
+        const community = communityWith(unpinQueue, pinRm);
+        community._blocksToRm.push("QmPurged");
+
+        await unpinPinsLeftUnreferenced(community);
+
+        expect(pinRm).not.toHaveBeenCalled();
     });
 });
 

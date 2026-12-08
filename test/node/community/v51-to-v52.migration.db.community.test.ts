@@ -209,12 +209,29 @@ describeSkipIfRpc("v51 -> v52 DB migration (the unpin queue becomes the unrefere
         expect(queuedCids()).to.not.include.members([POST_CID, REPLY_CID, "QmV52UpdateCid", "QmV52StatsCid"]);
     });
 
-    it("gives each of them the grace period of a superseded cid, which a reader may still be fetching", () => {
+    // The record readers have still names every one of these pages until the community publishes again, and the
+    // first cycle after a migration rebuilds every CommentUpdate before it does, which takes a while on a big board
+    it("does not let the pages become due before the community has published again, however long that takes", () => {
+        const pages = queuedCids().filter((cid) => cid.includes("Page"));
+        expect(pages).to.have.lengthOf(6);
+        const tenYearsMs = 10 * 365 * 24 * 60 * 60 * 1000;
+        expect(dbHandler!.queryCidsQueuedForUnpin(Date.now() + tenYearsMs)).to.not.include.members(pages);
+    });
+
+    it("keeps the grace period of the cids that were superseded before the upgrade", () => {
         const thirtyMinutesMs = 30 * 60 * 1000;
-        for (const row of queued) {
+        const supersededBefore = queued.filter((row) => row.cid.includes("SupersededBeforeTheUpgrade"));
+        expect(supersededBefore).to.have.lengthOf(2);
+        for (const row of supersededBefore) {
             expect(row.unpinAfter, row.cid).to.be.at.least(migrationStartedAtMs + thirtyMinutesMs);
             expect(row.unpinAfter, row.cid).to.be.at.most(Date.now() + thirtyMinutesMs);
         }
+    });
+
+    it("starts the grace period of the pages when the community publishes", () => {
+        const thirtyMinutesMs = 30 * 60 * 1000;
+        // @ts-expect-error not implemented yet
+        dbHandler!.startGraceOfCidsSupersededBeforePublish();
         expect(dbHandler!.queryCidsQueuedForUnpin(Date.now())).to.deep.equal([]);
         expect(dbHandler!.queryCidsQueuedForUnpin(Date.now() + thirtyMinutesMs)).to.have.lengthOf(8);
     });
@@ -445,6 +462,14 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
         expect(dbHandler.queryCidsQueuedForUnpin(999)).to.deep.equal([]);
         expect(dbHandler.queryCidsQueuedForUnpin(1000)).to.deep.equal(["QmSuperseded"]);
         dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
+        expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: 10 }]);
+    });
+
+    // The cid was published and superseded, so readers of that earlier record may still be fetching it. A cycle that
+    // generates the same block again and then fails must not turn it into a pin nothing ever named.
+    it("a superseded cid the cycle pins again keeps the end of its grace period", () => {
+        dbHandler.recordPinsAboutToBeMade(["QmSuperseded"]);
+        expect(dbHandler.queuePinsLeftUnreferenced()).to.equal(0);
         expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: 10 }]);
     });
 
