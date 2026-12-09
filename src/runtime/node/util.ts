@@ -58,8 +58,11 @@ export const getDefaultCommunityDbConfig = async (communityAddress: string, pkc:
 const THUMBNAIL_FETCH_TIMEOUT_MS = 10_000;
 const THUMBNAIL_PAGE_MAX_BYTES = 2_000_000;
 const THUMBNAIL_IMAGE_MAX_BYTES = 2_000_000;
+const THUMBNAIL_URL_MAX_LENGTH = 2000;
 const THUMBNAIL_MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const isPositiveDimension = (value: number | undefined): value is number =>
+    typeof value === "number" && Number.isFinite(value) && value > 0;
 
 let pinnedThumbnailFetch: typeof globalThis.fetch | undefined;
 
@@ -155,19 +158,21 @@ async function _getThumbnailPropsOfLink(
     if (!thumbnailOg) return undefined;
 
     try {
+        // Reject overly long URLs before validateUrl and before publishing them as thumbnailUrl
+        if (thumbnailOg.thumbnailUrl.length > THUMBNAIL_URL_MAX_LENGTH)
+            throw new Error(`The thumbnail URL is longer than ${THUMBNAIL_URL_MAX_LENGTH} characters`);
         // Readers' clients load the published thumbnail, so it gets the same address check as the probe even when
         // the page already gives the size and nothing here fetches it
         validateUrl(thumbnailOg.thumbnailUrl);
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
-        if (typeof thumbnailHeight !== "number" || thumbnailHeight === 0 || isNaN(thumbnailHeight)) {
+        if (!isPositiveDimension(thumbnailWidth) || !isPositiveDimension(thumbnailHeight)) {
             const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl, timeoutMs);
-            if (probedDimensions) {
-                thumbnailHeight = probedDimensions.height;
-                thumbnailWidth = probedDimensions.width;
-            }
+            thumbnailWidth = probedDimensions?.width;
+            thumbnailHeight = probedDimensions?.height;
         }
-        if (typeof thumbnailWidth !== "number" || typeof thumbnailHeight !== "number") return { thumbnailUrl: thumbnailOg.thumbnailUrl };
+        if (!isPositiveDimension(thumbnailWidth) || !isPositiveDimension(thumbnailHeight))
+            return { thumbnailUrl: thumbnailOg.thumbnailUrl };
         return { thumbnailUrl: thumbnailOg.thumbnailUrl, thumbnailUrlHeight: thumbnailHeight, thumbnailUrlWidth: thumbnailWidth };
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK", {

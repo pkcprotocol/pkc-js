@@ -118,7 +118,7 @@
         "js-sha512": "0.9.0",
         "libp2p": "3.5.1",
         "limiter-es6-compat": "2.1.2",
-        "linkpeek": "3.6.3",
+        "linkpeek": "3.6.6",
         "localforage": "1.10.0",
         "lodash.merge": "4.6.2",
         "multiformats": "14.0.7",

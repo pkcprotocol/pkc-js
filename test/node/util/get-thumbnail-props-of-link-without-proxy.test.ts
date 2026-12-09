@@ -1,3 +1,4 @@
+import net, { type AddressInfo } from "node:net";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import type { PinnedFetchOptions } from "linkpeek/node";
@@ -216,6 +217,64 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
                 });
                 expect(servers.originRequestUrls()).to.deep.equal([path]);
                 await vi.waitFor(() => expect(servers.originRequests[0].connectionClosed).to.equal(true), { timeout: 2000 });
+            });
+        }
+
+        it("rejects an og:image URL longer than 2,000 characters", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-long-og-image-test.example/page-with-long-og-image", community);
+
+            expect(props).to.equal(undefined);
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-long-og-image"]);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+        });
+
+        it("probes dimensions when og:image:width is 0 instead of returning a zero width", async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const props = await getThumbnailPropsOfLink("http://thumbnail-zero-width-test.example/page-with-zero-width", community);
+
+            expect(emit).not.toHaveBeenCalled();
+            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-zero-width", "/image.png"]);
+            expect(props).to.deep.equal({
+                thumbnailUrl: `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`,
+                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+            });
+        });
+
+        for (const [label, rawResponse] of [
+            ["an out-of-range HTTP status code (999)", "HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n"],
+            ["a reason phrase with a control byte", "HTTP/1.1 200 a\x01b\r\nContent-Length: 0\r\n\r\n"]
+        ]) {
+            it(`emits the thumbnail error and returns undefined on ${label}`, async () => {
+                const rawServer = net.createServer((socket) => {
+                    socket.on("error", () => {});
+                    socket.once("data", () => {
+                        socket.end(rawResponse);
+                    });
+                });
+                await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", resolve));
+                const rawPort = (rawServer.address() as AddressInfo).port;
+                const { community, emit } = createFakeCommunity();
+
+                try {
+                    const props = await getThumbnailPropsOfLink(
+                        `http://thumbnail-bad-status-test.example:${rawPort}/`,
+                        community,
+                        undefined,
+                        { timeoutMs: SHORT_TIMEOUT_MS }
+                    );
+
+                    expect(props).to.equal(undefined);
+                    expect(emit).toHaveBeenCalledOnce();
+                    expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK");
+                    expect(emit.mock.calls[0][1].details.error.code).to.equal("FETCH_FAILED");
+                } finally {
+                    await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+                }
             });
         }
     });
