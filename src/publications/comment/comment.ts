@@ -894,8 +894,17 @@ export class Comment
     async startCommentUpdateCommunitySubscription() {
         if (this.state === "stopped") return; // we may have called stop() before reaching comment update subscription and after loading commentipfs
         if (this.depth === 0) {
-            if (!this._communityForUpdating)
-                this._communityForUpdating = await this._clientsManager._createCommunityInstanceWithStateTranslation({ byPublicKey: true });
+            if (!this._communityForUpdating) {
+                const updateAttempt = this._updateAttempt;
+                const communityForUpdating = await this._clientsManager._createCommunityInstanceWithStateTranslation({ byPublicKey: true });
+                if (this.state !== "updating" || updateAttempt !== this._updateAttempt) {
+                    // A stop() during the attach found nothing to release, so this loop releases what it attached,
+                    // or an updating community would keep the listener count it gained and never stop (#695)
+                    await this._clientsManager.cleanUpUpdatingCommunityInstance(communityForUpdating);
+                    return;
+                }
+                this._communityForUpdating = communityForUpdating;
+            }
 
             if (this.state !== "updating") return; // there are cases where stop() is called in parallel
             if (this._communityForUpdating.community.state === "stopped") {
@@ -1405,9 +1414,11 @@ export class Comment
         // clean up _communityForUpdating subscriptions
         if (this._communityForUpdating) {
             // this post instance is pkc._updatingComments[cid] and it's updating
-
-            await this._clientsManager.cleanUpUpdatingCommunityInstance();
+            // Released before the await: a stop() overlapping this one (destroy() while a reply's stop() cascades
+            // into this post) must find nothing left to clean up (#695)
+            const communityForUpdating = this._communityForUpdating;
             this._communityForUpdating = undefined;
+            await this._clientsManager.cleanUpUpdatingCommunityInstance(communityForUpdating);
             untrackUpdatingComment(this._pkc, this);
             this._invalidCommentUpdateMfsPaths.clear();
         }
