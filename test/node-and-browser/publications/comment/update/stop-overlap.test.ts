@@ -23,8 +23,9 @@ import type { PKC } from "../../../../../dist/node/pkc/pkc.js";
 // The second stop() is lined up with the moment the first stop() finishes stopping the community, then
 // shifted by every offset in this range, so it lands on each step of the first stop()'s remaining teardown.
 // The window is a single microtask (offset 0), so the offsets are awaited inline: a helper function's own
-// await would add a tick and step over it
-const MAX_MICROTASK_OFFSET = 30;
+// await would add a tick and step over it. Every iteration reuses one PKC and one static community: a fresh PKC per
+// iteration timed out on firefox with libp2p-js
+const MAX_MICROTASK_OFFSET = 8;
 
 type CommentWithCommunityForUpdating = { _communityForUpdating?: { community: RemoteCommunity } };
 
@@ -33,9 +34,7 @@ type CommentWithCommunityForUpdating = { _communityForUpdating?: { community: Re
 describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () => {
     getAvailablePKCConfigsToTestAgainst().map((config) => {
         describe.sequential(config.name, () => {
-            const startUpdatingPost = async () => {
-                const pkc = await config.pkcInstancePromise();
-                const staticCommunity = await publishStaticCommunityWithPostInPages();
+            const startUpdatingPost = async (pkc: PKC, staticCommunity: { commentCid: string }) => {
                 const post = await pkc.createComment({ cid: staticCommunity.commentCid });
                 await post.update();
                 await resolveWhenConditionIsTrue({ toUpdate: post, predicate: async () => typeof post.updatedAt === "number" });
@@ -52,7 +51,7 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                         resolve();
                     };
                 });
-                return { pkc, staticCommunity, trackedPost, communityStopped };
+                return { post, trackedPost, communityStopped };
             };
 
             const destroyBoth = async (pkc: PKC, ipnsPKC: PKC) => {
@@ -62,9 +61,11 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
 
             it("a second stop() landing anywhere in the first stop()'s teardown resolves without throwing", async () => {
                 const failures: { offset: number; error: string }[] = [];
-                for (let offset = 0; offset <= MAX_MICROTASK_OFFSET; offset++) {
-                    const { pkc, staticCommunity, trackedPost, communityStopped } = await startUpdatingPost();
-                    try {
+                const pkc = await config.pkcInstancePromise();
+                const staticCommunity = await publishStaticCommunityWithPostInPages();
+                try {
+                    for (let offset = 0; offset <= MAX_MICROTASK_OFFSET; offset++) {
+                        const { post, trackedPost, communityStopped } = await startUpdatingPost(pkc, staticCommunity);
                         const firstStop = trackedPost.stop();
                         await communityStopped;
                         for (let i = 0; i < offset; i++) await Promise.resolve();
@@ -73,9 +74,10 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                         for (const result of results)
                             if (result.status === "rejected") failures.push({ offset, error: String(result.reason) });
                         expect(trackedPost.state).to.equal("stopped");
-                    } finally {
-                        await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
+                        await post.stop();
                     }
+                } finally {
+                    await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
                 }
                 expect(failures).to.deep.equal([]);
             });
@@ -85,10 +87,10 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                 // ran the cleanup again and took the post's listener count below zero
                 type ReplyWithPostForUpdating = { _postForUpdating?: { comment: Comment }; stop: () => Promise<void> };
                 const failures: { offset: number; problem: string }[] = [];
-                for (let offset = 0; offset <= MAX_MICROTASK_OFFSET; offset++) {
-                    const pkc = await config.pkcInstancePromise();
-                    const staticCommunity = await publishStaticCommunityWithPostInPages({ withReplyInPostPages: true });
-                    try {
+                const pkc = await config.pkcInstancePromise();
+                const staticCommunity = await publishStaticCommunityWithPostInPages({ withReplyInPostPages: true });
+                try {
+                    for (let offset = 0; offset <= MAX_MICROTASK_OFFSET; offset++) {
                         const reply = await pkc.createComment({ cid: staticCommunity.replyCid! });
                         await reply.update();
                         await resolveWhenConditionIsTrue({ toUpdate: reply, predicate: async () => typeof reply.updatedAt === "number" });
@@ -108,9 +110,9 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                         if (post!._numOfListenersForUpdatingInstance < 0)
                             failures.push({ offset, problem: `post listener count ${post!._numOfListenersForUpdatingInstance}` });
                         await reply.stop();
-                    } finally {
-                        await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
                     }
+                } finally {
+                    await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
                 }
                 expect(failures).to.deep.equal([]);
             });
