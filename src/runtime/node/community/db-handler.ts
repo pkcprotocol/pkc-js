@@ -3226,8 +3226,9 @@ export class DbHandler {
     // The latest edit each comment's own author published, one read for the batch
     private _queryLatestAuthorEditsByCids(
         comments: Pick<CommentsTableRow, "cid" | "authorSignerAddress">[]
-    ): Map<string, CommentEditPubsubMessagePublication> {
-        const result = new Map<string, CommentEditPubsubMessagePublication>();
+    ): Map<string, NonNullable<CommentUpdateType["edit"]>> {
+        const result = new Map<string, NonNullable<CommentUpdateType["edit"]>>();
+        const latestEditSeen = new Set<string>();
         const authorOf = new Map(comments.map((comment) => [comment.cid, comment.authorSignerAddress]));
         const commentEditFields = keys(CommentEditPubsubMessagePublicationSchema.shape);
         for (const { placeholders, params } of this._cidChunks(comments.map((comment) => comment.cid))) {
@@ -3235,13 +3236,21 @@ export class DbHandler {
                 `SELECT * FROM ${TABLES.COMMENT_EDITS} WHERE commentCid IN (${placeholders}) AND isAuthorEdit = 1 ORDER BY rowid DESC`
             ).all(...params) as CommentEditsTableRow[];
             for (const row of rows) {
-                if (result.has(row.commentCid) || authorOf.get(row.commentCid) !== row.authorSignerAddress) continue;
+                if (latestEditSeen.has(row.commentCid) || authorOf.get(row.commentCid) !== row.authorSignerAddress) continue;
+                latestEditSeen.add(row.commentCid);
                 const parsed = this._spreadExtraProps(this._parseCommentEditsRow(row));
                 const signedKeys = parsed.signature.signedPropertyNames as CommentEditSignature["signedPropertyNames"];
-                result.set(
-                    row.commentCid,
-                    pick(parsed, ["signature", ...signedKeys, ...commentEditFields]) as CommentEditPubsubMessagePublication
-                );
+                const edit = pick(parsed, ["signature", ...signedKeys, ...commentEditFields]) as CommentEditPubsubMessagePublication;
+                // Every client rejects a CommentUpdate whose edit has no communityPublicKey (issue #689), so attaching such an
+                // edit would make the comment's update invalid. The store refuses one, so only a row written before that
+                // can lack it; leave its edit out (and do not fall back to an older one) rather than freeze the comment
+                if (typeof edit.communityPublicKey !== "string") {
+                    this._log.error(
+                        `Leaving the latest author edit of comment ${row.commentCid} out of its CommentUpdate: the stored edit has no communityPublicKey`
+                    );
+                    continue;
+                }
+                result.set(row.commentCid, { ...edit, communityPublicKey: edit.communityPublicKey });
             }
         }
         return result;

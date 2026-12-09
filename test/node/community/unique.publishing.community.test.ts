@@ -194,7 +194,10 @@ class InMemoryDbHandlerMock {
             extraProps,
             ...edit
         } = row;
-        return { ...edit, ...extraProps } as CommentEditPubsubMessagePublication;
+        // Like the real DB: an undefined field (e.g. author, when the edit has none) is stored as NULL and read back
+        // absent, not as a key. Kept, it would count as a field outside signedPropertyNames in the store gate
+        const definedFields = Object.fromEntries(Object.entries(edit).filter(([, value]) => value !== undefined));
+        return { ...definedFields, ...extraProps } as CommentEditPubsubMessagePublication;
     }
 
     // comment moderation helpers
