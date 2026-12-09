@@ -7,7 +7,7 @@ import { calculateInlineRepliesBudget } from "../../util.js";
 import { cleanUpBeforePublishing, signCommentUpdate, verifyCommentUpdate } from "../../../../signer/signatures.js";
 import { PKCError } from "../../../../pkc-error.js";
 import { getAuthorNameFromWire } from "../../../../publications/publication-author.js";
-import { deriveDbReplies } from "../../util.js";
+import { allSettledThenThrowFirst, deriveDbReplies } from "../../util.js";
 import { commentUpdateToDbRow } from "../comment-update-row.js";
 import type {
     CommentsTableRow,
@@ -148,15 +148,8 @@ export async function calculateNewCommentUpdate(opts: {
     const allPageCids =
         generatedRepliesPages && !("singlePreloadedPage" in generatedRepliesPages) ? generatedRepliesPages.allPageCids : undefined;
 
-    // Unpin old page CIDs that are no longer in the new generation
-    {
-        const oldDbReplies = storedCommentUpdate?.replies as Record<string, DbRepliesSortEntry> | undefined;
-        const oldCids = new Set(oldDbReplies ? Object.values(oldDbReplies).flatMap((sort) => sort?.allPageCids ?? []) : []);
-        const newCids = new Set(allPageCids ? Object.values(allPageCids).flat() : []);
-        for (const cid of oldCids) {
-            if (!newCids.has(cid)) community._cidsToUnPin.add(cid);
-        }
-    }
+    // The reply pages this generation supersedes are queued for unpin where the row naming them is replaced
+    // (DbHandler.upsertCommentUpdates), not here: this cycle can still fail before it stores the row (issue #671)
 
     const newCommentUpdate: CommentUpdateType = {
         ...commentUpdatePriorToSigning,
@@ -293,7 +286,8 @@ export async function updateCommentsThatNeedToBeUpdated(
             if (slice.length === 0) continue;
             const calculated = community._dbHandler.queryCalculatedCommentUpdates({ comments: slice, authorMemo });
             const stored = community._dbHandler.queryCommentUpdateTimestampBucketRepliesByCids(slice.map((comment) => comment.cid));
-            const sliceResults = await Promise.all(
+            // every post of the slice settles before a failure leaves: a page add still running would pin after cleanup
+            const sliceResults = await allSettledThenThrowFirst(
                 slice.map((comment) =>
                     limit(() =>
                         calculateNewCommentUpdate({

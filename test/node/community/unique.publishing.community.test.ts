@@ -1,3 +1,4 @@
+import { createFakeUnpinQueue } from "../../helpers/fake-unpin-queue.js";
 import { beforeAll, afterAll, beforeEach, afterEach, it } from "vitest";
 import { ensurePublicationIsSigned, generateMockPost, mockPKC, publishWithExpectedResult } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
@@ -23,6 +24,15 @@ import type { VotePubsubMessagePublication, VotesTableRowInsert } from "../../..
 import type { CommunityEditPubsubMessagePublication } from "../../../dist/node/publications/community-edit/types.js";
 
 class InMemoryDbHandlerMock {
+    // the unpin queue is a table of the community's database (issue #671)
+    private _unpinQueue = createFakeUnpinQueue();
+    recordPinsAboutToBeMade = this._unpinQueue.recordPinsAboutToBeMade;
+    forgetPinsNowReferenced = this._unpinQueue.forgetPinsNowReferenced;
+    queueCidsForUnpin = this._unpinQueue.queueCidsForUnpin;
+    queuePinsLeftUnreferenced = this._unpinQueue.queuePinsLeftUnreferenced;
+    queryCidsQueuedForUnpin = this._unpinQueue.queryCidsQueuedForUnpin;
+    countCidsQueuedForUnpin = this._unpinQueue.countCidsQueuedForUnpin;
+    removeUnpinnedCidsFromQueue = this._unpinQueue.removeUnpinnedCidsFromQueue;
     comments: CommentsTableRowInsert[] = [];
     commentEdits: CommentEditsTableRowInsert[] = [];
     commentModerations: CommentModerationsTableRowInsert[] = [];

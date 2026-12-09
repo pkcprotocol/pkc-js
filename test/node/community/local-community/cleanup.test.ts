@@ -6,6 +6,7 @@
 //   - export shape for the remaining functions
 // Full coverage lives in the integration suite (test/node/community/garbage.collection.community.test.ts etc.).
 
+import { createFakeUnpinQueue } from "../../../helpers/fake-unpin-queue.js";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import {
@@ -17,6 +18,7 @@ import {
     repinCommentUpdateIfNeeded,
     repinCommentsIPFSIfNeeded,
     rmUnneededMfsPaths,
+    unpinPinsLeftUnreferenced,
     unpinStaleCids
 } from "../../../../dist/node/runtime/node/community/local-community/cleanup.js";
 import Storage from "../../../../dist/node/runtime/node/storage.js";
@@ -44,14 +46,14 @@ describe("cleanup: export shape", () => {
 });
 
 describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
-    it("adds the comment cid to _cidsToUnPin and _blocksToRm", async () => {
-        const cidsToUnPin = new Set<string>();
+    it("queues the comment cid for unpin and adds it to _blocksToRm", async () => {
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const mfsPathsToRemove = new Set<string>();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: mfsPathsToRemove,
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -63,19 +65,19 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
 
         await addAllCidsUnderPurgedCommentToBeRemoved(community, purged);
 
-        expect(cidsToUnPin.has("QmPurged")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmPurged")).to.equal(true);
         expect(blocksToRm).to.deep.equal(["QmPurged"]);
         expect(mfsPathsToRemove.size).to.equal(0);
     });
 
     it("adds the post-update MFS path when commentUpdate has a postUpdatesBucket", async () => {
-        const cidsToUnPin = new Set<string>();
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const mfsPathsToRemove = new Set<string>();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: mfsPathsToRemove,
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -93,13 +95,13 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
         expect(mfsPathsToRemove.has("/community.bso/postUpdates/86400/QmPurged/update")).to.equal(true);
     });
 
-    it("adds reply allPageCids to _cidsToUnPin and _blocksToRm", async () => {
-        const cidsToUnPin = new Set<string>();
+    it("queues reply allPageCids for unpin and adds them to _blocksToRm", async () => {
+        const unpinQueue = createFakeUnpinQueue();
         const blocksToRm: string[] = [];
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: cidsToUnPin,
+            _dbHandler: unpinQueue,
             _blocksToRm: blocksToRm,
             _mfsPathsToRemove: new Set<string>(),
             _mfsPathRemovalWatchers: new Set<Set<string>>()
@@ -117,9 +119,9 @@ describe("cleanup: addAllCidsUnderPurgedCommentToBeRemoved", () => {
 
         await addAllCidsUnderPurgedCommentToBeRemoved(community, purged);
 
-        expect(cidsToUnPin.has("QmReply1")).to.equal(true);
-        expect(cidsToUnPin.has("QmReply2")).to.equal(true);
-        expect(cidsToUnPin.has("QmReply3")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply1")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply2")).to.equal(true);
+        expect(unpinQueue.unpinAfterByCid.has("QmReply3")).to.equal(true);
         // The post cid is appended first, then each reply cid is pushed onto _blocksToRm.
         expect(blocksToRm).to.include("QmPurged");
         expect(blocksToRm).to.include("QmReply1");
@@ -152,9 +154,8 @@ describe("cleanup: purgeDisapprovedCommentsOlderThan", () => {
             _mfsPathsToRemove: new Set<string>(),
             _mfsPathRemovalWatchers: new Set<Set<string>>(),
             _blocksToRm: [] as string[],
-            _cidsToUnPin: new Set<string>(),
             updateCid: undefined,
-            _dbHandler: { purgeDisapprovedCommentsOlderThan: purgeSpy },
+            _dbHandler: { ...createFakeUnpinQueue(), purgeDisapprovedCommentsOlderThan: purgeSpy },
             _clientsManager: { getDefaultKuboRpcClient: rmUnneededMfsPathsSpy }
         } as unknown as LocalCommunity;
 
@@ -668,18 +669,84 @@ describe("cleanup: _describeReclaimedSpace", () => {
 });
 
 describe("cleanup: unpinStaleCids", () => {
-    it("is a no-op when _cidsToUnPin is empty", async () => {
+    it("is a no-op when nothing is queued for unpin", async () => {
         const getDefaultKuboRpcClient = vi.fn();
         const community = {
             _log: testLog,
             address: "community.bso",
-            _cidsToUnPin: new Set<string>(),
+            _dbHandler: createFakeUnpinQueue(),
             _clientsManager: { getDefaultKuboRpcClient }
         } as unknown as LocalCommunity;
 
         await unpinStaleCids(community);
 
         expect(getDefaultKuboRpcClient).not.toHaveBeenCalled();
+    });
+});
+
+describe("cleanup: unpinPinsLeftUnreferenced", () => {
+    const communityWith = (unpinQueue: ReturnType<typeof createFakeUnpinQueue>, pinRm: (cid: string) => Promise<void>) =>
+        ({
+            _log: testLog,
+            address: "community.bso",
+            _dbHandler: unpinQueue,
+            _blocksToRm: [] as string[],
+            _clientsManager: { getDefaultKuboRpcClient: () => ({ _client: { pin: { rm: pinRm } } }) }
+        }) as unknown as LocalCommunity;
+
+    it("unpins what a cycle pinned and never came to name", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.recordPinsAboutToBeMade(["QmLeftBehind"]);
+        const pinRm = vi.fn(async (_cid: string) => {});
+
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm.mock.calls.map((call) => call[0])).to.deep.equal(["QmLeftBehind"]);
+        expect(unpinQueue.unpinAfterByCid.size).to.equal(0);
+    });
+
+    // A community whose cycles keep failing never reaches the unpin pass of the publish step, so this is the only
+    // pass that can try again a pin whose removal failed
+    it("tries again a due cid whose unpin failed in an earlier cycle, when this cycle left nothing new behind", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.recordPinsAboutToBeMade(["QmLeftBehind"]);
+        const failingPinRm = vi.fn(async (_cid: string) => {
+            throw Error("kubo is busy");
+        });
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, failingPinRm));
+        expect(unpinQueue.queryCidsQueuedForUnpin(Date.now())).to.deep.equal(["QmLeftBehind"]);
+
+        const pinRm = vi.fn(async (_cid: string) => {});
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm.mock.calls.map((call) => call[0])).to.deep.equal(["QmLeftBehind"]);
+        expect(unpinQueue.unpinAfterByCid.size).to.equal(0);
+    });
+
+    // A superseded cid was published, so it is let go of by the pass that follows a successful publish: until
+    // then the record readers have may be the one that names it. This pass runs before anything is published.
+    it("leaves a superseded cid pinned, during its grace period and after it", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.queueCidsForUnpin(["QmSupersededRecently"]);
+        unpinQueue.queueCidsForUnpin(["QmSupersededLongAgo"], Date.now() - 1000);
+        const pinRm = vi.fn(async (_cid: string) => {});
+
+        await unpinPinsLeftUnreferenced(communityWith(unpinQueue, pinRm));
+
+        expect(pinRm).not.toHaveBeenCalled();
+        expect(unpinQueue.queryCidsQueuedForUnpin()).to.have.members(["QmSupersededRecently", "QmSupersededLongAgo"]);
+    });
+
+    it("does not flush the queue of a pending purge, which waits for the record that drops the purged content", async () => {
+        const unpinQueue = createFakeUnpinQueue();
+        unpinQueue.queueCidsForUnpin(["QmSuperseded"]);
+        const pinRm = vi.fn(async (_cid: string) => {});
+        const community = communityWith(unpinQueue, pinRm);
+        community._blocksToRm.push("QmPurged");
+
+        await unpinPinsLeftUnreferenced(community);
+
+        expect(pinRm).not.toHaveBeenCalled();
     });
 });
 

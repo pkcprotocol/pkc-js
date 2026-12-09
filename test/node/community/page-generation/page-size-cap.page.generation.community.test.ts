@@ -1,3 +1,4 @@
+import { createFakeUnpinQueue } from "../../../helpers/fake-unpin-queue.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import Logger from "@pkcprotocol/pkc-logger";
 import { it } from "vitest";
@@ -41,6 +42,7 @@ describeSkipIfRpc("page-generator page size cap (#360)", () => {
         const pageGenerator = new PageGenerator({
             address: "page-size-cap-test",
             _log: testLog,
+            _dbHandler: createFakeUnpinQueue(), // each page is recorded there before it is pinned (issue #671)
             _clientsManager: {
                 getDefaultKuboRpcClient: () => ({
                     _client: {

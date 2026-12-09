@@ -240,7 +240,7 @@ async function assertStoredCommentIsVerbatim(opts: {
         clientsManager: community._clientsManager
     });
     if (storedCid === commentCid && storedValidity.valid) return;
-    community._cidsToUnPin.add(commentCid);
+    community._dbHandler.queueCidsForUnpin([commentCid]);
     const error = new PKCError("ERR_COMMUNITY_CANNOT_STORE_PUBLICATION_VERBATIM", {
         cid: commentCid,
         storedCid,
@@ -422,7 +422,7 @@ export async function storeCommentModeration(
         if (community.updateCid) {
             // need to remove any update cids with reference to purged comment
             community._blocksToRm.push(community.updateCid);
-            community._cidsToUnPin.add(community.updateCid);
+            community._dbHandler.queueCidsForUnpin([community.updateCid]);
         }
         community._communityUpdateTrigger = true;
 
@@ -605,7 +605,7 @@ export async function storeComment(
         community._dbHandler.hasCommentWithSignatureEncoded(signatureEncoded)
     );
     if (isCommentDuplicate) {
-        community._cidsToUnPin.add(commentCid);
+        community._dbHandler.queueCidsForUnpin([commentCid]);
         throw new PKCError("ERR_DUPLICATE_COMMENT", { file, commentIpfs, commentPubsub });
     }
 

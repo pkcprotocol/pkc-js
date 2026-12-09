@@ -15,7 +15,6 @@ const testLog = Logger({ namespace: "pkc-js:test:unique" });
 interface FakeCommunity {
     address: string;
     _pkc: { noData: boolean };
-    _cidsToUnPin: Set<string>;
     _blocksToRm: string[];
     _mfsPathsToRemove: Set<string>;
     _log: typeof testLog;
@@ -67,7 +66,6 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
         const fakeCommunity: FakeCommunity = {
             address: communityAddress,
             _pkc: fakePKC,
-            _cidsToUnPin: new Set<string>(),
             _blocksToRm: [],
             _mfsPathsToRemove: new Set<string>(),
             _log: testLog,
@@ -75,7 +73,6 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
             _calculateLocalMfsPathForCommentUpdate: () => "",
             async _addOldPageCidsToCidsToUnpin() {},
             _addAllCidsUnderPurgedCommentToBeRemoved(purgedCommentAndCommentUpdate: PurgedCommentTableRows) {
-                this._cidsToUnPin.add(purgedCommentAndCommentUpdate.commentTableRow.cid);
                 this._blocksToRm.push(purgedCommentAndCommentUpdate.commentTableRow.cid);
                 if (typeof purgedCommentAndCommentUpdate.commentUpdateTableRow?.postUpdatesBucket === "number") {
                     const localCommentUpdatePath = this._calculateLocalMfsPathForCommentUpdate();
@@ -87,6 +84,7 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
             }
         };
         const handler = new DbHandler(fakeCommunity as unknown as LocalCommunity);
+        Object.assign(fakeCommunity, { _dbHandler: handler }); // the unpin queue is a table of the community's database
         await handler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
         await handler.createOrMigrateTablesIfNeeded();
         return handler;
@@ -251,8 +249,7 @@ describeSkipIfRpc("db-handler duplicate signature purge during migration", funct
         const commentDuplicatesAfter = rowsWithSignature("comments", "signature", ["signature"], "comment-duplicate");
         expect(commentDuplicatesAfter.map((row) => row.cid)).to.deep.equal([commentOriginal.cid]);
 
-        const unpinnedCids = Array.from(dbHandlerWithPrivate._community._cidsToUnPin);
-        expect(unpinnedCids).to.include(commentDuplicate.cid);
+        expect(dbHandler.queryCidsQueuedForUnpin()).to.include(commentDuplicate.cid);
     });
 
     it("purges duplicate comment edit signatures during migrations", async () => {

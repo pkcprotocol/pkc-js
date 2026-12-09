@@ -30,7 +30,8 @@ import { isDefaultChallengeStructure } from "./local-community/defaults.js";
 import {
     addAllCidsUnderPurgedCommentToBeRemoved,
     flushUnpinGracePeriodOnNextUnpin,
-    queueCleanupOfCommentPurgedWithoutRemovingItsBlocks
+    queueCleanupOfCommentPurgedWithoutRemovingItsBlocks,
+    UNPIN_GRACE_PERIOD_MS
 } from "./local-community/cleanup.js";
 import { updateDbInternalState } from "./local-community/db-state.js";
 import { getPKCAddressFromPublicKey, getPKCAddressFromPublicKeySync } from "../../../signer/util.js";
@@ -115,6 +116,55 @@ const TABLES = Object.freeze({
     COMMENT_EDITS: "commentEdits",
     PSEUDONYMITY_ALIASES: "pseudonymityAliases"
 });
+
+// Every cid this community has pinned in Kubo that no row or record of this database names (issue #671). Kubo never
+// collects a pinned block, so a pin that is in neither place can never be let go of: one production repo held 1.49
+// million of them. `unpinAfter` NULL is a pin the cycle is making, written before the pin and deleted in the
+// transaction that stores the row or record naming it; one still here when the next cycle starts was never named. A
+// time (ms) is a cid that was superseded, unpinned once it passes (the grace period of issue #305).
+// Not in TABLES: no other table refers to it and a migration has nothing to convert in it.
+const UNREFERENCED_PINS_TABLE = "unreferencedPins";
+const UNREFERENCED_PINS_WRITE_SLICE = 500; // cids per statement, under SQLite's bound-parameter limit
+// The `unpinAfter` of a cid that stored rows stopped naming before the record that drops it was published: no time
+// yet. Readers hold the last record that went out, which names it, until the community publishes again, and that
+// can be a long while when publishing keeps failing or a migration is rebuilding a big board. Its grace period
+// starts at that publish (startGraceOfCidsSupersededBeforePublish). Later than any time, so it is never due by one.
+const UNPIN_AFTER_THE_NEXT_PUBLISH = Number.MAX_SAFE_INTEGER;
+
+// The page cids a stored `replies` or `posts` value names, read from the object or from its JSON as a row holds it.
+// Only page cids: the same value lists comment cids (commentCids), whose pins belong to their comments. The stored form
+// is one entry per sort with allPageCids; a value from before that form (until v38) is the wire form, with pageCids
+// and the preloaded pages.
+function pageCidsOfStoredPages(stored: unknown): string[] {
+    let pages: unknown = stored;
+    if (typeof stored === "string") {
+        try {
+            pages = JSON.parse(stored);
+        } catch {
+            return []; // an unreadable value names nothing that can be unpinned
+        }
+    }
+    if (!pages || typeof pages !== "object") return [];
+    const cids: string[] = [];
+    const addStrings = (values: unknown) => {
+        if (values && typeof values === "object")
+            for (const value of Object.values(values)) if (typeof value === "string") cids.push(value);
+    };
+    const addNextCid = (entry: unknown) => {
+        if (entry && typeof entry === "object" && "nextCid" in entry && typeof entry.nextCid === "string") cids.push(entry.nextCid);
+    };
+    for (const [key, entry] of Object.entries(pages)) {
+        if (!entry || typeof entry !== "object") continue;
+        // Every entry is read as a stored sort entry, even under a key of the wire form: settings.pages can name a sort
+        // pages or pageCids. The two readings cannot mix up: a stored entry holds arrays and strings, not page objects
+        if ("allPageCids" in entry) addStrings(entry.allPageCids);
+        addNextCid(entry); // the stored form before it listed every page: the first page that is not preloaded
+        if (key === "pageCids") addStrings(entry);
+        // the wire form's preloaded pages: a preloaded sort is not in pageCids, so its next page is named only here
+        if (key === "pages") for (const page of Object.values(entry)) addNextCid(page);
+    }
+    return [...new Set(cids)];
+}
 
 // The address an alias row's original public key derives to, or null when the key is malformed (kept, never looked up)
 // A moderation's `author` that sets the author's ban: a positive timestamp, future (a ban) or past (an unban).
@@ -684,25 +734,33 @@ export class DbHandler {
         let backupDbPath: string | undefined;
         const dbExistsAlready = fs.existsSync(dbPath);
 
+        if (needToMigrate && dbExistsAlready && currentDbVersion > 0) {
+            backupDbPath = path.join(
+                path.dirname(dbPath),
+                ".backup_before_migration",
+                `${path.basename(dbPath)}.${currentDbVersion}.${timestamp()}`
+            );
+            if (!fs.existsSync(path.dirname(backupDbPath))) await fs.promises.mkdir(path.dirname(backupDbPath), { recursive: true });
+            // Through the open connection, which is not closed: start() migrates on the connection it runs on
+            await this._timeMigrationStep(`Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`, () =>
+                this._db.backup(backupDbPath!)
+            );
+        }
+
+        // After the copy, which is the database as the version it came from left it: creating the table moves the cids
+        // an older stored state had waiting to be unpinned into it. Before the migration, which queues into it.
+        this._hasUnreferencedPinsTable({ create: true });
+
         if (needToMigrate) {
-            if (dbExistsAlready && currentDbVersion > 0) {
-                backupDbPath = path.join(
-                    path.dirname(dbPath),
-                    ".backup_before_migration",
-                    `${path.basename(dbPath)}.${currentDbVersion}.${timestamp()}`
-                );
-                if (!fs.existsSync(path.dirname(backupDbPath))) await fs.promises.mkdir(path.dirname(backupDbPath), { recursive: true });
-                // Through the open connection, which is not closed: start() migrates on the connection it runs on
-                await this._timeMigrationStep(`Copying db ${path.basename(dbPath)} to ${backupDbPath} before migration`, () =>
-                    this._db.backup(backupDbPath!)
-                );
-            }
             this._db.exec("PRAGMA foreign_keys = OFF");
             const tablesToDrop = ["challengeRequests", "challenges", "challengeAnswers", "challengeVerifications", "signers"];
             for (const tableName of tablesToDrop) this._db.exec(`DROP TABLE IF EXISTS ${tableName}`);
             // The table about to be dropped is the only record of where the comments a purge below takes are published
             if (currentDbVersion < 50) this._queueCleanupOfCommentsAMigrationWillPurge(this._signedForAnEthName());
             if (currentDbVersion < 52) this._queueCleanupOfCommentsAMigrationWillPurge(IN_THE_PRE_RENAME_FORMAT);
+            // and of every reply page the community has pinned: the rebuilt rows name new pages (issue #671)
+            this._queueReplyPagesOfCommentUpdatesForUnpin();
+            this._queueWhatTheStoredStateNamesForUnpin();
             this._db.exec(`DROP TABLE IF EXISTS ${TABLES.COMMENT_UPDATES}`);
         }
 
@@ -1161,10 +1219,10 @@ export class DbHandler {
     // table, the only place that says where those files and pages are, and the purge runs after the tables are
     // rewritten. Without it the purged posts' files would stay in postUpdates, which the community's record points at,
     // and keep being served.
-    // The queue is also written to the community's stored state, in one commit and before the table is dropped. A
-    // process that dies anywhere after this point, during the migration or before its first publish cycle has cleaned
-    // up, finds the queue again on its next start; the migration, if it runs again, purges what is left and queues
-    // the same things.
+    // The cids go into the unreferencedPins table and the MFS paths into the community's stored state, before the table
+    // is dropped. A process that dies anywhere after this point, during the migration or before its first publish cycle
+    // has cleaned up, finds them again on its next start; the migration, if it runs again, purges what is left and
+    // queues the same things.
     // Read on the schema the DB has before the migration, and limited to the comments that go: the ones `purged`
     // selects and everything under them.
     private _queueCleanupOfCommentsAMigrationWillPurge(purged: MigrationPurgeSelection) {
@@ -1205,18 +1263,227 @@ export class DbHandler {
         }
         // Unpinned in the first cycle after the upgrade, not after the grace period a superseded cid gets
         flushUnpinGracePeriodOnNextUnpin(this._community);
-        // A community that has comments has a stored state. Merged into it as the publish cycle would store it
+        // The cids are queued in their table by now. A community that has comments has a stored state, and the MFS
+        // paths are merged into it as the publish cycle would store it
         const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
         this.runInWriteTransaction(() => {
             if (!this.keyvHas(stateKey)) return;
-            const stored = this.keyvGet<{ _cidsToUnPin?: string[]; _mfsPathsToRemove?: string[] }>(stateKey);
+            const stored = this.keyvGet<{ _mfsPathsToRemove?: string[] }>(stateKey);
             if (!stored) return;
             this.keyvSet(stateKey, {
                 ...stored,
-                _cidsToUnPin: [...new Set([...(stored._cidsToUnPin ?? []), ...this._community._cidsToUnPin])],
                 _mfsPathsToRemove: [...new Set([...(stored._mfsPathsToRemove ?? []), ...this._community._mfsPathsToRemove])]
             });
         });
+    }
+
+    // The table of a database that has it, created for one that does not when `create` is set. A community can be
+    // opened without being migrated (delete() does, and it unpins everything through this queue), and a read-only
+    // database cannot be given the table: its queue reads as empty.
+    private _unreferencedPinsTableReady = false;
+    private _hasUnreferencedPinsTable({ create }: { create: boolean }): boolean {
+        if (this._unreferencedPinsTableReady) return true;
+        if (!this._tableExists(UNREFERENCED_PINS_TABLE)) {
+            if (!create) return false;
+            this._createUnreferencedPinsTableIfMissing();
+            this._unreferencedPinsTableReady = true;
+            // A database created by an older version keeps what was waiting to be unpinned in its stored state. The
+            // migration moves it, but delete() opens a community without migrating it and unpins through this table.
+            this._queueWhatTheStoredStateNamesForUnpin();
+        }
+        return (this._unreferencedPinsTableReady = true);
+    }
+
+    private _createUnreferencedPinsTableIfMissing() {
+        this._db.exec(
+            `CREATE TABLE IF NOT EXISTS ${UNREFERENCED_PINS_TABLE} (
+                cid TEXT NOT NULL PRIMARY KEY,
+                unpinAfter INTEGER NULLABLE -- ms; NULL while the row or record that will name the cid is not stored yet
+            ) WITHOUT ROWID`
+        );
+    }
+
+    // What a migration is about to forget: the rows it drops are the only ones naming the reply pages pinned now, and
+    // the rows it rebuilds name the pages generated after it. Read on whatever schema the DB has before the migration.
+    private _queueReplyPagesOfCommentUpdatesForUnpin() {
+        if (!this._tableExists(TABLES.COMMENT_UPDATES)) return;
+        const columns = (this._db.pragma(`table_info(${TABLES.COMMENT_UPDATES})`) as { name: string }[]).map((column) => column.name);
+        if (!columns.includes("replies")) return;
+        // Read to the end before anything is written: the connection refuses a write while a read is still open on it
+        const cids: string[] = [];
+        for (const row of this._db
+            .prepare(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE replies IS NOT NULL`)
+            .iterate() as Iterable<{ replies: string }>)
+            cids.push(...pageCidsOfStoredPages(row.replies));
+        this.queueCidsSupersededBeforePublish(cids);
+    }
+
+    // What the stored state is the only record of, and the migration is about to change: the posts pages, which are
+    // generated again from the rebuilt rows, and the cids that were waiting to be unpinned in an array of the state
+    // before v53. Before the tables are migrated and the version is set, so a migration that fails anywhere after this
+    // has it done, and one that fails before it does it again.
+    private _queueWhatTheStoredStateNamesForUnpin() {
+        const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+        if (!this._keyv || !this.keyvHas(stateKey)) return;
+        const stored = this.keyvGet<{ posts?: unknown; _cidsToUnPin?: unknown }>(stateKey);
+        if (!stored) return;
+        this.runInWriteTransaction(() => {
+            // the posts pages are still what the published record names; the array was superseded and published before
+            this.queueCidsSupersededBeforePublish(pageCidsOfStoredPages(stored.posts));
+            this.queueCidsForUnpin(
+                Array.isArray(stored._cidsToUnPin) ? stored._cidsToUnPin.filter((cid): cid is string => typeof cid === "string") : []
+            );
+            if ("_cidsToUnPin" in stored) this.keyvSet(stateKey, omit(stored, ["_cidsToUnPin"]));
+        });
+    }
+
+    private _writeUnreferencedPins(cids: Iterable<string>, sqlFor: (placeholders: string) => string, ...params: number[]) {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0 || !this._hasUnreferencedPinsTable({ create: false })) return;
+        this.runInWriteTransaction(() => {
+            for (let i = 0; i < unique.length; i += UNREFERENCED_PINS_WRITE_SLICE) {
+                const slice = unique.slice(i, i + UNREFERENCED_PINS_WRITE_SLICE);
+                this._db.prepare(sqlFor(slice.map(() => "?").join(","))).run(...slice, ...params);
+            }
+        });
+    }
+
+    // Called before the cycle pins these, so a cycle that fails or a process that dies before it stores what names
+    // them leaves a row behind. A cid left by an earlier cycle (due at once) is pinned again here, so it stops being
+    // due. A superseded cid keeps the end of its grace period: it was published, readers of that record may still be
+    // fetching it, and a cycle that generates the same block again and then fails must not cut that short.
+    recordPinsAboutToBeMade(cids: Iterable<string>): void {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
+        const statement = this._prepareCached(
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, NULL)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = CASE WHEN unpinAfter = 0 THEN NULL ELSE unpinAfter END`
+        );
+        this.runInWriteTransaction(() => {
+            for (const cid of unique) statement.run(cid);
+        });
+    }
+
+    // A stored row or record names these now. Called in the transaction that stores it.
+    forgetPinsNowReferenced(cids: Iterable<string>): void {
+        this._writeUnreferencedPins(cids, (placeholders) => `DELETE FROM ${UNREFERENCED_PINS_TABLE} WHERE cid IN (${placeholders})`);
+    }
+
+    // Nothing stored names these anymore. An earlier time already set on a cid is kept.
+    queueCidsForUnpin(cids: Iterable<string>, unpinAfterMs: number = Date.now() + UNPIN_GRACE_PERIOD_MS): void {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
+        const statement = this._prepareCached(
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, ?)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = MIN(COALESCE(unpinAfter, excluded.unpinAfter), excluded.unpinAfter)`
+        );
+        this.runInWriteTransaction(() => {
+            for (const cid of unique) statement.run(cid, unpinAfterMs);
+        });
+    }
+
+    // Rows stopped naming these, and the record that drops them is not published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH.
+    // An earlier time already set on a cid is kept, as by queueCidsForUnpin.
+    queueCidsSupersededBeforePublish(cids: Iterable<string>): void {
+        this.queueCidsForUnpin(cids, UNPIN_AFTER_THE_NEXT_PUBLISH);
+    }
+
+    // The cids of a record whose publish errored: Kubo may have applied it, so readers can be pointed at it, and they
+    // wait for the next publish that succeeds. This replaces an earlier time on a cid: a block superseded before and
+    // still in its grace period (stats back at counts they had) can be named again by that record.
+    holdCidsOfARecordWhosePublishErrored(cids: Iterable<string>): void {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
+        const statement = this._prepareCached(
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, ?)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = excluded.unpinAfter`
+        );
+        this.runInWriteTransaction(() => {
+            for (const cid of unique) statement.run(cid, UNPIN_AFTER_THE_NEXT_PUBLISH);
+        });
+    }
+
+    // The community has just published: what was waiting for that is superseded for readers from now
+    startGraceOfCidsSupersededBeforePublish(unpinAfterMs: number = Date.now() + UNPIN_GRACE_PERIOD_MS): void {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return;
+        this._prepareCached(`UPDATE ${UNREFERENCED_PINS_TABLE} SET unpinAfter = ? WHERE unpinAfter = ?`).run(
+            unpinAfterMs,
+            UNPIN_AFTER_THE_NEXT_PUBLISH
+        );
+    }
+
+    // The pins of a cycle that did not get to store what names them: every row still without a time when the next
+    // cycle starts. Never published, so no reader holds them and they are due at once. Returns how many there were.
+    // A page serializes to the same cid whenever its content is the same, so a cycle that failed can have recorded a
+    // cid a stored row or record already names. Those are checked against everything stored and forgotten instead:
+    // unpinning one would take a page the community is publishing away from its readers. The check reads every
+    // CommentUpdate row, which is why it runs only when a cycle did leave something behind.
+    queuePinsLeftUnreferenced(): number {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
+        return this.runInWriteTransaction(() => {
+            const left = new Set(
+                (this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NULL`).all() as { cid: string }[]).map(
+                    (row) => row.cid
+                )
+            );
+            if (left.size === 0) return 0;
+            const named: string[] = [];
+            const noteIfLeft = (cid: unknown) => {
+                if (typeof cid === "string" && left.delete(cid)) named.push(cid);
+            };
+            for (const row of this._db
+                .prepare(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE replies IS NOT NULL`)
+                .iterate() as Iterable<{ replies: string }>)
+                for (const cid of pageCidsOfStoredPages(row.replies)) noteIfLeft(cid);
+            const stateKey = STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY];
+            const state = this.keyvHas(stateKey)
+                ? this.keyvGet<{ updateCid?: unknown; statsCid?: unknown; posts?: unknown }>(stateKey)
+                : undefined;
+            if (state) {
+                noteIfLeft(state.updateCid);
+                noteIfLeft(state.statsCid);
+                for (const cid of pageCidsOfStoredPages(state.posts)) noteIfLeft(cid);
+            }
+            this.forgetPinsNowReferenced(named);
+            return this._prepareCached(`UPDATE ${UNREFERENCED_PINS_TABLE} SET unpinAfter = 0 WHERE unpinAfter IS NULL`).run().changes;
+        });
+    }
+
+    // The queued cids whose time has passed, or, without a time, every queued cid but the ones still waiting for the next
+    // publish: the record readers have names those, so only delete(), which takes the whole community away, includes them.
+    queryCidsQueuedForUnpin(dueByMs?: number, { includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}): string[] {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return [];
+        const until = dueByMs ?? (includeAwaitingPublish ? UNPIN_AFTER_THE_NEXT_PUBLISH : UNPIN_AFTER_THE_NEXT_PUBLISH - 1);
+        const rows = this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND unpinAfter <= ?`).all(
+            until
+        ) as { cid: string }[];
+        return rows.map((row) => row.cid);
+    }
+
+    // Every row, whatever its time, read without a write: for delete() when the database refuses its writes
+    queryEveryUnreferencedPin(): string[] {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return [];
+        return (this._prepareCached(`SELECT cid FROM ${UNREFERENCED_PINS_TABLE}`).all() as { cid: string }[]).map((row) => row.cid);
+    }
+
+    countCidsQueuedForUnpin({ includeAwaitingPublish = false }: { includeAwaitingPublish?: boolean } = {}): number {
+        if (!this._hasUnreferencedPinsTable({ create: false })) return 0;
+        return (
+            this._prepareCached(
+                `SELECT COUNT(*) AS count FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND unpinAfter <= ?`
+            ).get(includeAwaitingPublish ? UNPIN_AFTER_THE_NEXT_PUBLISH : UNPIN_AFTER_THE_NEXT_PUBLISH - 1) as { count: number }
+        ).count;
+    }
+
+    // After their pins were removed. Not a cid the cycle recorded again meanwhile: that one is pinned.
+    removeUnpinnedCidsFromQueue(cids: Iterable<string>): void {
+        this._writeUnreferencedPins(
+            cids,
+            (placeholders) => `DELETE FROM ${UNREFERENCED_PINS_TABLE} WHERE unpinAfter IS NOT NULL AND cid IN (${placeholders})`
+        );
     }
 
     // What a migration's purge does with the publications `purged` selects: each comment goes with everything under it
@@ -1433,6 +1700,17 @@ export class DbHandler {
 
         const commentsOrderedByASC = this._db.prepare(`SELECT * FROM ${TABLES.COMMENTS} ORDER BY rowid ASC`).all() as CommentsTableRow[];
         const alreadyPurgedCids = new Set<string>();
+        // A purged comment, and every comment purged with it, leaves the pin on its CommentIpfs behind. Its rows are
+        // gone, so the queue written here is the only record of it left: without it the pin stayed for good, as it
+        // did for 4,546 comments one node purged in a migration (issue #671). The reply pages were queued before the
+        // migration dropped commentUpdates. Unpinned, the blocks go at the node's next garbage collection.
+        const purgeAndQueueForUnpin = (cid: string) => {
+            const purged = this.purgeComment(cid);
+            for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+            this.queueCidsForUnpin(
+                purged.flatMap((p) => [p.commentTableRow.cid, ...pageCidsOfStoredPages(p.commentUpdateTableRow?.replies)])
+            );
+        };
 
         for (const rawCommentRecord of commentsOrderedByASC) {
             if (alreadyPurgedCids.has(rawCommentRecord.cid)) continue;
@@ -1442,8 +1720,7 @@ export class DbHandler {
                 commentRecord = this._parseCommentsTableRow(rawCommentRecord);
             } catch (error) {
                 if (error instanceof ZodError) {
-                    const purged = this.purgeComment(rawCommentRecord.cid);
-                    for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                    purgeAndQueueForUnpin(rawCommentRecord.cid);
                     continue;
                 }
                 throw error;
@@ -1456,8 +1733,7 @@ export class DbHandler {
                     `_purgeCommentsWithInvalidSchema: Comment (${commentRecord.cid}) in DB has an invalid schema, will be purged.`,
                     e
                 );
-                const purged = this.purgeComment(commentRecord.cid);
-                for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                purgeAndQueueForUnpin(commentRecord.cid);
                 continue;
             }
             const validRes = await verifyCommentIpfs({
@@ -1470,8 +1746,7 @@ export class DbHandler {
                 log.error(
                     `_purgeCommentsWithInvalidSchema: Comment ${commentRecord.cid} in DB has invalid signature due to ${validRes.reason}. Will be purged.`
                 );
-                const purged = this.purgeComment(commentRecord.cid);
-                for (const p of purged) alreadyPurgedCids.add(p.commentTableRow.cid);
+                purgeAndQueueForUnpin(commentRecord.cid);
             }
         }
     }
@@ -1597,7 +1872,20 @@ export class DbHandler {
 
         const defaults = mapToObj(columnNames, (column) => [column, null]);
 
+        // The reply pages a row named before and names now. In the transaction that replaces the row, so a cycle that
+        // fails before this point neither queues pages its rows still name nor loses the ones it pinned (issue #671)
+        const storedReplies = this._prepareCached(`SELECT replies FROM ${TABLES.COMMENT_UPDATES} WHERE cid = ?`);
+        const replyPagesNamedNow = new Set<string>();
+        for (const update of updates) for (const cid of pageCidsOfStoredPages(update.replies)) replyPagesNamedNow.add(cid);
+
         const upsertMany = this._db.transaction((items: CommentUpdatesTableRowInsert[]) => {
+            const replyPagesNamedBefore = new Set<string>();
+            for (const update of updates) {
+                const stored = storedReplies.get(update.cid) as { replies: string | null } | undefined;
+                if (stored?.replies) for (const cid of pageCidsOfStoredPages(stored.replies)) replyPagesNamedBefore.add(cid);
+            }
+            this.queueCidsSupersededBeforePublish([...replyPagesNamedBefore].filter((cid) => !replyPagesNamedNow.has(cid)));
+            this.forgetPinsNowReferenced(replyPagesNamedNow);
             for (const update of items) {
                 // Create default object with null values for all columns
 

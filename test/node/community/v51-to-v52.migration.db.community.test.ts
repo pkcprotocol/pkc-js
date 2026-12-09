@@ -61,7 +61,6 @@ const fakeCommunityFor = (address: string, anyComment: Comment) => ({
     address,
     _log: testLog,
     _pkc: { noData: true },
-    _cidsToUnPin: new Set<string>(),
     _blocksToRm: <string[]>[],
     _mfsPathsToRemove: new Set<string>(),
     _clientsManager: anyComment._clientsManager,
@@ -86,6 +85,7 @@ const createMigratedDb = async ({
     const anyComment = <Comment>await generateMockPost({ communityAddress: COMMUNITY_KEY, pkc });
     const community = fakeCommunityFor(address, anyComment);
     const dbHandler = new DbHandler(<LocalCommunity>(<unknown>community));
+    Object.assign(community, { _dbHandler: dbHandler }); // the unpin queue is a table of the community's database
     await dbHandler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
     await dbHandler.createOrMigrateTablesIfNeeded();
     const cids: Record<string, string> = {};
@@ -520,8 +520,9 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
         });
 
         it("unpins the purged comments and does not ask kubo to remove their blocks one by one", () => {
-            for (const label of PURGED) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(true);
-            for (const label of KEPT) expect(db.community._cidsToUnPin.has(db.cids[label]), label).toBe(false);
+            const queuedForUnpin = db.dbHandler.queryCidsQueuedForUnpin();
+            for (const label of PURGED) expect(queuedForUnpin.includes(db.cids[label]), label).toBe(true);
+            for (const label of KEPT) expect(queuedForUnpin.includes(db.cids[label]), label).toBe(false);
             expect(db.community._blocksToRm).toEqual([]);
         });
 
@@ -535,10 +536,16 @@ describeSkipIfRpc("v51 → v52 DB migration (records in the format from before t
             expect(queued).toHaveLength(3);
         });
 
-        it("unpins the reply pages of the purged comments, and not those of a post that stays", () => {
-            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAnOldPost")).toBe(true);
-            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAReplyUnderAnOldPost")).toBe(true);
-            expect(db.community._cidsToUnPin.has("QmPageOfRepliesUnderAPostThatStays")).toBe(false);
+        it("unpins the reply pages of the purged comments at once, and those of a post that stays only after the next publish", () => {
+            const dueAtOnce = db.dbHandler.queryCidsQueuedForUnpin();
+            expect(dueAtOnce).toContain("QmPageOfRepliesUnderAnOldPost");
+            expect(dueAtOnce).toContain("QmPageOfRepliesUnderAReplyUnderAnOldPost");
+            // the rebuilt row of the post that stays names the pages generated after the migration (#671), and the
+            // record readers have still names this one until the next publish
+            expect(dueAtOnce).not.toContain("QmPageOfRepliesUnderAPostThatStays");
+            expect(db.dbHandler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).toContain(
+                "QmPageOfRepliesUnderAPostThatStays"
+            );
         });
 
         it("leaves the post that stays with only the reply that stays", () => {

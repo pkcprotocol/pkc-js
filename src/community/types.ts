@@ -232,7 +232,6 @@ export interface InternalCommunityRecordBeforeFirstUpdateType extends CreateNewL
 
 export interface InternalCommunityRecordAfterFirstUpdateType extends InternalCommunityRecordBeforeFirstUpdateType, CommunityIpfsType {
     updateCid: string;
-    _cidsToUnPin: string[]; // cids that we need to unpin from kubo node
     _mfsPathsToRemove: string[]; // mfs paths that we need to rm from kubo node
     // The pubsubTopic the owner configured, which is NOT always the one in the record above: a
     // community with settings.disablePubsubChallengeExchange publishes no pubsubTopic at all (issue

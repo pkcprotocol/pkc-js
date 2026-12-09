@@ -784,3 +784,13 @@ export function resolveDbPostsCidRefs(opts: { dbPosts: DbPostsFormat; dbHandler:
         ...(Object.keys(pageCids).length > 0 ? { pageCids } : {})
     };
 }
+
+// Promise.all that rejects only once every promise has settled, with the first rejection. For work that pins blocks
+// as it goes: Promise.all rejects at the first failure while its siblings still run, and a sibling that pins after
+// the caller has already cleaned up after the failure leaves a pin nothing tracks (issue #671).
+export async function allSettledThenThrowFirst<T>(promises: Iterable<Promise<T>>): Promise<T[]> {
+    const settled = await Promise.allSettled(promises);
+    const rejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (rejected) throw rejected.reason;
+    return settled.map((result) => (result as PromiseFulfilledResult<T>).value);
+}

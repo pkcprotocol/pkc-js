@@ -96,7 +96,7 @@ export async function repinCommentsIPFSIfNeeded(community: LocalCommunity) {
     log(`${commentsPinned} of ${commentsWalked} comments' IPFS have been repinned`);
 }
 
-// How long a superseded cid stays pinned after landing in _cidsToUnPin (issue #305). A client that
+// How long a superseded cid stays pinned after it is queued for unpin (issue #305). A client that
 // resolved the previous CommunityUpdate/CommentUpdate can still be walking its page cids when the
 // next generation supersedes them; the pin is the only thing standing between those blocks and a
 // repo.gc, and in CI a GC landed 129ms after the unpin, deleting a replies page mid-fetch
@@ -104,19 +104,13 @@ export async function repinCommentsIPFSIfNeeded(community: LocalCommunity) {
 // time out at 30s per cid) while bounding the extra pin debt to one generation's worth of churn.
 export const UNPIN_GRACE_PERIOD_MS = 30 * 60 * 1000;
 
-// First time each queued cid was seen by unpinStaleCids, per community. Deliberately not persisted:
-// _cidsToUnPin round-trips through the DB as a plain cid array, and re-stamping restored entries on
-// the first pass after a restart just grants them a fresh grace period, which is the conservative
-// direction. WeakMap so a stopped community's tracking dies with it.
-const cidsToUnpinFirstSeenAtMsByCommunity = new WeakMap<LocalCommunity, Map<string, number>>();
-
 // Communities with a purge whose unpin flush has not completed yet, mapped to when the purge
 // landed. A purge can land mid-sync, after that cycle's unpinStaleCids already ran and before its
 // block.rm drains _blocksToRm, so "is _blocksToRm non-empty right now" alone can miss the flush;
 // this survives until a flush pass drains the unpin queue in a cycle whose record was generated
 // AFTER the purge landed. The timestamp matters (issue #336): a purge landing while a publish
 // cycle is in flight can reference the record that cycle is publishing, whose cid only enters
-// _cidsToUnPin when the NEXT cycle supersedes it — so a flush in the in-flight cycle must not
+// the unpin queue when the NEXT cycle supersedes it — so a flush in the in-flight cycle must not
 // disarm the flag, or that record sits pinned under the issue #305 grace with nothing left to
 // flush it.
 const communitiesWithPendingPurgeFlush = new WeakMap<LocalCommunity, number>();
@@ -128,83 +122,111 @@ export async function unpinStaleCids(
     // flag: only a cycle whose record was generated after the purge landed can have every
     // pre-purge cid in its queue (issue #336). Callers outside the publish cycle leave it unset,
     // which conservatively keeps the flag armed for the next publish cycle.
-    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number } = {}
+    // neverNamedOnly: only the pins a cycle left behind without ever naming them (see unpinPinsLeftUnreferenced).
+    // includeCidsAwaitingPublish: also the cids that wait for the next publish, which the record readers have still
+    // names. Only for delete(), which takes the whole community away; stop() leaves them queued for its next start.
+    options: { bypassGracePeriod?: boolean; cycleStartedAtMs?: number; neverNamedOnly?: boolean; includeCidsAwaitingPublish?: boolean } = {}
 ) {
     const log = community._log;
+    const dbHandler = community._dbHandler;
+    const includeAwaitingPublish = Boolean(options.includeCidsAwaitingPublish);
+    const queuedBefore = dbHandler.countCidsQueuedForUnpin({ includeAwaitingPublish });
+    if (queuedBefore === 0) return;
 
-    if (community._cidsToUnPin.size > 0) {
-        const sizeBefore = community._cidsToUnPin.size;
-
-        let firstSeenAtMs = cidsToUnpinFirstSeenAtMsByCommunity.get(community);
-        if (!firstSeenAtMs) cidsToUnpinFirstSeenAtMsByCommunity.set(community, (firstSeenAtMs = new Map()));
-        for (const cid of firstSeenAtMs.keys()) if (!community._cidsToUnPin.has(cid)) firstSeenAtMs.delete(cid);
-
-        const now = Date.now();
-        for (const cid of community._cidsToUnPin) if (!firstSeenAtMs.has(cid)) firstSeenAtMs.set(cid, now);
-
-        // _blocksToRm is fed only by the purge flows, so a non-empty queue means a purge is pending,
-        // and that flushes the grace period for the ENTIRE unpin queue, not just the purged cids
-        // themselves: every record generated before the purge still references the purged content (a
-        // superseded community update embeds the whole comment tree, superseded page cids list the
-        // purged comment), and the purge guarantee that the community node stops pinning that content
-        // outranks the reader grace of issue #305. The purged cids also could not wait anyway: their
-        // blocks get force-removed right after this function in updateCommunityIpnsIfNeeded, and kubo
-        // refuses to rm a pinned block.
-        const purgeFlushArmedAtMs = communitiesWithPendingPurgeFlush.get(community);
-        const flushGraceForPendingPurge = purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0;
-        const cidsToUnpinNow = Array.from(community._cidsToUnPin.values()).filter(
-            (cid) =>
-                options.bypassGracePeriod || flushGraceForPendingPurge || now - (firstSeenAtMs.get(cid) ?? now) >= UNPIN_GRACE_PERIOD_MS
-        );
-        if (cidsToUnpinNow.length === 0) {
-            log.trace(
-                `unpinStaleCids: All ${sizeBefore} stale cids of community (${community.address}) are within their unpin grace period, keeping them pinned for now`
-            );
-            return;
-        }
-
-        // Create a concurrency limiter with a limit of 50
-        const limit = pLimit(50);
-
-        const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
-        // Process all unpinning in parallel with concurrency limit
-        await Promise.all(
-            cidsToUnpinNow.map((cid) =>
-                limit(async () => {
-                    try {
-                        await kuboRpc._client.pin.rm(cid, { recursive: true });
-                        community._cidsToUnPin.delete(cid);
-                        firstSeenAtMs.delete(cid);
-                    } catch (e) {
-                        const error = <Error>e;
-                        if (error.message.startsWith("not pinned")) {
-                            community._cidsToUnPin.delete(cid);
-                            firstSeenAtMs.delete(cid);
-                        } else {
-                            log.trace("unpinStaleCids: Failed to unpin cid", cid, "on community", community.address, "due to error", error);
-                        }
-                    }
-                })
-            )
-        );
-
-        // In flush mode every queued cid was eligible, so an empty queue means the flush completed; a
-        // non-empty one means some pin.rm failed and the flag must survive for the next pass. A
-        // completed flush disarms the flag only when this cycle's record was generated after the
-        // purge landed: a purge landing mid-cycle can reference the record the in-flight cycle
-        // published, which enters the queue only when the next cycle supersedes it, so that next
-        // cycle must still flush (issue #336).
-        if (flushGraceForPendingPurge && community._cidsToUnPin.size === 0) {
-            const cycleObservedPurge =
-                purgeFlushArmedAtMs === undefined ||
-                (options.cycleStartedAtMs !== undefined && options.cycleStartedAtMs > purgeFlushArmedAtMs);
-            if (cycleObservedPurge) communitiesWithPendingPurgeFlush.delete(community);
-        }
-
+    // _blocksToRm is fed only by the purge flows, so a non-empty queue means a purge is pending,
+    // and that flushes the grace period for the ENTIRE unpin queue, not just the purged cids
+    // themselves: every record generated before the purge still references the purged content (a
+    // superseded community update embeds the whole comment tree, superseded page cids list the
+    // purged comment), and the purge guarantee that the community node stops pinning that content
+    // outranks the reader grace of issue #305. The purged cids also could not wait anyway: their
+    // blocks get force-removed right after this function in updateCommunityIpnsIfNeeded, and kubo
+    // refuses to rm a pinned block.
+    const purgeFlushArmedAtMs = communitiesWithPendingPurgeFlush.get(community);
+    const flushGraceForPendingPurge = !options.neverNamedOnly && (purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0);
+    // Each queued cid carries the time its grace period ends, stored with it, so the wait survives a restart
+    const cidsToUnpinNow = dbHandler.queryCidsQueuedForUnpin(
+        options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now(),
+        { includeAwaitingPublish }
+    );
+    if (cidsToUnpinNow.length === 0) {
         log.trace(
-            `unpinStaleCids: unpinned ${sizeBefore - community._cidsToUnPin.size} stale cids from ipfs node for community (${community.address})`
+            `unpinStaleCids: All ${queuedBefore} stale cids of community (${community.address}) are within their unpin grace period, keeping them pinned for now`
         );
+        return;
     }
+
+    // Create a concurrency limiter with a limit of 50
+    const limit = pLimit(50);
+
+    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const unpinned: string[] = [];
+    // Process all unpinning in parallel with concurrency limit
+    await Promise.all(
+        cidsToUnpinNow.map((cid) =>
+            limit(async () => {
+                try {
+                    await kuboRpc._client.pin.rm(cid, { recursive: true });
+                    unpinned.push(cid);
+                } catch (e) {
+                    const error = <Error>e;
+                    if (error.message.startsWith("not pinned")) unpinned.push(cid);
+                    else log.trace("unpinStaleCids: Failed to unpin cid", cid, "on community", community.address, "due to error", error);
+                }
+            })
+        )
+    );
+    dbHandler.removeUnpinnedCidsFromQueue(unpinned);
+
+    // In flush mode every queued cid was eligible, so an empty queue means the flush completed; a
+    // non-empty one means some pin.rm failed and the flag must survive for the next pass. A
+    // completed flush disarms the flag only when this cycle's record was generated after the
+    // purge landed: a purge landing mid-cycle can reference the record the in-flight cycle
+    // published, which enters the queue only when the next cycle supersedes it, so that next
+    // cycle must still flush (issue #336).
+    if (flushGraceForPendingPurge && dbHandler.countCidsQueuedForUnpin() === 0) {
+        const cycleObservedPurge =
+            purgeFlushArmedAtMs === undefined || (options.cycleStartedAtMs !== undefined && options.cycleStartedAtMs > purgeFlushArmedAtMs);
+        if (cycleObservedPurge) communitiesWithPendingPurgeFlush.delete(community);
+    }
+
+    log.trace(`unpinStaleCids: unpinned ${unpinned.length} stale cids from ipfs node for community (${community.address})`);
+}
+
+// For delete() when the community's database cannot be written: the queue lives there, and the cids of the last record
+// are known without it. Returns the cids still pinned after it.
+export async function unpinCidsWithoutTheQueue(community: LocalCommunity, cids: string[]): Promise<string[]> {
+    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const limit = pLimit(50);
+    const stillPinned: string[] = [];
+    await Promise.all(
+        [...new Set(cids)].map((cid) =>
+            limit(async () => {
+                try {
+                    await kuboRpc._client.pin.rm(cid, { recursive: true });
+                } catch (e) {
+                    if (!(<Error>e).message.startsWith("not pinned")) stillPinned.push(cid);
+                }
+            })
+        )
+    );
+    return stillPinned;
+}
+
+// The pins a cycle made and never got to name in a stored row or record, because it failed or the process died
+// (issue #671). Called before a cycle generates anything, and they are unpinned here, not in the publish step: a
+// community whose cycles keep failing never reaches that step, which is how one repo collected 1.46 million such pins.
+export async function unpinPinsLeftUnreferenced(community: LocalCommunity): Promise<void> {
+    const left = community._dbHandler.queuePinsLeftUnreferenced();
+    if (left > 0)
+        community._log(
+            `unpinPinsLeftUnreferenced: ${left} pins of community (${community.address}) were never named by a stored row or record, unpinning them`
+        );
+    // Every cycle, also when this one found nothing new: a pin whose removal failed in an earlier cycle is still due,
+    // and no other pass would try it again before the community publishes.
+    // Only those pins. A superseded cid was published, and until this community publishes again the record readers
+    // have may be the one that names it: those, and the flush of a pending purge, wait for the pass that follows a
+    // successful publish, as they did before this pass existed.
+    await unpinStaleCids(community, { neverNamedOnly: true });
 }
 
 export async function rmUnneededMfsPaths(community: LocalCommunity, opts?: { numOfRetries?: number }): Promise<string[]> {
@@ -474,10 +496,9 @@ export function queueCleanupOfCommentPurgedWithoutRemovingItsBlocks(
     community: LocalCommunity,
     purged: { cid: string } & Pick<CommentUpdatesRow, "postUpdatesBucket" | "replies">
 ): void {
-    community._cidsToUnPin.add(purged.cid);
+    community._dbHandler.queueCidsForUnpin([purged.cid, ...replyPageCidsOf(purged.replies)]);
     if (typeof purged.postUpdatesBucket === "number")
         community._mfsPathsToRemove.add(calculateLocalMfsPathForCommentUpdate(community, purged, purged.postUpdatesBucket));
-    for (const cid of replyPageCidsOf(purged.replies)) community._cidsToUnPin.add(cid);
 }
 
 // Makes the next unpinStaleCids pass unpin its whole queue at once, without the grace period of issue #305. For a
@@ -539,6 +560,6 @@ export async function purgeDisapprovedCommentsOlderThan(community: LocalCommunit
     if (community._mfsPathsToRemove.size > 0) await rmUnneededMfsPaths(community);
     if (community.updateCid) {
         community._blocksToRm.push(community.updateCid); // we need to remove current updateCid which references purged comments
-        community._cidsToUnPin.add(community.updateCid);
+        community._dbHandler.queueCidsForUnpin([community.updateCid]);
     }
 }

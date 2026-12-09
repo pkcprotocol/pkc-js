@@ -269,7 +269,6 @@ describe("publication-store: storeCommentModeration approving a pending comment"
             _log: testLog,
             address,
             _dbHandler: dbHandler,
-            _cidsToUnPin: new Set<string>(),
             _blocksToRm: [] as string[],
             _communityUpdateTrigger: false,
             _clientsManager: { getDefaultKuboRpcClient: () => ({ _client: { pin: { rm: pinRm } } }) },
@@ -305,7 +304,7 @@ describe("publication-store: storeCommentModeration approving a pending comment"
 
         expect(community._addCommentRowToIPFS).toHaveBeenCalledOnce();
         // The add pinned content that has no row any more: nothing else would ever unpin it
-        expect(community._cidsToUnPin.has(pendingCommentCid)).to.equal(true);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).to.include(pendingCommentCid);
         expect(community._blocksToRm).to.include(pendingCommentCid);
         expect(dbHandler.queryComment(pendingCommentCid)).to.equal(undefined);
         // No moderation row is stored for a comment that is gone
@@ -329,7 +328,7 @@ describe("publication-store: storeCommentModeration approving a pending comment"
         await unpinStaleCids(localCommunity);
 
         expect(pinRm).toHaveBeenCalledWith(pendingCommentCid, { recursive: true });
-        expect(community._cidsToUnPin.has(pendingCommentCid)).to.equal(false);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).to.not.include(pendingCommentCid);
     });
 
     it("still approves when another moderator approved the comment during the add, and keeps it pinned", async () => {
@@ -340,7 +339,7 @@ describe("publication-store: storeCommentModeration approving a pending comment"
         await storeCommentModeration(localCommunity, createApproval(), new Uint8Array([1]));
 
         expect(dbHandler.queryComment(pendingCommentCid)?.pendingApproval).to.not.equal(true);
-        expect(community._cidsToUnPin.has(pendingCommentCid)).to.equal(false);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).to.not.include(pendingCommentCid);
         expect(community._blocksToRm).to.not.include(pendingCommentCid);
     });
 });
