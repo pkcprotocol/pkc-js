@@ -19,7 +19,11 @@ export function createFakeUnpinQueue() {
             for (const cid of cids) unpinAfterByCid.set(cid, Math.min(unpinAfterByCid.get(cid) ?? unpinAfterMs, unpinAfterMs));
         },
         queueCidsSupersededBeforePublish(cids: Iterable<string>) {
-            // replaces an earlier time: the record readers are pointed at can name a block superseded before
+            for (const cid of cids)
+                unpinAfterByCid.set(cid, Math.min(unpinAfterByCid.get(cid) ?? AFTER_THE_NEXT_PUBLISH, AFTER_THE_NEXT_PUBLISH));
+        },
+        holdCidsOfARecordWhosePublishErrored(cids: Iterable<string>) {
+            // replaces an earlier time: the record readers may be pointed at can name a block superseded before
             for (const cid of cids) unpinAfterByCid.set(cid, AFTER_THE_NEXT_PUBLISH);
         },
         startGraceOfCidsSupersededBeforePublish(unpinAfterMs: number = Date.now() + 30 * 60 * 1000) {

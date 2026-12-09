@@ -392,7 +392,7 @@ async function publishCommunityRecordToIpns(
         // Kubo can apply a publish and still answer with an error (its routing put failing after it stored the record,
         // or the answer not arriving), and readers resolving the name are then pointed at this record. Its pins wait
         // for the next publish that succeeds, which supersedes it either way, and then for their grace period.
-        community._dbHandler.queueCidsSupersededBeforePublish(cidsOfTheNewRecord);
+        community._dbHandler.holdCidsOfARecordWhosePublishErrored(cidsOfTheNewRecord);
         throw e;
     }
     log(

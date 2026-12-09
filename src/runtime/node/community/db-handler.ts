@@ -150,20 +150,20 @@ function pageCidsOfStoredPages(stored: unknown): string[] {
         if (values && typeof values === "object")
             for (const value of Object.values(values)) if (typeof value === "string") cids.push(value);
     };
+    const addNextCid = (entry: unknown) => {
+        if (entry && typeof entry === "object" && "nextCid" in entry && typeof entry.nextCid === "string") cids.push(entry.nextCid);
+    };
     for (const [key, entry] of Object.entries(pages)) {
+        if (!entry || typeof entry !== "object") continue;
+        // Every entry is read as a stored sort entry, even under a key of the wire form: settings.pages can name a sort
+        // pages or pageCids. The two readings cannot mix up: a stored entry holds arrays and strings, not page objects
+        if ("allPageCids" in entry) addStrings(entry.allPageCids);
+        addNextCid(entry); // the stored form before it listed every page: the first page that is not preloaded
         if (key === "pageCids") addStrings(entry);
-        else if (key === "pages") {
-            // the wire form's preloaded pages: a preloaded sort is not in pageCids, so its next page is named only here
-            if (entry && typeof entry === "object")
-                for (const page of Object.values(entry))
-                    if (page && typeof page === "object" && "nextCid" in page && typeof page.nextCid === "string") cids.push(page.nextCid);
-        } else if (entry && typeof entry === "object") {
-            if ("allPageCids" in entry) addStrings(entry.allPageCids);
-            // the stored form before it listed every page: the first page that is not preloaded
-            if ("nextCid" in entry && typeof entry.nextCid === "string") cids.push(entry.nextCid);
-        }
+        // the wire form's preloaded pages: a preloaded sort is not in pageCids, so its next page is named only here
+        if (key === "pages") for (const page of Object.values(entry)) addNextCid(page);
     }
-    return cids;
+    return [...new Set(cids)];
 }
 
 // The address an alias row's original public key derives to, or null when the key is malformed (kept, never looked up)
@@ -1384,10 +1384,16 @@ export class DbHandler {
         });
     }
 
-    // Rows stopped naming these, or a record Kubo may have published names them, and no record that drops them is
-    // published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH. This replaces an earlier time on a cid: a block superseded
-    // before, still in its grace period, can be named again by the record readers are pointed at now.
+    // Rows stopped naming these, and the record that drops them is not published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH.
+    // An earlier time already set on a cid is kept, as by queueCidsForUnpin.
     queueCidsSupersededBeforePublish(cids: Iterable<string>): void {
+        this.queueCidsForUnpin(cids, UNPIN_AFTER_THE_NEXT_PUBLISH);
+    }
+
+    // The cids of a record whose publish errored: Kubo may have applied it, so readers can be pointed at it, and they
+    // wait for the next publish that succeeds. This replaces an earlier time on a cid: a block superseded before and
+    // still in its grace period (stats back at counts they had) can be named again by that record.
+    holdCidsOfARecordWhosePublishErrored(cids: Iterable<string>): void {
         const unique = [...new Set(cids)];
         if (unique.length === 0) return;
         this._hasUnreferencedPinsTable({ create: true });

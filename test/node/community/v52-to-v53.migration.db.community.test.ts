@@ -385,6 +385,25 @@ describeSkipIfRpc("v52 -> v53 DB migration, the cases a small database does not 
         ]);
     });
 
+    // settings.pages lets a sort be called anything that is not a forbidden wire name, so also the keys of the wire form
+    it("queues the pages of stored sorts named pages and pageCids", async () => {
+        const handler = await createV52Database({
+            state: {},
+            repliesByCid: {
+                QmV53OddSortNames: {
+                    pages: { commentCids: ["QmV53SomeReply"], allPageCids: ["QmV53SortNamedPagesPage"] },
+                    pageCids: { commentCids: ["QmV53SomeReply"], allPageCids: ["QmV53SortNamedPageCidsPage"] }
+                }
+            }
+        });
+        opened.push(handler);
+        await handler.createOrMigrateTablesIfNeeded();
+        expect(handler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).to.have.members([
+            "QmV53SortNamedPagesPage",
+            "QmV53SortNamedPageCidsPage"
+        ]);
+    });
+
     // A challenge package that is not installed makes the migration throw while it rebuilds the stored challenges,
     // which is after the tables are migrated. start() throws until the owner installs it (issue #428), and the
     // migration that runs then must still move what was waiting to be unpinned.
@@ -569,11 +588,19 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
     });
 
     // A record whose publish errored after Kubo may have applied it names the cid again: readers can be pointed at it
-    it("a superseded cid queued to wait for the next publish stops counting down its grace period", () => {
+    it("a superseded cid named by a record whose publish errored stops counting down its grace period", () => {
         dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
-        dbHandler.queueCidsSupersededBeforePublish(["QmSuperseded"]);
+        dbHandler.holdCidsOfARecordWhosePublishErrored(["QmSuperseded"]);
         expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: Number.MAX_SAFE_INTEGER }]);
         expect(dbHandler.queryCidsQueuedForUnpin()).to.deep.equal([]);
+    });
+
+    // A purged comment's reply pages are due at once, and a later pass that queues every stored reply page to wait
+    // for the next publish must not hold them
+    it("a cid due earlier keeps its time when queued to wait for the next publish", () => {
+        dbHandler.queueCidsForUnpin(["QmDueAtOnce"], 0);
+        dbHandler.queueCidsSupersededBeforePublish(["QmDueAtOnce"]);
+        expect(rows()).to.deep.equal([{ cid: "QmDueAtOnce", unpinAfter: 0 }]);
     });
 
     it("a queued cid a stored row names again is forgotten, so it is not unpinned", () => {
