@@ -27,6 +27,7 @@ import {
     invalidateSharedPubsubTopicList,
     listSubscribedPubsubTopicsShared
 } from "../../../../dist/node/clients/shared-pubsub-topic-list.js";
+import { ipnsNameToIpnsOverPubsubTopic } from "../../../../dist/node/util.js";
 import PKC from "../../../../dist/node/index.js";
 import path from "node:path";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -593,6 +594,34 @@ describe("pubsub: providePubsubTopicRoutingCidsIfNeeded", () => {
         await providePubsubTopicRoutingCidsIfNeeded(community);
 
         expect(provideMock.mock.calls.map((call) => call[0].pubsubTopic)).to.deep.equal(["custom-topic", "ipns-topic"]);
+    });
+
+    // A delegated community's ipnsPubsubTopic is its minter's (LocalCommunity._updateIpnsPubsubPropsIfNeeded),
+    // but a reader resolves the anchor first and asks the HTTP routers for the providers of the anchor's
+    // topic. Without this announce only kubo's pubsub discovery advertised it, hours after a start.
+    it("also provides the anchor's IPNS topic on a delegated community", async () => {
+        provideMock.mockClear();
+        const anchorAddress = "12D3KooWAzgXhFw3psMT4Bb7iegBSnGhpmKWK51X6qS7af3zyFB8";
+        const minterAddress = "12D3KooWMMpuKv18hrPv2W5YLXmgXmJwYhb18St6a1LUb8bu3wsM";
+        const community = {
+            _log: testLog,
+            address: anchorAddress,
+            pubsubTopic: minterAddress,
+            signer: { address: minterAddress },
+            anchor: { publicKey: anchorAddress },
+            settings: {},
+            ipnsPubsubTopic: ipnsNameToIpnsOverPubsubTopic(minterAddress),
+            _lastPubsubTopicRoutingProvideAt: undefined,
+            _clientsManager: { getDefaultKuboRpcClient: () => ({ _client: {} }) }
+        } as unknown as LocalCommunity;
+
+        await providePubsubTopicRoutingCidsIfNeeded(community, true);
+
+        expect(provideMock.mock.calls.map((call) => call[0].pubsubTopic)).to.deep.equal([
+            minterAddress,
+            ipnsNameToIpnsOverPubsubTopic(minterAddress),
+            ipnsNameToIpnsOverPubsubTopic(anchorAddress)
+        ]);
     });
 
     it("forces a provide when force=true, bypassing the throttle", async () => {

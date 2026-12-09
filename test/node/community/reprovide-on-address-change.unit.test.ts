@@ -8,6 +8,7 @@ import {
     ADDRESS_REPROVIDE_POLL_INTERVAL_MS
 } from "../../../dist/node/runtime/node/community/local-community/reprovide-on-address-change.js";
 import { SHARED_KUBO_READ_TIMEOUT_MS } from "../../../dist/node/clients/shared-pubsub-topic-list.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../dist/node/util.js";
 import type {
     AddressChangeReprovidable,
     ReprovideKuboRpcClient
@@ -167,6 +168,19 @@ describe("reprovideConnectionCidsIfBrowserAddrsChanged", () => {
         const res = await reprovideConnectionCidsIfBrowserAddrsChanged(community);
         expect(res.reprovided).toBe(true);
         expect(provideCalls).toEqual([IPNS_PUBSUB_ROUTING_CID]);
+    });
+
+    // ipnsPubsubTopicRoutingCid of a delegated community is its minter's, while readers look up the
+    // providers of the anchor's topic first, so a rotation must refresh that router record too.
+    it("also re-provides the routing CID of a delegated community's anchor topic", async () => {
+        const anchorAddress = "12D3KooWAzgXhFw3psMT4Bb7iegBSnGhpmKWK51X6qS7af3zyFB8";
+        community.anchor = { publicKey: anchorAddress };
+        await reprovideConnectionCidsIfBrowserAddrsChanged(community); // baseline
+        setIdAddrs([TCP_ADDR, WSS_ADDR_B]);
+        const res = await reprovideConnectionCidsIfBrowserAddrsChanged(community);
+        const anchorRoutingCid = pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(anchorAddress));
+        expect(res.providedCids).toEqual([PUBSUB_ROUTING_CID, IPNS_PUBSUB_ROUTING_CID, anchorRoutingCid]);
+        expect(provideCalls).toEqual([PUBSUB_ROUTING_CID, IPNS_PUBSUB_ROUTING_CID, anchorRoutingCid]);
     });
 });
 

@@ -1,4 +1,4 @@
-import { retryKuboBlockPutPinAndProvidePubsubTopic } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic, retryKuboBlockPutPinAndProvidePubsubTopic } from "../../../../util.js";
 import type { LocalCommunity } from "../local-community.js";
 import { challengeExchangePubsubTopic, communityChallengePubsubTopic } from "./comment-updates.js";
 import { listSubscribedPubsubTopicsShared } from "../../../../clients/shared-pubsub-topic-list.js";
@@ -59,6 +59,13 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     community._subscribedChallengePubsubTopic = topic;
 }
 
+// The IPNS-over-pubsub topic of a delegated community's anchor. community.ipnsPubsubTopic is the minter's
+// (see _updateIpnsPubsubPropsIfNeeded), but readers resolve the anchor first, so the anchor's topic is the
+// one whose providers they look up at the HTTP routers. Undefined on a non-delegated community.
+export function anchorIpnsPubsubTopic(community: Pick<LocalCommunity, "anchor">): string | undefined {
+    return community.anchor ? ipnsNameToIpnsOverPubsubTopic(community.anchor.publicKey) : undefined;
+}
+
 export async function providePubsubTopicRoutingCidsIfNeeded(community: LocalCommunity, force = false) {
     const log = community._log;
     const reprovideIntervalMs = 1 * 60 * 60 * 1000; // re-provide the pubsub-topic routing CIDs hourly so their HTTP-router records keep fresh addresses
@@ -68,8 +75,13 @@ export async function providePubsubTopicRoutingCidsIfNeeded(community: LocalComm
 
     // A read-only community has no challenge topic to advertise; the IPNS-over-pubsub record topic is
     // a separate derivation and keeps being provided so replication is unaffected (issue #229).
+    // A delegated community also announces its anchor's topic: nothing else does except kubo's pubsub
+    // discovery, which re-advertises a joined topic only every few hours and does not retry a failed
+    // announce, so readers resolving the anchor could find no provider for hours after a start.
     const pubsubTopic = challengeExchangePubsubTopic(community);
-    const topics = [pubsubTopic, community.ipnsPubsubTopic].filter((topic): topic is string => typeof topic === "string");
+    const topics = [pubsubTopic, community.ipnsPubsubTopic, anchorIpnsPubsubTopic(community)].filter(
+        (topic): topic is string => typeof topic === "string"
+    );
     if (topics.length === 0) return;
 
     community._lastPubsubTopicRoutingProvideAt = now;

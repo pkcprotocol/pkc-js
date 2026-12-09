@@ -375,7 +375,8 @@ describe("local community garbage collection", () => {
         expect(community._communityUpdateTrigger).to.equal(false);
     });
 
-    it("delete() unpins all tracked cids and removes the community MFS path", async () => {
+    // Returns the cids delete() unpinned. `anchor` makes the fixture a delegated community.
+    async function deleteFixtureCommunity({ anchor }: { anchor?: { publicKey: string } } = {}) {
         const pinRmCalls: string[] = [];
         const kuboClient = {
             _client: {
@@ -389,6 +390,8 @@ describe("local community garbage collection", () => {
         const removeMfsSpy = vi.spyOn(util, "removeMfsFilesSafely").mockResolvedValue();
         const runtimeNodeUtil = await import("../../../dist/node/runtime/node/util.js");
         const moveDbSpy = runtimeNodeUtil.moveCommunityDbToDeletedDirectory as Mock;
+        // A vi.mock factory fn keeps its calls across tests (restoreAllMocks only restores spies)
+        const moveDbCallsBefore = moveDbSpy.mock.calls.length;
 
         const community = Object.assign(Object.create(LocalCommunityClass.prototype), {
             address: "test-sub-delete",
@@ -396,6 +399,7 @@ describe("local community garbage collection", () => {
             state: "stopped",
             _operations: new OperationQueue(), // delete() takes its turn in the instance's operation queue (issue #654)
             signer: { ipnsKeyName: "key-name", address: "12D3KooMock" },
+            anchor,
             _pkc: {
                 _startedCommunities: new TrackedInstanceRegistry(),
                 _updatingCommunities: new TrackedInstanceRegistry(),
@@ -431,6 +435,15 @@ describe("local community garbage collection", () => {
 
         await community.delete();
 
+        expect(community._cidsToUnPin.size).to.equal(0);
+        expect(removeMfsSpy.mock.calls[0][0].paths).to.deep.equal([`/${community.address}`]);
+        expect(moveDbSpy.mock.calls.length).to.equal(moveDbCallsBefore + 1);
+        return { community, pinRmCalls };
+    }
+
+    it("delete() unpins all tracked cids and removes the community MFS path", async () => {
+        const { community, pinRmCalls } = await deleteFixtureCommunity();
+
         const expectedCids = [
             "QmPostsPage",
             "QmReplyPage",
@@ -446,8 +459,14 @@ describe("local community garbage collection", () => {
             util.pubsubTopicToDhtKey(community.signer.address)
         ];
         expect(new Set(pinRmCalls)).to.deep.equal(new Set(expectedCids));
-        expect(community._cidsToUnPin.size).to.equal(0);
-        expect(removeMfsSpy.mock.calls[0][0].paths).to.deep.equal([`/${community.address}`]);
-        expect(moveDbSpy.mock.calls.length).to.equal(1);
+    });
+
+    // providePubsubTopicRoutingCidsIfNeeded pins the routing block of a delegated community's anchor topic,
+    // so deleting the community must unpin it too.
+    it("delete() of a delegated community also unpins the routing block of its anchor topic", async () => {
+        const anchorAddress = "12D3KooWAzgXhFw3psMT4Bb7iegBSnGhpmKWK51X6qS7af3zyFB8";
+        const { pinRmCalls } = await deleteFixtureCommunity({ anchor: { publicKey: anchorAddress } });
+
+        expect(pinRmCalls).to.include(util.pubsubTopicToDhtKey(util.ipnsNameToIpnsOverPubsubTopic(anchorAddress)));
     });
 });

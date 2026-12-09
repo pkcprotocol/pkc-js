@@ -29,7 +29,7 @@ import {
     waitForChallengeRequestsBeingHandled,
     type ChallengeExchangeEndReason
 } from "./exchange-end.js";
-import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
+import { anchorIpnsPubsubTopic, providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
 import { repinCommentUpdateIfNeeded, unpinStaleCids } from "./cleanup.js";
 import {
@@ -868,6 +868,9 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
         }
     }
     if (community.ipnsPubsubTopicRoutingCid) community._cidsToUnPin.add(community.ipnsPubsubTopicRoutingCid);
+    // A delegated community also pins its anchor's topic block (providePubsubTopicRoutingCidsIfNeeded)
+    const anchorTopic = anchorIpnsPubsubTopic(community);
+    if (anchorTopic) community._cidsToUnPin.add(pubsubTopicToDhtKey(anchorTopic));
     // pubsubTopicRoutingCid only reflects the topic of the last published record, so derive the
     // configured topic's block too: a community whose exchange is disabled (issue #229), or whose topic
     // changed after the last publish, still has that block pinned from when it was being provided.
