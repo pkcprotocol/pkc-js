@@ -1,5 +1,5 @@
 import { describe, it, beforeAll, afterAll } from "vitest";
-import { create as createKuboRpcClient, type BlockPutOptions, type KuboRPCClient } from "kubo-rpc-client";
+import { create as createKuboRpcClient, type BlockPutOptions, type KuboRPCClient } from "@pkcprotocol/kubo-rpc-client";
 import { retryKuboBlockPutPinAndProvidePubsubTopic, pubsubTopicToDhtKeyCid } from "../../../dist/node/util.js";
 import Logger from "@pkcprotocol/pkc-logger";
 

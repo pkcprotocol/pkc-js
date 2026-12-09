@@ -9,8 +9,8 @@ import type { LocalCommunity } from "../../../dist/node/runtime/node/community/l
 import type { PurgedCommentTableRows } from "../../../dist/node/runtime/node/community/db-handler-types.js";
 import type { CommunitySignature, CommunitySettings, CommunityIpfsType } from "../../../dist/node/community/types.js";
 import type { CommentUpdatesRow, CommentsTableRow } from "../../../dist/node/publications/comment/types.js";
-import type { AddResult } from "kubo-rpc-client";
-import { CID } from "kubo-rpc-client";
+import type { AddResult } from "@pkcprotocol/kubo-rpc-client";
+import { CID } from "@pkcprotocol/kubo-rpc-client";
 import { TrackedInstanceRegistry } from "../../../dist/node/pkc/tracked-instance-registry.js";
 import { OperationQueue } from "../../../dist/node/runtime/node/community/operation-queue.js";
 import {

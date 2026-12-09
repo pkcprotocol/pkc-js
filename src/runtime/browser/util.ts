@@ -70,7 +70,7 @@ export async function createKuboRpcClient(
     log: Logger
 ): Promise<KuboRpcClient["_client"]> {
     log("createKuboRpcClient: Creating a new ipfs client on browser with options", kuboRpcClientOptions);
-    const { create: CreateKuboRpcClient } = await import("kubo-rpc-client");
+    const { create: CreateKuboRpcClient } = await import("@pkcprotocol/kubo-rpc-client");
 
     const kuboRpcClient = CreateKuboRpcClient({
         ...kuboRpcClientOptions

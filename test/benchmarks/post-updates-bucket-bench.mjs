@@ -24,7 +24,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { create as createKuboRpcClient } from "kubo-rpc-client";
+import { create as createKuboRpcClient } from "@pkcprotocol/kubo-rpc-client";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { writePostUpdatesToBucket } from "../../dist/node/runtime/node/community/local-community/post-updates-bucket.js";

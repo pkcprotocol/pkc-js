@@ -21,7 +21,7 @@ import { spawn, execFileSync, type ChildProcess } from "child_process";
 import path from "path";
 import fs from "fs";
 import { v4 as uuidv4 } from "uuid";
-import { path as getKuboBinaryPath } from "kubo";
+import { path as getKuboBinaryPath } from "@pkcprotocol/kubo";
 import PKC from "../../dist/node/index.js";
 import { createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../helpers/conditional-tests.js";

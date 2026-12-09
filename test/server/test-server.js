@@ -1,6 +1,6 @@
 // use this file to launch an ipfs node and some communities
 // that can be used during node and browser tests
-import { path as getIpfsPath } from "kubo";
+import { path as getIpfsPath } from "@pkcprotocol/kubo";
 import { execSync, spawn } from "child_process";
 import { startCommunities, mockPKCNoDataPathWithOnlyKuboClient } from "../../dist/node/test/test-util.js";
 import { cleanUpBeforePublishing, signCommunity } from "../../dist/node/signer/signatures.js";
