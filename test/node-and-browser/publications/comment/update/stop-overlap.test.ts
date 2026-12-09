@@ -80,6 +80,41 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                 expect(failures).to.deep.equal([]);
             });
 
+            it("two overlapping stop() calls on one reply release its post exactly once", async () => {
+                // The first stop() awaits post.stop() inside the cleanup before clearing its reference, so a second stop()
+                // ran the cleanup again and took the post's listener count below zero
+                type ReplyWithPostForUpdating = { _postForUpdating?: { comment: Comment }; stop: () => Promise<void> };
+                const failures: { offset: number; problem: string }[] = [];
+                for (let offset = 0; offset <= MAX_MICROTASK_OFFSET; offset++) {
+                    const pkc = await config.pkcInstancePromise();
+                    const staticCommunity = await publishStaticCommunityWithPostInPages({ withReplyInPostPages: true });
+                    try {
+                        const reply = await pkc.createComment({ cid: staticCommunity.replyCid! });
+                        await reply.update();
+                        await resolveWhenConditionIsTrue({ toUpdate: reply, predicate: async () => typeof reply.updatedAt === "number" });
+                        // The instance destroy() stops is the tracked one, the user's instance only mirrors it
+                        const trackedReply = findUpdatingComment(pkc, {
+                            cid: staticCommunity.replyCid!
+                        }) as unknown as ReplyWithPostForUpdating;
+                        const post = trackedReply._postForUpdating?.comment;
+                        expect(post).to.exist;
+
+                        const firstStop = trackedReply.stop();
+                        for (let i = 0; i < offset; i++) await Promise.resolve();
+                        const secondStop = trackedReply.stop();
+                        const results = await Promise.allSettled([firstStop, secondStop]);
+                        for (const result of results)
+                            if (result.status === "rejected") failures.push({ offset, problem: String(result.reason) });
+                        if (post!._numOfListenersForUpdatingInstance < 0)
+                            failures.push({ offset, problem: `post listener count ${post!._numOfListenersForUpdatingInstance}` });
+                        await reply.stop();
+                    } finally {
+                        await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
+                    }
+                }
+                expect(failures).to.deep.equal([]);
+            });
+
             it("a post stopped right after its update loop attached to the updating community does not keep that community running", async () => {
                 // The update loop attaches to the community (an updating one gains a listener count) and only then
                 // checks whether the post was stopped meanwhile. A stop() in between found nothing attached yet and
