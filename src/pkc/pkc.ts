@@ -1512,13 +1512,16 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         );
         this._publishingPublications.clear();
 
-        for (const comment of listUpdatingComments(this)) await comment.stop();
+        // One comment or community failing to stop must not leave the rest running (#695)
+        for (const comment of listUpdatingComments(this))
+            await comment.stop().catch((e) => log.error("destroy: Error stopping updating comment during destroy", e));
 
         for (const communityList of [...this._updatingCommunityLists])
             await communityList.stop().catch((e) => log.error("destroy: Error stopping CommunityList during destroy", e));
         this._updatingCommunityLists.clear();
 
-        for (const community of listUpdatingCommunities(this)) await community.stop();
+        for (const community of listUpdatingCommunities(this))
+            await community.stop().catch((e) => log.error("destroy: Error stopping updating community during destroy", e));
 
         await Promise.all(listStartedCommunities(this).map((community) => community.stop()));
 
