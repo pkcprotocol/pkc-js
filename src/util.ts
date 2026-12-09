@@ -46,6 +46,7 @@ import { peerIdFromString } from "@libp2p/peer-id";
 // the eager import path — an RPC-only consumer never resolves them at import time.
 import type { IPNSRecord } from "ipns";
 import { findUpdatingCommunity } from "./pkc/tracked-instance-registry-util.js";
+import { TRANSIENT_NETWORK_ERROR_CODES } from "./transient-network-error-codes.js";
 
 export function timestamp() {
     return Math.round(Date.now() / 1000);
@@ -1467,22 +1468,7 @@ export function extractNetworkErrorDetails(err: unknown, depth = 0): NetworkErro
     return details;
 }
 
-// Socket-level codes that mean "the peer/daemon could not be reached right now", as opposed to the
-// request itself being bad. Node's net codes plus undici's own wrappers (a connect timeout is
-// UND_ERR_CONNECT_TIMEOUT with ETIMEDOUT nested one level below it).
-export const TRANSIENT_NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
-    "ETIMEDOUT",
-    "ECONNREFUSED",
-    "ECONNRESET",
-    "EPIPE",
-    "EHOSTUNREACH",
-    "ENETUNREACH",
-    "EAI_AGAIN",
-    "UND_ERR_CONNECT_TIMEOUT",
-    "UND_ERR_SOCKET",
-    "UND_ERR_HEADERS_TIMEOUT",
-    "UND_ERR_BODY_TIMEOUT"
-]);
+export { TRANSIENT_NETWORK_ERROR_CODES };
 
 // True when any node of an extractNetworkErrorDetails() tree carries a transient socket-level code.
 // Use this rather than reading `error.cause.code`: undici nests the meaningful code at different

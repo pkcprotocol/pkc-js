@@ -6,6 +6,7 @@ import { setGlobalDispatcher, Agent, Client, WebSocket, type Dispatcher } from "
 
 // Add Promise.withResolvers polyfill for Node.js < 22
 import "@enhances/with-resolvers";
+import { isConnectionFailure, markAsKuboRpcConnectionFailure } from "./kubo-rpc-connection-failure.js";
 
 // A kubo pubsub subscription (`pubsub/sub`) is a request whose response never ends: it keeps one connection busy for
 // as long as the topic is subscribed. With subscriptions in the same undici pool as everything else, a kubo node with
@@ -106,13 +107,41 @@ export const httpDispatchers = {
     newPubsubSubscriptionClient: (origin: string | URL): Client => new Client(origin, connectionOptions)
 };
 
+// Marks the error of a request to a kubo node of this process that failed at the connection with that node's origin
+// (issue #584), so the code that catches it can tell a kubo failure from another request's. The error itself is passed
+// on unchanged: whoever reads its message, code or cause sees what they saw before.
+function markKuboRpcConnectionFailures(handler: Dispatcher.DispatchHandler, kuboRpcOrigin: string): Dispatcher.DispatchHandler {
+    return {
+        onRequestStart: (controller, context) => handler.onRequestStart?.(controller, context),
+        onRequestUpgrade: (controller, statusCode, headers, socket) => handler.onRequestUpgrade?.(controller, statusCode, headers, socket),
+        onResponseStart: (controller, statusCode, headers, statusMessage) =>
+            handler.onResponseStart?.(controller, statusCode, headers, statusMessage),
+        onResponseData: (controller, chunk) => handler.onResponseData?.(controller, chunk),
+        onResponseStarted: () => handler.onResponseStarted?.(),
+        onBodySent: (chunk) => handler.onBodySent?.(chunk),
+        onRequestSent: () => handler.onRequestSent?.(),
+        onResponseEnd: (controller, trailers) => handler.onResponseEnd?.(controller, trailers),
+        onResponseError: (controller, error) => {
+            if (isConnectionFailure(error)) markAsKuboRpcConnectionFailure(error, kuboRpcOrigin);
+            handler.onResponseError?.(controller, error);
+        }
+    };
+}
+
 setGlobalDispatcher(
-    ordinaryRequestsAgent.compose(
-        (dispatch) => (options, handler) =>
-            options.origin && isKuboPubsubSubscription(options)
-                ? dispatchPubsubSubscriptionOnItsOwnClient(options.origin, options, handler)
-                : dispatch(options, handler)
-    )
+    ordinaryRequestsAgent
+        .compose(
+            (dispatch) => (options, handler) =>
+                options.origin && isKuboPubsubSubscription(options)
+                    ? dispatchPubsubSubscriptionOnItsOwnClient(options.origin, options, handler)
+                    : dispatch(options, handler)
+        )
+        .compose((dispatch) => (options, handler) => {
+            const origin = options.origin ? originOf(options.origin) : undefined;
+            return origin !== undefined && kuboRpcOrigins.has(origin)
+                ? dispatch(options, markKuboRpcConnectionFailures(handler, origin))
+                : dispatch(options, handler);
+        })
 );
 
 // undici has one global dispatcher per process, and anything that calls setGlobalDispatcher() after pkc-js was

@@ -41,6 +41,7 @@ export enum messages {
     ERR_FAILED_TO_GET_CONFIG_ON_KUBO_NODE = "Failed to get config on kubo node",
     ERR_FAILED_TO_SET_CONFIG_ON_KUBO_NODE = "Failed to set config on kubo node",
     ERR_FAILED_TO_SHUTDOWN_KUBO_NODE = "Failed to shutdown kubo node",
+    ERR_KUBO_RPC_CONNECTION_FAILED = "A request to the Kubo RPC failed at the connection: it could not connect, or the connection broke before the response ended. The community tries again on its next cycle",
     ERR_CAN_NOT_CREATE_A_LOCAL_COMMUNITY = "Can't create a new local community with the provided arguments",
     ERR_CAN_NOT_CREATE_A_COMMUNITY_WITH_BOTH_SIGNER_AND_ANCHOR = "Can't create a community with both a signer and an anchor: a signer means the node holds the identity key, an anchor means the owner does",
     ERR_CAN_NOT_CREATE_A_COMMUNITY_WITH_BOTH_ANCHOR_AND_IDENTIFIER = "Can't create a community with both an anchor and an address/name/publicKey: a delegated community is keyed by its anchor, so any other identifier would be silently ignored",

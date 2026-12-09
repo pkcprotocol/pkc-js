@@ -13,6 +13,7 @@ import {
 } from "../../../../util.js";
 import env from "../../../../version.js";
 import { PKCError } from "../../../../pkc-error.js";
+import { kuboRpcOriginOfConnectionFailure } from "../../kubo-rpc-connection-failure.js";
 import { STORAGE_KEYS } from "../../../../constants.js";
 import { calculateExpectedSignatureSize } from "../../util.js";
 import { isAbsentPathError, markPostsMissingFromBucketForRewrite } from "./post-updates-bucket.js";
@@ -643,12 +644,24 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         await timed("updateCommunityIpns", () => updateCommunityIpnsIfNeeded(community, cidsUpdatedInThisCycle));
         await timed("cleanUpIpfsRepo", () => cleanUpIpfsRepoIfDue(community));
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
-    } catch (e) {
+    } catch (caught) {
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
+        // A request to Kubo that failed at the connection is a blip the next cycle tries again, not a failure of the
+        // community: the error says so, and whoever follows the community keeps following it (issue #584)
+        const kuboRpcOrigin = kuboRpcOriginOfConnectionFailure(caught);
+        const e =
+            kuboRpcOrigin === undefined
+                ? caught
+                : new PKCError("ERR_KUBO_RPC_CONNECTION_FAILED", {
+                      retriableError: true,
+                      kuboRpcUrl: kuboRpc.url,
+                      kuboRpcOrigin,
+                      error: caught
+                  });
         //@ts-expect-error
         e.details = { ...e.details, communityAddress: community.address };
         const errorTyped = <Error>e;
-        community._setStartedStateWithEmission("failed");
+        community._setStartedStateWithEmission(kuboRpcOrigin === undefined ? "failed" : "waiting-retry");
         community._clientsManager.updateKuboRpcState("stopped", kuboRpc.url);
 
         log.error(
