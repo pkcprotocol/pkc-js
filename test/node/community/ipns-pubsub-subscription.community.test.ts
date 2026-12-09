@@ -77,7 +77,16 @@ describeSkipIfRpc("kubo IPNS pubsub subscriptions are released (issue #602)", ()
             await expect(kubo.name.pubsub.cancel(nameWithoutRecord), "cancel during a resolve").rejects.toThrow("active subscriptions");
             abortController.abort();
             await resolving;
-            expect((await kubo.name.pubsub.cancel(nameWithoutRecord)).canceled, "cancel after the resolve is aborted").to.equal(true);
+            // The client rejects as soon as it aborts, but kubo releases the subscription only once it notices that the
+            // aborted request's connection closed. The cancel goes out on another connection and can get there first, so
+            // the wait is for kubo, not for the client (#642). pkc-js never makes this sequence of calls itself.
+            await vi.waitFor(
+                async () =>
+                    expect((await kubo.name.pubsub.cancel(nameWithoutRecord)).canceled, "cancel after the resolve is aborted").to.equal(
+                        true
+                    ),
+                { timeout: 10000, interval: 50 }
+            );
         } finally {
             await kubo.key.rm(keyName).catch(() => {});
             await kubo.name.pubsub.cancel(key.id).catch(() => {});

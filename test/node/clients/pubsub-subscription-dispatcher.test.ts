@@ -42,6 +42,9 @@ describe("pubsub subscriptions do not share the HTTP connection pool of other re
         cleanups.push(() => controller.abort());
         const response = await fetch(`${origin}/api/v0/pubsub/sub?arg=${topic}`, { method: "POST", signal: controller.signal });
         expect(response.status).to.equal(200);
+        // undici cancels the body of a Response that was garbage collected unread, and that ends the subscription and
+        // takes its client out of the count whenever a collection runs (#680). The cleanup keeps it reachable until then
+        cleanups.push(() => void response);
         return controller;
     };
     // the pool of ordinary requests to an origin, undefined while there is none

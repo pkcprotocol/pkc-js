@@ -167,6 +167,16 @@ getAvailablePKCConfigsToTestAgainst({ includeOnlyTheseTests: ["remote-libp2pjs"]
             const numOfPeersAfterSubscribing = libp2pJsClient._helia.libp2p.getConnections().length;
             expect(numOfPeersAfterSubscribing).to.be.greaterThan(numOfPeersBeforeSubscribing);
 
+            // subscribe() returns once the first kubo that subscribes to the topic is connected, which can be the 15002 kubo.
+            // A kubo publishes to the peers it knows as subscribers at that moment, and the two kubos are not peered, so
+            // the 15001 kubo has to know this node as a subscriber before it publishes (#603)
+            const ownPeerId = libp2pJsClient._helia.libp2p.peerId.toString();
+            await vi.waitFor(
+                async () =>
+                    expect((await kuboRpc._client.pubsub.peers(mathCliNoMockedPubsubCommunityAddress)).map(String)).to.include(ownPeerId),
+                { timeout: 30_000, interval: 100 }
+            );
+
             // Kubo applies go-libp2p-pubsub's BasicSeqnoValidator to all topics and runs it inline for
             // local publishes. Concurrent publishes from the same daemon (parallel test files and
             // namesys-pubsub share it) can commit a higher seqno first, making this publish fail with
@@ -182,8 +192,7 @@ getAvailablePKCConfigsToTestAgainst({ includeOnlyTheseTests: ["remote-libp2pjs"]
                 }
             }
 
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-            expect(pubsubMsgs.length).to.equal(1);
+            await vi.waitFor(() => expect(pubsubMsgs.length).to.equal(1), { timeout: 10_000, interval: 50 });
             expect(pubsubMsgs[0].data.toString()).to.equal("116,101,115,116"); // uint8 array representation of "test"
 
             await testPKC.destroy();

@@ -1,6 +1,7 @@
 import { mockPKC, publishRandomPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { beforeAll, afterAll, afterEach, it, expect, vi } from "vitest";
 import {
     calculateNewCommentUpdate,
@@ -306,14 +307,31 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
 
         // storeCommentModeration's purge: the DB row first, then the MFS path. The daemon applies the rm and the
         // client reports a timeout, so nothing is remembered and the path stays queued
+        // The community is running, and its own cycle drains the same queue: it can reach files.rm for the purged path
+        // while this test's call is still in statBucketsOfPaths (#610). So only the test's own call gets the timed-out
+        // rm, and the cycle's rm of the purged path waits until the test's call has settled.
         const originalRm = kubo().files.rm.bind(kubo().files);
-        vi.spyOn(kubo().files, "rm").mockImplementationOnce(async (...args: Parameters<typeof originalRm>) => {
+        const testsCall = new AsyncLocalStorage<true>();
+        let markTestsCallSettled!: () => void;
+        const testsCallSettled = new Promise<void>((resolve) => (markTestsCallSettled = resolve));
+        let timedOut = false;
+        vi.spyOn(kubo().files, "rm").mockImplementation(async (...args: Parameters<typeof originalRm>) => {
+            const removesPurged = [args[0]].flat().some((path) => String(path).includes(purged.cid!));
+            const fromTestsCall = testsCall.getStore() === true;
+            if (removesPurged && !fromTestsCall) await testsCallSettled;
             await originalRm(...args);
-            throw Error("the rm timed out");
+            if (removesPurged && fromTestsCall && !timedOut) {
+                timedOut = true;
+                throw Error("the rm timed out");
+            }
         });
         for (const purgedRow of community._dbHandler.purgeComment(purged.cid!))
             await addAllCidsUnderPurgedCommentToBeRemoved(community, purgedRow);
-        await expect(rmUnneededMfsPaths(community, { numOfRetries: 0 })).rejects.toThrow("the rm timed out");
+        try {
+            await expect(testsCall.run(true, () => rmUnneededMfsPaths(community, { numOfRetries: 0 }))).rejects.toThrow("the rm timed out");
+        } finally {
+            markTestsCallSettled();
+        }
         vi.restoreAllMocks();
         expect(await existsInMfs(updateFileOf(purged)), "the daemon applied the rm").to.be.false;
 
