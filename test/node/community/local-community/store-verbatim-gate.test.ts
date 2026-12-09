@@ -13,6 +13,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mockPKC, generateMockPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../../dist/node/test/test-util.js";
 import { storeComment, storeCommentEdit } from "../../../../dist/node/runtime/node/community/local-community/publication-store.js";
 import { getPKCAddressFromPublicKey } from "../../../../dist/node/signer/util.js";
+import { messages } from "../../../../dist/node/errors.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { LONE_SURROGATE, resignVerbatim } from "../../../helpers/resign-verbatim.js";
 import type { WirePublication } from "../../../helpers/resign-verbatim.js";
@@ -81,7 +82,7 @@ describeSkipIfRpc("Issue #387: store-time verbatim gate", () => {
         const details = error.details as { cid: string; storedValidity: { valid: boolean } };
         expect(details.storedValidity.valid).toBe(false);
         // the IPFS add happened before the DB insert, so the orphaned block is queued for unpinning
-        expect(community._cidsToUnPin.has(details.cid)).toBe(true);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).toContain(details.cid);
     });
 
     it("rejects a comment whose content the row cannot keep (lone surrogate in a TEXT column)", async () => {
@@ -118,5 +119,41 @@ describeSkipIfRpc("Issue #387: store-time verbatim gate", () => {
             community._dbHandler.queryLatestAuthorEdit(cid, authorSignerAddress),
             "the transaction must roll the edit row back"
         ).toBeUndefined();
+    });
+
+    // Issue #689: commentUpdate.edit must carry communityPublicKey, signed. The store used to fill a missing one in
+    // after the author signed, so the stored edit carried a field outside its signedPropertyNames, which every client
+    // rejects in the CommentUpdate, while the gate only checked the signature and let it through
+    it("rejects an author edit signed without communityPublicKey, leaving no edit row", async () => {
+        const { wire, signer } = await signedPostPublication();
+        const { cid } = await storeComment(community, { commentPubsub: <CommentPubsubMessagePublication>(<unknown>wire) });
+        const edit = await pkc.createCommentEdit({ commentCid: cid, communityAddress: community.address, content: "edited", signer });
+        if (!edit.raw.pubsubMessageToPublish) {
+            await edit._initCommunity();
+            await edit._signPublicationWithCommunityFields();
+        }
+        const editWire = <WirePublication>structuredClone(edit.raw.pubsubMessageToPublish!);
+        delete editWire.communityPublicKey;
+        editWire.signature = {
+            ...editWire.signature,
+            signedPropertyNames: editWire.signature.signedPropertyNames.filter((name) => name !== "communityPublicKey")
+        };
+        await resignVerbatim(editWire, signer);
+        expect(editWire.signature.signedPropertyNames).not.toContain("communityPublicKey");
+
+        let thrown: PKCError | undefined;
+        try {
+            await storeCommentEdit(community, <CommentEditPubsubMessagePublication>(<unknown>editWire), challengeRequestId);
+        } catch (e) {
+            thrown = e as PKCError;
+        }
+        const authorSignerAddress = await getPKCAddressFromPublicKey(editWire.signature.publicKey);
+        expect(community._dbHandler.queryLatestAuthorEdit(cid, authorSignerAddress), "no edit row may be stored").toBeUndefined();
+        expect(thrown, "storeCommentEdit must throw").toBeTruthy();
+        expect(thrown!.code).toBe("ERR_COMMUNITY_CANNOT_STORE_PUBLICATION_VERBATIM");
+        expect((thrown!.details as { storedValidity: unknown }).storedValidity).toEqual({
+            valid: false,
+            reason: messages.ERR_COMMENT_UPDATE_EDIT_MISSING_COMMUNITY_PUBLIC_KEY
+        });
     });
 });

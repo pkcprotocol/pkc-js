@@ -1,4 +1,5 @@
 import { hideClassPrivateProps, retryKuboIpfsAddAndProvide, timestamp } from "../../../util.js";
+import { calculateIpfsCid } from "../../../ipfs-cid.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import v8 from "node:v8";
 import { Buffer } from "buffer";
@@ -33,7 +34,7 @@ import { MAX_PAGE_SIZE_BYTES } from "../../../pages/page-size.js";
 import type { PageSortScope } from "../../../community/types.js";
 import type { CommunityIpfsType } from "../../../community/types.js";
 import { cleanUpBeforePublishing, signCommentUpdateForChallengeVerification } from "../../../signer/signatures.js";
-import { deriveCommentIpfsFromCommentTableRow } from "../util.js";
+import { allSettledThenThrowFirst, deriveCommentIpfsFromCommentTableRow } from "../util.js";
 import { sha256 } from "js-sha256";
 
 export type PageOptions = {
@@ -300,6 +301,9 @@ export class PageGenerator {
                     sortName,
                     pageNum: i
                 });
+            // Not recorded as a pin about to be made, unlike a posts or replies page: the stored record names the
+            // first mod queue page only, so a later page left behind by a failed cycle could not be told from one the
+            // published queue still chains to, and unpinning that one is worse than keeping the other (issue #671)
             const addRes = await retryKuboIpfsAddAndProvide({
                 ipfsClient: ipfsClient._client,
                 log: this._log,
@@ -392,6 +396,9 @@ export class PageGenerator {
                 sortName,
                 pageNum
             });
+        // Before the pin: a cycle that fails or a process that dies before storing what names this page leaves the row
+        // behind, and the next cycle unpins it (issue #671)
+        this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
         const addRes = await retryKuboIpfsAddAndProvide({
             ipfsClient: this._community._clientsManager.getDefaultKuboRpcClient()._client,
             log: this._log,
@@ -710,7 +717,8 @@ export class PageGenerator {
         // Full generation. Preloaded first, then the others, each in configured order; IPFS adds run in parallel
         // under one byte budget for the pages in flight.
         const budget = new PageBytesBudget(serializedEntryCacheBudgetBytes());
-        const results = await Promise.all([
+        // every sort settles before a failure leaves: an add still running would pin after the cycle cleaned up
+        const results = await allSettledThenThrowFirst([
             ...preloaded.map(({ sort, chunks }) =>
                 this._addChunksToIpfs({ chunks, sortName: sort.sortName, serialized, embedFirst: true, source, budget })
             ),

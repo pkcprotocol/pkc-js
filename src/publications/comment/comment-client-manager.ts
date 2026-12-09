@@ -1226,9 +1226,15 @@ export class CommentClientsManager extends PublicationClientsManager {
     }
 
     override async handleErrorEventFromCommunity(error: PKCError | Error) {
-        // we received a non retriable error from community instance
         if (this._comment.state === "publishing") return super.handleErrorEventFromCommunity(error);
-        else if (this._communityForUpdating?.community?.updatingState === "failed") {
+        // A failure the community tries again by itself (a Kubo RPC connection blip in a local community's cycle, #584)
+        // ends nothing here: the comment takes the community's next update as usual
+        if (error instanceof PKCError && error.details?.retriableError === true) {
+            this._log("update: the community of", this._comment.cid, "reported an error it retries by itself, still updating", error);
+            return;
+        }
+        // we received a non retriable error from community instance
+        if (this._communityForUpdating?.community?.updatingState === "failed") {
             // let's make sure
             // we're updating a comment
             const log = this._log;
@@ -1524,59 +1530,53 @@ export class CommentClientsManager extends PublicationClientsManager {
         return this._postForUpdating;
     }
 
-    async cleanUpUpdatingPostInstance() {
-        if (!this._postForUpdating) return; // it has been cleared out somewhere else
+    // The caller hands over the entry it owns. The slot is released before the first await, so a stop() that
+    // overlaps this one finds nothing left to clean up instead of releasing the post a second time (#695)
+    async cleanUpUpdatingPostInstance(entry = this._postForUpdating) {
+        if (!entry) return; // it has been cleared out somewhere else
+        if (this._postForUpdating === entry) this._postForUpdating = undefined;
 
         // Clean up IPFS Gateway listeners
-        if (this._postForUpdating.ipfsGatewayListeners) {
-            for (const gatewayUrl of Object.keys(this._postForUpdating.ipfsGatewayListeners)) {
-                this._postForUpdating.comment.clients.ipfsGateways[gatewayUrl].removeListener(
-                    "statechange",
-                    this._postForUpdating.ipfsGatewayListeners[gatewayUrl]
-                );
+        if (entry.ipfsGatewayListeners) {
+            for (const gatewayUrl of Object.keys(entry.ipfsGatewayListeners)) {
+                entry.comment.clients.ipfsGateways[gatewayUrl].removeListener("statechange", entry.ipfsGatewayListeners[gatewayUrl]);
                 this.updateGatewayState("stopped", gatewayUrl); // need to reset all gateway states
             }
         }
 
         // Clean up Kubo RPC listeners
-        if (this._postForUpdating.kuboRpcListeners) {
-            for (const kuboRpcUrl of Object.keys(this._postForUpdating.kuboRpcListeners)) {
-                this._postForUpdating.comment.clients.kuboRpcClients[kuboRpcUrl].removeListener(
-                    "statechange",
-                    this._postForUpdating.kuboRpcListeners[kuboRpcUrl]
-                );
+        if (entry.kuboRpcListeners) {
+            for (const kuboRpcUrl of Object.keys(entry.kuboRpcListeners)) {
+                entry.comment.clients.kuboRpcClients[kuboRpcUrl].removeListener("statechange", entry.kuboRpcListeners[kuboRpcUrl]);
                 this.updateKuboRpcState("stopped", kuboRpcUrl); // need to reset all Kubo RPC states
             }
         }
 
         // Clean up libp2pJs client listeners
-        if (this._postForUpdating.libp2pJsClientListeners) {
-            for (const libp2pJsClientKey of Object.keys(this._postForUpdating.libp2pJsClientListeners)) {
-                this._postForUpdating.comment.clients.libp2pJsClients[libp2pJsClientKey].removeListener(
+        if (entry.libp2pJsClientListeners) {
+            for (const libp2pJsClientKey of Object.keys(entry.libp2pJsClientListeners)) {
+                entry.comment.clients.libp2pJsClients[libp2pJsClientKey].removeListener(
                     "statechange",
-                    this._postForUpdating.libp2pJsClientListeners[libp2pJsClientKey]
+                    entry.libp2pJsClientListeners[libp2pJsClientKey]
                 );
                 this.updateLibp2pJsClientState("stopped", libp2pJsClientKey); // need to reset all libp2pJs client states
             }
         }
 
         // Clean up name resolver listeners
-        if (this._postForUpdating.nameResolverListeners) {
-            for (const resolverKey of Object.keys(this._postForUpdating.nameResolverListeners)) {
-                this._postForUpdating.comment.clients.nameResolvers[resolverKey].removeListener(
-                    "statechange",
-                    this._postForUpdating.nameResolverListeners[resolverKey]
-                );
+        if (entry.nameResolverListeners) {
+            for (const resolverKey of Object.keys(entry.nameResolverListeners)) {
+                entry.comment.clients.nameResolvers[resolverKey].removeListener("statechange", entry.nameResolverListeners[resolverKey]);
                 this.updateNameResolverState("stopped", resolverKey); // need to reset all name resolver states
             }
         }
 
         // Remove update event at the end
-        this._postForUpdating.comment.removeListener("updatingstatechange", this._postForUpdating.updatingstatechange);
-        this._postForUpdating.comment.removeListener("error", this._postForUpdating.error);
-        this._postForUpdating.comment.removeListener("update", this._postForUpdating.update);
+        entry.comment.removeListener("updatingstatechange", entry.updatingstatechange);
+        entry.comment.removeListener("error", entry.error);
+        entry.comment.removeListener("update", entry.update);
 
-        const postForUpdating = this._postForUpdating.comment;
+        const postForUpdating = entry.comment;
         postForUpdating._numOfListenersForUpdatingInstance--;
         if (postForUpdating._updatingCommentInstance) {
             // this reply created its own post instance mirroring pkc._updatingComments[postCid]; no other comment holds it
@@ -1594,6 +1594,5 @@ export class CommentClientsManager extends PublicationClientsManager {
             untrackUpdatingComment(this._pkc, postForUpdating);
         }
         this._parentFirstPageCidsAlreadyLoaded.clear();
-        this._postForUpdating = undefined;
     }
 }

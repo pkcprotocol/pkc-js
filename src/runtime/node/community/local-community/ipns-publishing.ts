@@ -4,6 +4,7 @@ import * as cborg from "cborg";
 import { sha256 } from "js-sha256";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
+    calculateIpfsCidV0,
     getIpnsRecordInLocalKuboNode,
     removeBlocksFromKuboNode,
     retryKuboIpfsAddAndProvide,
@@ -12,6 +13,7 @@ import {
 } from "../../../../util.js";
 import env from "../../../../version.js";
 import { PKCError } from "../../../../pkc-error.js";
+import { kuboRpcOriginOfConnectionFailure } from "../../kubo-rpc-connection-failure.js";
 import { STORAGE_KEYS } from "../../../../constants.js";
 import { calculateExpectedSignatureSize } from "../../util.js";
 import { isAbsentPathError, markPostsMissingFromBucketForRewrite } from "./post-updates-bucket.js";
@@ -31,7 +33,13 @@ import {
     updateCommentsThatNeedToBeUpdated,
     writePostUpdatesToMfs
 } from "./comment-updates.js";
-import { cleanUpIpfsRepoIfDue, purgeDisapprovedCommentsOlderThan, rmUnneededMfsPaths, unpinStaleCids } from "./cleanup.js";
+import {
+    cleanUpIpfsRepoIfDue,
+    purgeDisapprovedCommentsOlderThan,
+    rmUnneededMfsPaths,
+    unpinPinsLeftUnreferenced,
+    unpinStaleCids
+} from "./cleanup.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
@@ -135,10 +143,8 @@ export async function addOldPageCidsToCidsToUnpin(
             pages: curPages,
             clientManager: community._clientsManager
         });
-        allPageCidsUnderCurPages.forEach((cid) => {
-            community._cidsToUnPin.add(cid);
-            if (addToBlockRm) community._blocksToRm.push(cid);
-        });
+        community._dbHandler.queueCidsForUnpin(allPageCidsUnderCurPages);
+        if (addToBlockRm) community._blocksToRm.push(...allPageCidsUnderCurPages);
     } else if (curPages && newPages) {
         // need to find cids for both, and compare them and only keep ones in newPages
         const allPageCidsUnderCurPages = await iterateOverPageCidsToFindAllCids({
@@ -153,10 +159,8 @@ export async function addOldPageCidsToCidsToUnpin(
         // current pages but once under the new pages would otherwise be unpinned despite still being
         // referenced. Set semantics (v1) is what we want here — only unpin cids absent from newPages.
         const cidsToUnpin = difference(unique(allPageCidsUnderCurPages), allPageCidsUnderNewPages);
-        cidsToUnpin.forEach((cid) => {
-            community._cidsToUnPin.add(cid);
-            if (addToBlockRm) community._blocksToRm.push(cid);
-        });
+        community._dbHandler.queueCidsForUnpin(cidsToUnpin);
+        if (addToBlockRm) community._blocksToRm.push(...cidsToUnpin);
     }
 }
 
@@ -199,17 +203,18 @@ async function calculateNextCommunityRecord(
 
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
+    const statsContent = deterministicStringify(stats);
+    community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(statsContent)]);
     const statsCid = (
         await retryKuboIpfsAddAndProvide({
             ipfsClient: kuboRpcClient._client,
             log,
-            content: deterministicStringify(stats),
+            content: statsContent,
             addOptions: { pin: true },
             provideOptions: { recursive: true },
             provideInBackground: true
         })
     ).path;
-    if (community.statsCid && statsCid !== community.statsCid) community._cidsToUnPin.add(community.statsCid);
 
     const currentTimestamp = timestamp();
     const updatedAt =
@@ -265,15 +270,9 @@ async function calculateNextCommunityRecord(
         await community._updateDbInternalState({ posts: undefined }); // make sure db resets posts as well
     }
 
-    // Unpin old posts page CIDs using direct allPageCids comparison (no IPFS fetches needed)
-    {
-        const oldCids = new Set(community._postsAllPageCids ? Object.values(community._postsAllPageCids).flat() : []);
-        const newCids = new Set(newPostsAllPageCids ? Object.values(newPostsAllPageCids).flat() : []);
-        for (const cid of oldCids) {
-            if (!newCids.has(cid)) community._cidsToUnPin.add(cid);
-        }
-    }
-    community._postsAllPageCids = newPostsAllPageCids;
+    // The stats and posts pages this record supersedes are queued for unpin once it is published
+    // (publishCommunityRecordToIpns), not here: until then the published record still names them, and a cycle that
+    // fails before publishing would otherwise unpin pages readers are being pointed at (issue #671)
 
     if (newModQueue) {
         newIpns.modQueue = { pageCids: newModQueue.pageCids };
@@ -362,6 +361,7 @@ async function publishCommunityRecordToIpns(
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
     const contentToPublish = deterministicStringify(newCommunityRecord);
+    community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(contentToPublish)]);
     const file = await retryKuboIpfsAddAndProvide({
         ipfsClient: kuboRpcClient._client,
         log,
@@ -381,10 +381,30 @@ async function publishCommunityRecordToIpns(
     // behind (issue #328). One cadence bounds cache staleness at roughly one generation while
     // costing caches at most one extra resolve per publish.
     const ttl = `${community._pkc.publishInterval * 1}ms`;
-    const publishRes = await publishIpnsRecordContinuingStoredSequence({ community, kuboRpcClient, path: file.path, ttl });
+    const cidsOfTheNewRecord = [
+        file.path,
+        ...(newCommunityRecord.statsCid ? [newCommunityRecord.statsCid] : []),
+        ...Object.values(build.newPostsAllPageCids ?? {}).flat()
+    ];
+    let publishRes: Awaited<ReturnType<typeof publishIpnsRecordContinuingStoredSequence>>;
+    try {
+        publishRes = await publishIpnsRecordContinuingStoredSequence({ community, kuboRpcClient, path: file.path, ttl });
+    } catch (e) {
+        // Kubo can apply a publish and still answer with an error (its routing put failing after it stored the record,
+        // or the answer not arriving), and readers resolving the name are then pointed at this record. Its pins wait
+        // for the next publish that succeeds, which supersedes it either way, and then for their grace period.
+        community._dbHandler.holdCidsOfARecordWhosePublishErrored(cidsOfTheNewRecord);
+        throw e;
+    }
     log(
         `_resolveIpnsAndLogIfPotentialProblematicSequence: Published a new IPNS record for community(${community.address}) on IPNS (${publishRes.name}) that points to file (${publishRes.value}) with updatedAt (${newCommunityRecord.updatedAt}) and TTL (${ttl})`
     );
+
+    // From here readers are pointed at this record, so its pins stop being pins nothing names: the record, its stats
+    // and its posts pages. Not left until the state below is stored, because the steps in between can fail or the
+    // process can stop, and the next cycle (or stop()) would then unpin what the community has just published. A
+    // failure in that window leaves these pins without a record of them instead, as before this table (issue #671).
+    community._dbHandler.forgetPinsNowReferenced(cidsOfTheNewRecord);
 
     community._clientsManager.updateKuboRpcState("stopped", kuboRpcClient.url);
     addOldPageCidsToCidsToUnpin(community, community.raw.communityIpfs?.modQueue, newIpns.modQueue).catch((err) =>
@@ -398,17 +418,39 @@ async function publishCommunityRecordToIpns(
     // guarantee extends to it, and queueing it after unpinStaleCids would leave it to sit out the
     // issue #305 grace period pinned. The new record is already added, pinned and IPNS-published
     // at this point, so the old cid is safely superseded.
-    if (community.updateCid && community.updateCid !== file.path) community._cidsToUnPin.add(community.updateCid);
+    // The stats and the posts pages of the superseded record go with it. _postsAllPageCids still lists the pages of
+    // the record stored in the DB at this point, so this is also what a restarted community supersedes (issue #671).
+    const newPostsPageCids = new Set(Object.values(build.newPostsAllPageCids ?? {}).flat());
+    // and so do the reply pages the stored rows stopped naming before this publish, whose grace period starts now
+    community._dbHandler.startGraceOfCidsSupersededBeforePublish();
+    community._dbHandler.queueCidsForUnpin([
+        ...(community.updateCid && community.updateCid !== file.path ? [community.updateCid] : []),
+        ...(community.statsCid && community.statsCid !== newCommunityRecord.statsCid ? [community.statsCid] : []),
+        ...Object.values(community._postsAllPageCids ?? {})
+            .flat()
+            .filter((cid) => !newPostsPageCids.has(cid))
+    ]);
+    community._postsAllPageCids = build.newPostsAllPageCids;
     await unpinStaleCids(community, { cycleStartedAtMs });
     if (community._blocksToRm.length > 0) {
-        const removedBlocks = await removeBlocksFromKuboNode({
-            ipfsClient: community._clientsManager.getDefaultKuboRpcClient()._client,
-            log,
-            cids: community._blocksToRm,
-            options: { force: true }
-        });
-        log("_resolveIpnsAndLogIfPotentialProblematicSequence: Removed blocks", removedBlocks, "from kubo node");
-        community._blocksToRm = community._blocksToRm.filter((blockCid) => !removedBlocks.includes(blockCid));
+        // The record is published by now, so a removal kubo refuses must not end the cycle before the state naming
+        // that record is stored: the database would keep naming the record just superseded and unpinned, and the
+        // pins of the published one would be named by nothing (issue #671). The blocks stay queued for the next cycle.
+        try {
+            const removedBlocks = await removeBlocksFromKuboNode({
+                ipfsClient: community._clientsManager.getDefaultKuboRpcClient()._client,
+                log,
+                cids: community._blocksToRm,
+                options: { force: true }
+            });
+            log("_resolveIpnsAndLogIfPotentialProblematicSequence: Removed blocks", removedBlocks, "from kubo node");
+            community._blocksToRm = community._blocksToRm.filter((blockCid) => !removedBlocks.includes(blockCid));
+        } catch (e) {
+            log.error(
+                `_resolveIpnsAndLogIfPotentialProblematicSequence: Failed to remove ${community._blocksToRm.length} blocks of purged content from kubo node, will try again in the next cycle`,
+                e
+            );
+        }
     }
     const configuredPubsubTopic = community.pubsubTopic;
     // A pubsubTopic edit is applied to the instance through the published record, so while the exchange
@@ -582,6 +624,7 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         }
     };
     try {
+        await timed("unpinPinsLeftUnreferenced", () => unpinPinsLeftUnreferenced(community));
         await timed("listenToIncomingRequests", () => community._listenToIncomingRequests());
         await timed("providePubsubTopicRoutingCids", () => providePubsubTopicRoutingCidsIfNeeded(community));
         await timed("adjustPostUpdatesBuckets", () => adjustPostUpdatesBucketsIfNeeded(community));
@@ -601,12 +644,24 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         await timed("updateCommunityIpns", () => updateCommunityIpnsIfNeeded(community, cidsUpdatedInThisCycle));
         await timed("cleanUpIpfsRepo", () => cleanUpIpfsRepoIfDue(community));
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
-    } catch (e) {
+    } catch (caught) {
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
+        // A request to Kubo that failed at the connection is a blip the next cycle tries again, not a failure of the
+        // community: the error says so, and whoever follows the community keeps following it (issue #584)
+        const kuboRpcOrigin = kuboRpcOriginOfConnectionFailure(caught);
+        const e =
+            kuboRpcOrigin === undefined
+                ? caught
+                : new PKCError("ERR_KUBO_RPC_CONNECTION_FAILED", {
+                      retriableError: true,
+                      kuboRpcUrl: kuboRpc.url,
+                      kuboRpcOrigin,
+                      error: caught
+                  });
         //@ts-expect-error
         e.details = { ...e.details, communityAddress: community.address };
         const errorTyped = <Error>e;
-        community._setStartedStateWithEmission("failed");
+        community._setStartedStateWithEmission(kuboRpcOrigin === undefined ? "failed" : "waiting-retry");
         community._clientsManager.updateKuboRpcState("stopped", kuboRpc.url);
 
         log.error(

@@ -204,7 +204,8 @@ export type CommunityJson = RemoteCommunityJson | RpcRemoteCommunityJson | RpcLo
 
 export type CommunityState = "stopped" | "updating" | "started";
 
-export type CommunityStartedState = "stopped" | "publishing-ipns" | "failed" | "succeeded";
+// waiting-retry: the last cycle failed on something the next cycle tries again by itself (a Kubo RPC connection blip, #584)
+export type CommunityStartedState = "stopped" | "publishing-ipns" | "failed" | "succeeded" | "waiting-retry";
 
 export type CommunityUpdatingState =
     | CommunityStartedState
@@ -232,7 +233,6 @@ export interface InternalCommunityRecordBeforeFirstUpdateType extends CreateNewL
 
 export interface InternalCommunityRecordAfterFirstUpdateType extends InternalCommunityRecordBeforeFirstUpdateType, CommunityIpfsType {
     updateCid: string;
-    _cidsToUnPin: string[]; // cids that we need to unpin from kubo node
     _mfsPathsToRemove: string[]; // mfs paths that we need to rm from kubo node
     // The pubsubTopic the owner configured, which is NOT always the one in the record above: a
     // community with settings.disablePubsubChallengeExchange publishes no pubsubTopic at all (issue

@@ -14,6 +14,7 @@ import {
 } from "../../../dist/node/test/test-util.js";
 import { itSkipIfRpc, itIfRpc } from "../../helpers/conditional-tests.js";
 import path from "path";
+import Database from "better-sqlite3";
 import fs from "fs";
 import { isCommunityStartLockedSync } from "../../../dist/node/runtime/node/community/communities-registry.js";
 import signers from "../../fixtures/signers.js";
@@ -439,10 +440,19 @@ describe(`Start lock`, async () => {
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
         await publishRandomPost({ communityAddress: community.address, pkc: pkc });
-        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community._cidsToUnPin.size > 0 });
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community._dbHandler.countCidsQueuedForUnpin() > 0
+        });
         await community.stop();
         const recreatedCommunity = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
-        expect(recreatedCommunity._cidsToUnPin.size).to.equal(0);
+        // the unpin queue is a table of the community's database (issue #671)
+        const db = new Database(path.join(pkc.dataPath!, "communities", community.address), { readonly: true });
+        try {
+            expect(db.prepare("SELECT COUNT(*) AS count FROM unreferencedPins").get()).to.deep.equal({ count: 0 });
+        } finally {
+            db.close();
+        }
         expect(recreatedCommunity._mfsPathsToRemove.size).to.equal(0);
     });
 });

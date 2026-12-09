@@ -149,6 +149,7 @@ export async function updateDbInternalState(
 
 export async function updateInstanceStateWithDbState(community: LocalCommunity) {
     const currentDbState = community._getDbInternalState();
+    let postsAllPageCidsOfDbState: Record<string, string[]> | undefined;
 
     if ("updatedAt" in currentDbState) {
         // Resolve CID-ref posts from DB back to full wire format with preloaded pages.
@@ -157,6 +158,12 @@ export async function updateInstanceStateWithDbState(community: LocalCommunity) 
         if (currentDbState.posts && !("pages" in currentDbState.posts)) {
             if (community._dbHandler.hasCommentsAndCommentUpdatesTables()) {
                 const dbPosts = currentDbState.posts as unknown as DbPostsFormat;
+                // Every posts page the stored record names, which the wire form built below does not carry: it has
+                // each sort's first page only. The next generation queues the pages it supersedes from this list,
+                // so a community loaded without it never unpinned the posts pages of its previous run (issue #671)
+                postsAllPageCidsOfDbState = {};
+                for (const [sortName, entry] of Object.entries(dbPosts))
+                    if (entry?.allPageCids?.length) postsAllPageCidsOfDbState[sortName] = entry.allPageCids;
                 currentDbState.posts = resolveDbPostsCidRefs({ dbPosts, dbHandler: community._dbHandler }) as typeof currentDbState.posts;
             } else {
                 // A killed migration left the DB without a table the posts are read from. Throwing here would fail
@@ -170,6 +177,8 @@ export async function updateInstanceStateWithDbState(community: LocalCommunity) 
             }
         }
         await community.initInternalCommunityAfterFirstUpdateNoMerge(currentDbState);
+        if (postsAllPageCidsOfDbState)
+            community._postsAllPageCids = Object.keys(postsAllPageCidsOfDbState).length > 0 ? postsAllPageCidsOfDbState : undefined;
     } else await community.initInternalCommunityBeforeFirstUpdateNoMerge(currentDbState);
 
     // Both NoMerge helpers replay the internal record through the RPC init path, which assigns
@@ -512,7 +521,6 @@ export async function initInternalCommunityAfterFirstUpdateNoMerge(
     if (!newProps.pubsubTopic && newProps._configuredPubsubTopic) community.pubsubTopic = newProps._configuredPubsubTopic;
     await initSignerProps(community, newProps.signer);
     community._internalStateUpdateId = newProps._internalStateUpdateId;
-    if (Array.isArray(newProps._cidsToUnPin)) newProps._cidsToUnPin.forEach((cid) => community._cidsToUnPin.add(cid));
     if (Array.isArray(newProps._mfsPathsToRemove)) newProps._mfsPathsToRemove.forEach((path) => community._mfsPathsToRemove.add(path));
     community._updateIpnsPubsubPropsIfNeeded(newProps);
     if (processStartedCommunities.has(community)) syncProcessStartedCommunity(community);

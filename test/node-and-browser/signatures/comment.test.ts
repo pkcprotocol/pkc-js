@@ -12,6 +12,7 @@ import {
     verifyCommentIpfs
 } from "../../../dist/node/signer/signatures.js";
 import { messages } from "../../../dist/node/errors.js";
+import { parseCommentUpdateSchemaWithPKCErrorIfItFails } from "../../../dist/node/schema/schema-util.js";
 import signers from "../../fixtures/signers.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { clone, omit } from "remeda";
@@ -890,6 +891,91 @@ describeSkipIfRpc(`commentupdate`, async () => {
             });
             expect(verification).to.deep.equal({ valid: false, reason: messages.ERR_COMMENT_UPDATE_EDIT_INCLUDES_RESERVED_FIELD });
         });
+
+    // BSIP-7: the edit embedded in a comment update must carry communityPublicKey, but its value is not compared with the
+    // comment's: after a key migration a named community's comments stay signed under the old key while later edits
+    // carry the new one (issue #689)
+    describe(`commentUpdate.edit.communityPublicKey (issue #689)`, () => {
+        const updateWithEditResignedByAuthor = async (
+            changeEdit: (edit: Record<string, unknown>) => void
+        ): Promise<{
+            update: CommentUpdateType;
+            comment: Pick<CommentIpfsWithCidPostCidDefined, "signature" | "postCid" | "depth" | "cid">;
+        }> => {
+            const authorSigner = await pkc.createSigner();
+            const update = clone(validCommentUpdateWithAuthorEditFixture) as CommentUpdateType;
+            const { signature: _signature, ...editWithoutSignature } = update.edit!;
+            const edit: Record<string, unknown> = { ...editWithoutSignature };
+            changeEdit(edit);
+            // The author signs every field the edit carries, so only the new check can fail
+            update.edit = {
+                ...edit,
+                signature: await _signJson(Object.keys(edit), edit, authorSigner, testLog)
+            } as unknown as CommentUpdateType["edit"];
+            update.signature = await signCommentUpdate({ update, signer: signers[0], log: testLog });
+            return {
+                update,
+                comment: {
+                    ...authorEditCommentForVerify,
+                    signature: { ...authorEditCommentForVerify.signature, publicKey: authorSigner.publicKey }
+                }
+            };
+        };
+
+        const verify = ({
+            update,
+            comment
+        }: {
+            update: CommentUpdateType;
+            comment: Pick<CommentIpfsWithCidPostCidDefined, "signature" | "postCid" | "depth" | "cid">;
+        }) =>
+            verifyCommentUpdate({
+                update,
+                resolveAuthorNames: pkc.resolveAuthorNames,
+                clientsManager: community._clientsManager,
+                community: community,
+                comment,
+                validatePages: true,
+                validateUpdateSignature: true,
+                log: testLog
+            });
+
+        it(`An edit signed by the author without communityPublicKey is rejected`, async () => {
+            const signed = await updateWithEditResignedByAuthor((edit) => {
+                delete edit.communityPublicKey;
+            });
+            expect(signed.update.edit).to.not.have.property("communityPublicKey");
+            expect(await verify(signed)).to.deep.equal({
+                valid: false,
+                reason: messages.ERR_COMMENT_UPDATE_EDIT_MISSING_COMMUNITY_PUBLIC_KEY
+            });
+        });
+
+        it(`The same edit signed with communityPublicKey is valid`, async () => {
+            const signed = await updateWithEditResignedByAuthor(() => {});
+            expect(signed.update.edit!.communityPublicKey).to.be.a("string");
+            expect(await verify(signed)).to.deep.equal({ valid: true });
+        });
+
+        it(`An edit whose communityPublicKey differs from the comment's is valid (key migration)`, async () => {
+            const signed = await updateWithEditResignedByAuthor((edit) => {
+                edit.communityPublicKey = signers[6].address;
+            });
+            expect(signed.update.edit!.communityPublicKey).to.not.equal(validCommentWithAuthorEditFixture.communityPublicKey);
+            expect(await verify(signed)).to.deep.equal({ valid: true });
+        });
+
+        it(`parseCommentUpdateSchemaWithPKCErrorIfItFails rejects an update whose edit lacks communityPublicKey`, async () => {
+            const withKey = await updateWithEditResignedByAuthor(() => {});
+            expect(() => parseCommentUpdateSchemaWithPKCErrorIfItFails(withKey.update)).to.not.throw();
+            const withoutKey = await updateWithEditResignedByAuthor((edit) => {
+                delete edit.communityPublicKey;
+            });
+            expect(() => parseCommentUpdateSchemaWithPKCErrorIfItFails(withoutKey.update))
+                .to.throw()
+                .with.property("code", "ERR_INVALID_COMMENT_UPDATE_SCHEMA");
+        });
+    });
 
     describe(`a cached verification does not skip the edit checks of a page's commentUpdate`, () => {
         // Pages verify their commentUpdates with validateUpdateSignature: false (the page cid already binds the content), so

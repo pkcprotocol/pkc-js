@@ -1,3 +1,4 @@
+import { createFakeUnpinQueue } from "../../helpers/fake-unpin-queue.js";
 import { describe, it, afterEach, beforeAll, vi, type Mock, type MockInstance } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import * as util from "../../../dist/node/util.js";
@@ -61,7 +62,7 @@ type TestPurgedCommentTableRows = {
 // Use a permissive type for the test community mock since we're mocking internal/private properties
 interface TestLocalCommunity {
     address: string;
-    _cidsToUnPin: Set<string>;
+    _dbHandler: ReturnType<typeof createFakeUnpinQueue> & Record<string, unknown>;
     _mfsPathsToRemove: Set<string>;
     _mfsPathRemovalWatchers: Set<Set<string>>;
     _blocksToRm: string[];
@@ -134,7 +135,6 @@ function createTestCommunity(overrides: { address?: string } = {}): { community:
 
     const community = Object.assign(Object.create(LocalCommunityClass.prototype), {
         address: overrides.address || "test-address",
-        _cidsToUnPin: new Set<string>(),
         _mfsPathsToRemove: new Set<string>(),
         _mfsPathRemovalWatchers: new Set<Set<string>>(),
         _blocksToRm: [] as string[],
@@ -159,6 +159,7 @@ function createTestCommunity(overrides: { address?: string } = {}): { community:
             updateKuboRpcPubsubState: vi.fn()
         },
         _dbHandler: {
+            ...createFakeUnpinQueue(),
             createTransaction: vi.fn(),
             queryLatestPostCid: vi.fn().mockReturnValue(undefined),
             queryLatestCommentCid: vi.fn().mockReturnValue(undefined),
@@ -239,7 +240,7 @@ describe("local community garbage collection", () => {
             } as unknown as PurgedCommentTableRows
         );
 
-        expect(Array.from(community._cidsToUnPin)).to.include.members([purgeCid, ...replyPageCids]);
+        expect(community._dbHandler.queryCidsQueuedForUnpin()).to.include.members([purgeCid, ...replyPageCids]);
         expect(community._blocksToRm).to.include.members([purgeCid, ...replyPageCids]);
         expect(community._mfsPathsToRemove.has(`/${community.address}/postUpdates/86400/${purgeCid}/update`)).to.equal(true);
     });
@@ -247,7 +248,7 @@ describe("local community garbage collection", () => {
     it("unpins stale cids and clears the queue even when pins are already removed", async () => {
         const { community, kuboClient } = createTestCommunity();
         const cidsToUnpin = [VALID_CID_A, VALID_CID_B];
-        community._cidsToUnPin = new Set(cidsToUnpin);
+        community._dbHandler.queueCidsForUnpin(cidsToUnpin, 0); // their grace period is over
 
         kuboClient._client.pin.rm = vi.fn(async (cid: string) => {
             if (cid === VALID_CID_B) {
@@ -260,7 +261,7 @@ describe("local community garbage collection", () => {
         await unpinStaleCids(community as unknown as LocalCommunity, { bypassGracePeriod: true });
 
         expect(kuboClient._client.pin.rm.mock.calls.length).to.equal(2);
-        expect(community._cidsToUnPin.size).to.equal(0);
+        expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
     });
 
     // Issue #305: a client that resolved the previous community/comment update can still be fetching
@@ -273,20 +274,20 @@ describe("local community garbage collection", () => {
         vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-01-01T00:00:00Z") });
         try {
             const { community, kuboClient } = createTestCommunity();
-            community._cidsToUnPin = new Set([VALID_CID_A, VALID_CID_B]);
+            community._dbHandler.queueCidsForUnpin([VALID_CID_A, VALID_CID_B]);
 
             await unpinStaleCids(community as unknown as LocalCommunity);
 
             // Within the grace period nothing gets unpinned; the cids stay queued for a later pass.
             expect(kuboClient.pinRmCalls).to.deep.equal([]);
-            expect(community._cidsToUnPin.size).to.equal(2);
+            expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(2);
 
             vi.setSystemTime(Date.now() + thirtyOneMinutesMs);
 
             await unpinStaleCids(community as unknown as LocalCommunity);
 
             expect(new Set(kuboClient.pinRmCalls)).to.deep.equal(new Set([VALID_CID_A, VALID_CID_B]));
-            expect(community._cidsToUnPin.size).to.equal(0);
+            expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
         } finally {
             vi.useRealTimers();
         }
@@ -298,13 +299,13 @@ describe("local community garbage collection", () => {
         // superseded cid. A pending purge flushes both: records generated before the purge (old
         // update cids, old page cids) still reference the purged content, so nothing may stay pinned,
         // and the purged cid itself could not wait anyway since kubo refuses to rm a pinned block.
-        community._cidsToUnPin = new Set([VALID_CID_A, VALID_CID_B]);
+        community._dbHandler.queueCidsForUnpin([VALID_CID_A, VALID_CID_B]);
         community._blocksToRm = [VALID_CID_A];
 
         await unpinStaleCids(community as unknown as LocalCommunity);
 
         expect(new Set(kuboClient.pinRmCalls)).to.deep.equal(new Set([VALID_CID_A, VALID_CID_B]));
-        expect(community._cidsToUnPin.size).to.equal(0);
+        expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
     });
 
     it("still flushes the grace period when the purge landed mid-sync and _blocksToRm already drained", async () => {
@@ -316,13 +317,13 @@ describe("local community garbage collection", () => {
             community as unknown as LocalCommunity,
             { commentTableRow: { cid: VALID_CID_A } } as unknown as PurgedCommentTableRows
         );
-        community._cidsToUnPin.add(VALID_CID_B); // superseded pre-purge, still references purged content
+        community._dbHandler.queueCidsForUnpin([VALID_CID_B]); // superseded pre-purge, still references purged content
         community._blocksToRm = []; // drained by the previous cycle's block.rm
 
         await unpinStaleCids(community as unknown as LocalCommunity);
 
         expect(new Set(kuboClient.pinRmCalls)).to.deep.equal(new Set([VALID_CID_A, VALID_CID_B]));
-        expect(community._cidsToUnPin.size).to.equal(0);
+        expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
     });
 
     it("removes queued MFS paths and dequeues the ones kubo reports as already missing", async () => {
@@ -403,7 +404,6 @@ describe("local community garbage collection", () => {
             },
             _log: testLog,
             _clientsManager: { getDefaultKuboRpcClient: vi.fn(() => kuboClient) },
-            _cidsToUnPin: new Set<string>(),
             _mfsPathsToRemove: new Set<string>(),
             _mfsPathRemovalWatchers: new Set<Set<string>>(),
             _blocksToRm: [] as string[],
@@ -414,6 +414,7 @@ describe("local community garbage collection", () => {
             _updateDbInternalState: vi.fn(),
             initDbHandlerIfNeeded: vi.fn(),
             _dbHandler: {
+                ...createFakeUnpinQueue(),
                 initDbIfNeeded: vi.fn(),
                 iterateCommentCidsAndTheirPageCids: vi.fn(function* () {
                     yield [
@@ -424,7 +425,7 @@ describe("local community garbage collection", () => {
                 destoryConnection: vi.fn()
             },
             _addOldPageCidsToCidsToUnpin: vi.fn(async function (this: TestLocalCommunity, pages: CommunityIpfsType["posts"]) {
-                if (pages?.pageCids) Object.values(pages.pageCids).forEach((cid) => this._cidsToUnPin.add(cid));
+                if (pages?.pageCids) this._dbHandler.queueCidsForUnpin(Object.values(pages.pageCids));
             }),
             _setState: vi.fn()
         }) as TestLocalCommunity;
@@ -446,7 +447,7 @@ describe("local community garbage collection", () => {
             util.pubsubTopicToDhtKey(community.signer.address)
         ];
         expect(new Set(pinRmCalls)).to.deep.equal(new Set(expectedCids));
-        expect(community._cidsToUnPin.size).to.equal(0);
+        expect(community._dbHandler.countCidsQueuedForUnpin()).to.equal(0);
         expect(removeMfsSpy.mock.calls[0][0].paths).to.deep.equal([`/${community.address}`]);
         expect(moveDbSpy.mock.calls.length).to.equal(1);
     });

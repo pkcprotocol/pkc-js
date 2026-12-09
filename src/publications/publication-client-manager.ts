@@ -281,86 +281,76 @@ export class PublicationClientsManager extends PKCClientsManager {
     // Stops forwarding the community's state changes to this publication and resets the client states
     // it mirrored. Synchronous so it can run inside the community's "update" emit, before the update
     // loop starts its next cycle (issue #437). Safe to call more than once.
-    _detachCommunityStateListeners() {
-        if (!this._communityForUpdating) return;
+    _detachCommunityStateListeners(entry = this._communityForUpdating) {
+        if (!entry) return;
 
         // Clean up IPFS Gateway listeners
-        if (this._communityForUpdating.ipfsGatewayListeners) {
-            for (const gatewayUrl of Object.keys(this._communityForUpdating.ipfsGatewayListeners)) {
-                this._communityForUpdating.community.clients.ipfsGateways[gatewayUrl].removeListener(
-                    "statechange",
-                    this._communityForUpdating.ipfsGatewayListeners[gatewayUrl]
-                );
+        if (entry.ipfsGatewayListeners) {
+            for (const gatewayUrl of Object.keys(entry.ipfsGatewayListeners)) {
+                entry.community.clients.ipfsGateways[gatewayUrl].removeListener("statechange", entry.ipfsGatewayListeners[gatewayUrl]);
                 this.updateGatewayState("stopped", gatewayUrl); // need to reset all gateway states
             }
         }
 
         // Clean up Kubo RPC listeners
-        if (this._communityForUpdating.kuboRpcListeners) {
-            for (const kuboRpcUrl of Object.keys(this._communityForUpdating.kuboRpcListeners)) {
-                this._communityForUpdating.community.clients.kuboRpcClients[kuboRpcUrl].removeListener(
-                    "statechange",
-                    this._communityForUpdating.kuboRpcListeners[kuboRpcUrl]
-                );
+        if (entry.kuboRpcListeners) {
+            for (const kuboRpcUrl of Object.keys(entry.kuboRpcListeners)) {
+                entry.community.clients.kuboRpcClients[kuboRpcUrl].removeListener("statechange", entry.kuboRpcListeners[kuboRpcUrl]);
                 this.updateKuboRpcState("stopped", kuboRpcUrl); // need to reset all Kubo RPC states
             }
         }
 
         // clean up libp2pJs listeners
-        if (this._communityForUpdating.libp2pJsListeners) {
-            for (const libp2pJsClientKey of Object.keys(this._communityForUpdating.libp2pJsListeners)) {
-                this._communityForUpdating.community.clients.libp2pJsClients[libp2pJsClientKey].removeListener(
+        if (entry.libp2pJsListeners) {
+            for (const libp2pJsClientKey of Object.keys(entry.libp2pJsListeners)) {
+                entry.community.clients.libp2pJsClients[libp2pJsClientKey].removeListener(
                     "statechange",
-                    this._communityForUpdating.libp2pJsListeners[libp2pJsClientKey]
+                    entry.libp2pJsListeners[libp2pJsClientKey]
                 );
                 this.updateLibp2pJsClientState("stopped", libp2pJsClientKey); // need to reset all libp2pJs states
             }
         }
 
         // Clean up name resolver listeners
-        if (this._communityForUpdating.nameResolverListeners) {
-            for (const resolverKey of Object.keys(this._communityForUpdating.nameResolverListeners)) {
-                this._communityForUpdating.community.clients.nameResolvers[resolverKey].removeListener(
-                    "statechange",
-                    this._communityForUpdating.nameResolverListeners[resolverKey]
-                );
+        if (entry.nameResolverListeners) {
+            for (const resolverKey of Object.keys(entry.nameResolverListeners)) {
+                entry.community.clients.nameResolvers[resolverKey].removeListener("statechange", entry.nameResolverListeners[resolverKey]);
                 this.updateNameResolverState("stopped", resolverKey); // need to reset all name resolver states
             }
         }
 
-        this._communityForUpdating.community.removeListener("updatingstatechange", this._communityForUpdating.updatingstatechange);
-        this._communityForUpdating.ipfsGatewayListeners = undefined;
-        this._communityForUpdating.kuboRpcListeners = undefined;
-        this._communityForUpdating.libp2pJsListeners = undefined;
-        this._communityForUpdating.nameResolverListeners = undefined;
+        entry.community.removeListener("updatingstatechange", entry.updatingstatechange);
+        entry.ipfsGatewayListeners = undefined;
+        entry.kuboRpcListeners = undefined;
+        entry.libp2pJsListeners = undefined;
+        entry.nameResolverListeners = undefined;
     }
 
-    async cleanUpUpdatingCommunityInstance() {
-        if (!this._communityForUpdating) throw Error("Need to define communityForUpdating first");
+    // The caller hands over the entry it owns. The slot is released before the first await, so a stop() that
+    // overlaps this one finds nothing left to clean up instead of cleaning the same entry twice or throwing (#695)
+    async cleanUpUpdatingCommunityInstance(entry = this._communityForUpdating) {
+        if (!entry) throw Error("Need to define communityForUpdating first");
+        if (this._communityForUpdating === entry) this._communityForUpdating = undefined;
 
-        this._detachCommunityStateListeners();
+        this._detachCommunityStateListeners(entry);
 
         // Remove update event at the end
-        this._communityForUpdating.community.removeListener("error", this._communityForUpdating.error);
-        this._communityForUpdating.community.removeListener("update", this._communityForUpdating.update);
+        entry.community.removeListener("error", entry.error);
+        entry.community.removeListener("update", entry.update);
 
-        if (this._communityForUpdating.community._updatingCommunityInstanceWithListeners)
+        if (entry.community._updatingCommunityInstanceWithListeners)
             // should only stop when _communityForUpdating is not pkc._updatingCommunities
-            await this._communityForUpdating.community.stop();
+            await entry.community.stop();
         else {
             // _communityForUpdating is actually pkc._updatingCommunities or pkc._startedCommunities
-            this._communityForUpdating.community._numOfListenersForUpdatingInstance--;
-            if (
-                this._communityForUpdating.community._numOfListenersForUpdatingInstance <= 0 &&
-                this._communityForUpdating.community.state === "updating"
-            ) {
+            entry.community._numOfListenersForUpdatingInstance--;
+            if (entry.community._numOfListenersForUpdatingInstance <= 0 && entry.community.state === "updating") {
                 // Untrack before stop() to prevent findUpdatingCommunity from returning a dying entry
                 // during the async stop window
-                untrackUpdatingCommunity(this._pkc, this._communityForUpdating.community);
-                await this._communityForUpdating.community.stop();
+                untrackUpdatingCommunity(this._pkc, entry.community);
+                await entry.community.stop();
             }
         }
-        this._communityForUpdating = undefined;
     }
 
     async fetchCommunityForPublishingWithCacheGuard(): Promise<NonNullable<Publication["_community"]>> {

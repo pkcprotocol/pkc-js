@@ -1,3 +1,4 @@
+import Database from "better-sqlite3";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -82,7 +83,7 @@ describeSkipIfRpc("community.delete() of a board larger than one unpin slice (is
         const originalPinRm = kuboClient.pin.rm.bind(kuboClient.pin);
         vi.spyOn(kuboClient.pin, "rm").mockImplementation((cid, options) => {
             unpinned.add(String(cid));
-            largestUnpinQueue = Math.max(largestUnpinQueue, community._cidsToUnPin.size);
+            largestUnpinQueue = Math.max(largestUnpinQueue, community._dbHandler.countCidsQueuedForUnpin());
             return originalPinRm(cid, options);
         });
 
@@ -92,8 +93,17 @@ describeSkipIfRpc("community.delete() of a board larger than one unpin slice (is
         // The queue also carries the record-level cids (posts pages, stats, update, routing blocks) on top of a slice.
         expect(largestUnpinQueue, "cids queued for unpinning at once").toBeLessThanOrEqual(SLICE + 64);
         for (const cid of seededCids) expect(unpinned.has(cid), `comment ${cid} was unpinned`).toBe(true);
-        expect(community._cidsToUnPin.size).toBe(0);
-        expect(fs.existsSync(path.join(pkc.dataPath!, "communities", "deleted", community.address))).toBe(true);
+        const deletedDbPath = path.join(pkc.dataPath!, "communities", "deleted", community.address);
+        expect(fs.existsSync(deletedDbPath)).toBe(true);
+        // the unpin queue is a table of the community's database, which delete() moved there
+        const deletedDb = new Database(deletedDbPath, { readonly: true });
+        try {
+            expect(deletedDb.prepare("SELECT COUNT(*) AS count FROM unreferencedPins").get(), "cids left queued for unpin").toEqual({
+                count: 0
+            });
+        } finally {
+            deletedDb.close();
+        }
     }, 120_000);
 });
 

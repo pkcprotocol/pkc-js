@@ -4,7 +4,14 @@ import { default as lodashDeepMerge } from "lodash.merge";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { calculateIpfsCidV0, getErrorCodeFromMessage, isStringDomain, retryKuboIpfsAddAndProvide, timestamp } from "../../../../util.js";
 import { PKCError } from "../../../../pkc-error.js";
-import { _validateSignatureOfPKCRecord, signComment, signCommentEdit, verifyCommentIpfs } from "../../../../signer/signatures.js";
+import {
+    _validateSignatureOfPKCRecord,
+    commentUpdateEditFieldsInvalidReason,
+    signComment,
+    signCommentEdit,
+    verifyCommentIpfs
+} from "../../../../signer/signatures.js";
+import type { ValidationResult } from "../../../../signer/signatures.js";
 import { getPKCAddressFromPublicKey } from "../../../../signer/util.js";
 import { cleanWireAuthor, getAuthorNameFromWire } from "../../../../publications/publication-author.js";
 import { deriveCommentIpfsFromCommentTableRow, getThumbnailPropsOfLink } from "../../util.js";
@@ -233,7 +240,7 @@ async function assertStoredCommentIsVerbatim(opts: {
         clientsManager: community._clientsManager
     });
     if (storedCid === commentCid && storedValidity.valid) return;
-    community._cidsToUnPin.add(commentCid);
+    community._dbHandler.queueCidsForUnpin([commentCid]);
     const error = new PKCError("ERR_COMMUNITY_CANNOT_STORE_PUBLICATION_VERBATIM", {
         cid: commentCid,
         storedCid,
@@ -258,8 +265,12 @@ async function assertStoredAuthorEditIsVerbatim(opts: {
     });
     if (!storedEdit || storedEdit.signature.signature !== commentEditRaw.signature.signature)
         throw Error(`Edit of comment ${commentEditRaw.commentCid} could not be read back from the DB after inserting it`);
-    // what verifyCommentUpdate runs on commentUpdate.edit
-    const storedValidity = await _validateSignatureOfPKCRecord(storedEdit);
+    // what verifyCommentUpdate runs on commentUpdate.edit: the field checks, so the community never stores an edit with a
+    // field the author did not sign or without communityPublicKey (issue #689), then the signature
+    const editFieldsInvalidReason = commentUpdateEditFieldsInvalidReason(storedEdit);
+    const storedValidity: ValidationResult = editFieldsInvalidReason
+        ? { valid: false, reason: editFieldsInvalidReason }
+        : await _validateSignatureOfPKCRecord(storedEdit);
     if (storedValidity.valid) return;
     const error = new PKCError("ERR_COMMUNITY_CANNOT_STORE_PUBLICATION_VERBATIM", {
         commentCid: commentEditRaw.commentCid,
@@ -279,9 +290,8 @@ export async function storeCommentEdit(
     const strippedOutEditPublication = CommentEditPubsubMessagePublicationWithFlexibleAuthorSchema.strip().parse(commentEditRaw); // we strip out here so we don't store any extra props in commentedits table
     strippedOutEditPublication.author = cleanWireAuthor(strippedOutEditPublication.author); // strip runtime-only author fields (address, publicKey, etc.)
 
-    // Normalize to new wire format: ensure communityPublicKey/communityName for DB columns
-    if (!strippedOutEditPublication.communityPublicKey)
-        strippedOutEditPublication.communityPublicKey = communityIdentityPublicKey(community);
+    // No communityPublicKey is filled in: validation already refused a publication without it, and one added here would
+    // sit outside the author's signedPropertyNames and make every CommentUpdate carrying the edit invalid (issue #689)
     if (!strippedOutEditPublication.communityName && isStringDomain(community.address))
         strippedOutEditPublication.communityName = community.address;
     const commentToBeEdited = community._dbHandler.queryComment(commentEditRaw.commentCid); // We assume commentToBeEdited to be defined because we already tested for its existence above
@@ -340,8 +350,7 @@ export async function storeCommentModeration(
     const strippedOutModPublication = CommentModerationPubsubMessagePublicationSchema.strip().parse(commentModRaw); // we strip out here so we don't store any extra props in commentedits table
     strippedOutModPublication.author = cleanWireAuthor(strippedOutModPublication.author); // strip runtime-only author fields (address, publicKey, etc.)
 
-    // Normalize to new wire format: ensure communityPublicKey/communityName for DB columns
-    if (!strippedOutModPublication.communityPublicKey) strippedOutModPublication.communityPublicKey = communityIdentityPublicKey(community);
+    // No communityPublicKey is filled in: validation already refused a publication without it (issue #689)
     if (!strippedOutModPublication.communityName && isStringDomain(community.address))
         strippedOutModPublication.communityName = community.address;
     const commentToBeEdited = community._dbHandler.queryComment(commentModRaw.commentCid); // We assume commentToBeEdited to be defined because we already tested for its existence above
@@ -413,7 +422,7 @@ export async function storeCommentModeration(
         if (community.updateCid) {
             // need to remove any update cids with reference to purged comment
             community._blocksToRm.push(community.updateCid);
-            community._cidsToUnPin.add(community.updateCid);
+            community._dbHandler.queueCidsForUnpin([community.updateCid]);
         }
         community._communityUpdateTrigger = true;
 
@@ -596,7 +605,7 @@ export async function storeComment(
         community._dbHandler.hasCommentWithSignatureEncoded(signatureEncoded)
     );
     if (isCommentDuplicate) {
-        community._cidsToUnPin.add(commentCid);
+        community._dbHandler.queueCidsForUnpin([commentCid]);
         throw new PKCError("ERR_DUPLICATE_COMMENT", { file, commentIpfs, commentPubsub });
     }
 
