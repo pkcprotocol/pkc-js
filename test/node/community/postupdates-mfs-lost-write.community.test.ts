@@ -100,28 +100,32 @@ describeSkipIfRpc("postUpdates sync vs MFS changes that Kubo reports as done and
 
     // Every test starts from a post whose CommentUpdate is in MFS. A test that failed on a swap Kubo lost (#631) leaves
     // the bucket without it; the community's own cycle writes it again, and the next test does not fail on what this
-    // one left behind. The file is readable before that cycle is over (it still unpins and checks the bucket), so the
-    // wait goes on until the cycle has ended. A cycle sets startedState to publishing-ipns before it writes any file, and
-    // leaves it only when it publishes its record (succeeded) or fails. A cycle that wrote a post's CommentUpdate again
-    // changed the bucket, so it always publishes a record: the first time the state is not publishing-ipns after the
-    // file is back, the cycle that wrote the file is over
+    // one left behind. The file is readable before that cycle is over (it still unpins and checks the bucket), and that
+    // cycle may have written the file again before this hook's first read. So the hook always waits for the next cycle
+    // to start: the publish loop runs one cycle at a time, and each one calls _listenToIncomingRequests before it writes
+    // anything, so a call made after the file is readable belongs to a cycle that started after the writer ended.
+    // startedState cannot say this: a cycle with nothing new to publish stays in publishing-ipns until the next one.
+    const nextCycleStarted = () =>
+        new Promise<void>((resolve) => {
+            const original = community._listenToIncomingRequests.bind(community);
+            const spy = vi.spyOn(community, "_listenToIncomingRequests").mockImplementation(async () => {
+                spy.mockRestore();
+                resolve();
+                return original();
+            });
+        });
     beforeEach(async () => {
-        if ((await readMfsFile(mfsPath)) !== undefined) return;
-        community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
-        await vi.waitFor(
-            async () => expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined,
-            {
-                timeout: 60_000,
-                interval: 250
-            }
-        );
-        await vi.waitFor(
-            () => expect(community.startedState, "the cycle that wrote it again is still running").to.not.equal("publishing-ipns"),
-            {
-                timeout: 60_000,
-                interval: 50
-            }
-        );
+        if ((await readMfsFile(mfsPath)) === undefined) {
+            community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+            await vi.waitFor(
+                async () => expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined,
+                {
+                    timeout: 60_000,
+                    interval: 250
+                }
+            );
+        }
+        await nextCycleStarted();
     }, 150_000);
 
     afterEach(() => {
