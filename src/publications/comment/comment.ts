@@ -920,7 +920,7 @@ export class Comment
                 if (this.state !== "updating" || updateAttempt !== this._updateAttempt) {
                     // A stop() during the attach found nothing to release, so this loop releases what it attached,
                     // or the updating post would keep the listener count it gained and never stop (#695)
-                    await this._clientsManager.cleanUpUpdatingPostInstance();
+                    await this._clientsManager.cleanUpUpdatingPostInstance(postForUpdating);
                     return;
                 }
                 this._postForUpdating = postForUpdating;
@@ -1435,8 +1435,11 @@ export class Comment
 
         if (this._postForUpdating) {
             // this reply instance is subscribed to an updating post
-            await this._clientsManager.cleanUpUpdatingPostInstance();
+            // Released before the await, like _communityForUpdating above: an overlapping stop() must not release the
+            // post a second time (#695)
+            const postForUpdating = this._postForUpdating;
             this._postForUpdating = undefined;
+            await this._clientsManager.cleanUpUpdatingPostInstance(postForUpdating);
             untrackUpdatingComment(this._pkc, this);
         }
 
