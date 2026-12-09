@@ -318,6 +318,13 @@ which is what lets it serve the binding to peers, **and that subscription does n
 restart** while the record itself does. A restarted node would therefore hold the record and quietly stop
 answering for it, so the re-provide runs at `start()` as well as on the publish loop.
 
+**The node also announces the anchor's topic to the HTTP routers.** Its own `ipnsPubsubTopic` is the
+minter's, but a reader resolves the anchor first and looks up the providers of the anchor topic's
+routing CID. That CID is block-put, pinned and provided with the node's other topic routing CIDs: at
+`start()`, hourly, and when its browser-dialable addresses change. Without it the only announcement was
+kubo's pubsub discovery, which re-advertises a joined topic every few hours and does not retry a failed
+announce, so a freshly started community could have no provider readers could find for hours.
+
 **A delegated community refuses to start until its anchor record is published.** Until then nothing
 points the anchor at this minter: readers cannot resolve it and publishers cannot reach it, so starting
 would only mint records nobody can find. It is half-created rather than broken, and publishing the record
