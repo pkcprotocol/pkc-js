@@ -4,6 +4,7 @@ import { LRUCache } from "../../../../lru-cache.js";
 import { PKCError } from "../../../../pkc-error.js";
 import env from "../../../../version.js";
 import { pubsubTopicToDhtKey, removeMfsFilesSafely, sleepUntilTimeoutOrAbort } from "../../../../util.js";
+import { iterateOverPageCidsToFindAllCids } from "../../../../pages/util.js";
 import { moveCommunityDbToDeletedDirectory, unregisterLocalCommunity } from "../../util.js";
 import { holdEventLoopWatch } from "../../event-loop-watch.js";
 import { deriveCommunityChallengesOrThrow } from "../challenges/index.js";
@@ -862,6 +863,16 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
     const cidsOfTheRecord: string[] = [];
     if (community._postsAllPageCids)
         cidsOfTheRecord.push(...Object.values(community._postsAllPageCids).flat(), ...Object.values(lastPosts?.pageCids ?? {}));
+    else if (lastPosts) {
+        // Walked before the database is touched, into this list: the fallback below unpins it when the database
+        // refuses writes, and the walk does not need the database
+        cidsOfTheRecord.push(...Object.values(lastPosts.pageCids ?? {}));
+        try {
+            cidsOfTheRecord.push(...(await iterateOverPageCidsToFindAllCids({ pages: lastPosts, clientManager: community._clientsManager })));
+        } catch (e) {
+            log.error("delete: Failed to walk the pages of community.posts to find the cids to unpin", e);
+        }
+    }
     if (community.ipnsPubsubTopicRoutingCid) cidsOfTheRecord.push(community.ipnsPubsubTopicRoutingCid);
     // pubsubTopicRoutingCid only reflects the topic of the last published record, so derive the
     // configured topic's block too: a community whose exchange is disabled (issue #229), or whose topic
@@ -882,13 +893,6 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
         await community._dbHandler.initDbIfNeeded();
         community._dbHandler.queuePinsLeftUnreferenced(); // what a cycle pinned and never named goes with the rest
         community._dbHandler.queueCidsForUnpin(cidsOfTheRecord);
-        if (!community._postsAllPageCids && lastPosts) {
-            try {
-                await community._addOldPageCidsToCidsToUnpin(lastPosts, undefined);
-            } catch (e) {
-                log.error("delete: Failed to add old page cids from community.posts to be unpinned", e);
-            }
-        }
         await unpinStaleCids(community, { bypassGracePeriod: true, includeCidsAwaitingPublish: true }); // so the queue never holds more than a slice
         for (const slice of community._dbHandler.iterateCommentCidsAndTheirPageCids(DELETE_UNPIN_SLICE_SIZE)) {
             community._dbHandler.queueCidsForUnpin(slice.flatMap((comment) => [comment.cid, ...comment.allPageCids]));

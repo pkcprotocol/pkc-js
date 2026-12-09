@@ -133,7 +133,8 @@ const UNPIN_AFTER_THE_NEXT_PUBLISH = Number.MAX_SAFE_INTEGER;
 
 // The page cids a stored `replies` or `posts` value names, read from the object or from its JSON as a row holds it.
 // Only page cids: the same value lists comment cids (commentCids), whose pins belong to their comments. The stored form
-// is one entry per sort with allPageCids; a value from before that form is the wire form, with pageCids.
+// is one entry per sort with allPageCids; a value from before that form (until v38) is the wire form, with pageCids
+// and the preloaded pages.
 function pageCidsOfStoredPages(stored: unknown): string[] {
     let pages: unknown = stored;
     if (typeof stored === "string") {
@@ -151,7 +152,12 @@ function pageCidsOfStoredPages(stored: unknown): string[] {
     };
     for (const [key, entry] of Object.entries(pages)) {
         if (key === "pageCids") addStrings(entry);
-        else if (entry && typeof entry === "object") {
+        else if (key === "pages") {
+            // the wire form's preloaded pages: a preloaded sort is not in pageCids, so its next page is named only here
+            if (entry && typeof entry === "object")
+                for (const page of Object.values(entry))
+                    if (page && typeof page === "object" && "nextCid" in page && typeof page.nextCid === "string") cids.push(page.nextCid);
+        } else if (entry && typeof entry === "object") {
             if ("allPageCids" in entry) addStrings(entry.allPageCids);
             // the stored form before it listed every page: the first page that is not preloaded
             if ("nextCid" in entry && typeof entry.nextCid === "string") cids.push(entry.nextCid);

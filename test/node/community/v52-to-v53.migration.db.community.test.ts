@@ -358,6 +358,33 @@ describeSkipIfRpc("v52 -> v53 DB migration, the cases a small database does not 
         ]);
     });
 
+    // The wire form, which a database stored until v38: a preloaded sort is absent from pageCids, so the page after
+    // its preloaded one is named only by pages[sort].nextCid
+    it("queues the page after a preloaded page of the wire form, named only by pages[sort].nextCid", async () => {
+        const handler = await createV52Database({
+            state: {
+                posts: {
+                    pages: { hot: { comments: [], nextCid: "QmV53WirePostsHotNextPage" } },
+                    pageCids: { new: "QmV53WirePostsNewPage" }
+                }
+            },
+            repliesByCid: {
+                QmV53Wire: {
+                    pages: { best: { comments: [], nextCid: "QmV53WireRepliesBestNextPage" } },
+                    pageCids: { new: "QmV53WireRepliesNewPage" }
+                }
+            }
+        });
+        opened.push(handler);
+        await handler.createOrMigrateTablesIfNeeded();
+        expect(handler.queryCidsQueuedForUnpin(undefined, { includeAwaitingPublish: true })).to.have.members([
+            "QmV53WirePostsHotNextPage",
+            "QmV53WirePostsNewPage",
+            "QmV53WireRepliesBestNextPage",
+            "QmV53WireRepliesNewPage"
+        ]);
+    });
+
     // A challenge package that is not installed makes the migration throw while it rebuilds the stored challenges,
     // which is after the tables are migrated. start() throws until the owner installs it (issue #428), and the
     // migration that runs then must still move what was waiting to be unpinned.

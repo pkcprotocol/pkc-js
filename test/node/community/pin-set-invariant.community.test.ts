@@ -686,4 +686,40 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
         expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
+
+    // The same lock, on a community whose internal state predates the recorded list of its posts pages
+    // (_postsAllPageCids): delete() finds those pages from the last record instead
+    it("after delete() while another connection holds the write lock, the posts pages of a state without their recorded list are unpinned", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+        await community.stop();
+        const postsPageCids = Object.values(community.raw.communityIpfs?.posts?.pageCids ?? {});
+        expect(postsPageCids.length).to.be.greaterThan(0);
+        community._postsAllPageCids = undefined; // as a state stored before the list was recorded loads
+
+        const otherConnection = new Database(path.join(pkc.dataPath!, "communities", community.address));
+        otherConnection.exec("BEGIN IMMEDIATE");
+        const releaseTheLock = () => {
+            if (!otherConnection.open) return;
+            otherConnection.exec("ROLLBACK");
+            otherConnection.close();
+        };
+        const dbHandler = community._dbHandler;
+        const queryEveryUnreferencedPin = dbHandler.queryEveryUnreferencedPin.bind(dbHandler);
+        dbHandler.queryEveryUnreferencedPin = () => {
+            releaseTheLock();
+            return queryEveryUnreferencedPin();
+        };
+        try {
+            await community.delete();
+        } finally {
+            releaseTheLock();
+            dbHandler.queryEveryUnreferencedPin = queryEveryUnreferencedPin;
+        }
+
+        const client = kuboClientOf(pkc);
+        const stillPinned: string[] = [];
+        for (const cid of postsPageCids) if (await isPinned(client, cid)) stillPinned.push(cid);
+        expect(stillPinned, "posts pages still pinned after the community was deleted").to.deep.equal([]);
+    });
 });
