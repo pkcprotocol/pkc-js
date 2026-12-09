@@ -204,7 +204,8 @@ export type CommunityJson = RemoteCommunityJson | RpcRemoteCommunityJson | RpcLo
 
 export type CommunityState = "stopped" | "updating" | "started";
 
-export type CommunityStartedState = "stopped" | "publishing-ipns" | "failed" | "succeeded";
+// waiting-retry: the last cycle failed on something the next cycle tries again by itself (a Kubo RPC connection blip, #584)
+export type CommunityStartedState = "stopped" | "publishing-ipns" | "failed" | "succeeded" | "waiting-retry";
 
 export type CommunityUpdatingState =
     | CommunityStartedState

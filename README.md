@@ -1536,7 +1536,7 @@ One entry of `settings.pages.posts` / `settings.pages.replies`, mirroring `Commu
 
 > Start listening for new posts on the pubsub, and publishing them in the community's IPNS record. Only usable if the community database corresponding to `community.address` exists locally  (ie. you are the community owner).
 
-A publishing cycle that fails emits `error` and the community tries again on its next cycle. When the cause was a request to the Kubo RPC that could not connect, broke, or got no answer in time, the error is `ERR_KUBO_RPC_CONNECTION_FAILED`, with `details.retriableError: true`, `details.kuboRpcUrl` and the original error in `details.error`. Comments that are updating through the community keep updating after it.
+A publishing cycle that fails emits `error` and the community tries again on its next cycle. When the cause was a request to the Kubo RPC that could not connect, broke, or got no answer in time, the error is `ERR_KUBO_RPC_CONNECTION_FAILED`, with `details.retriableError: true`, `details.kuboRpcUrl` and the original error in `details.error`, and `startedState` is `'waiting-retry'` rather than `'failed'`. Comments that are updating through the community keep updating after it.
 
 #### Example
 
@@ -1770,7 +1770,7 @@ Object is of the form:
 
 | Type | Description |
 | -------- | -------- |
-| `'stopped' \| 'publishing-ipns' \| 'failed' \| 'succeeded'` | The `Community.startedState` property |
+| `'stopped' \| 'publishing-ipns' \| 'failed' \| 'succeeded' \| 'waiting-retry'` | The `Community.startedState` property. `'waiting-retry'`: the last publishing cycle failed on something the next cycle tries again by itself, such as `ERR_KUBO_RPC_CONNECTION_FAILED` |
 
 ## Comment API
 The comment API for publishing a comment as an author, or getting comment updates. `Comment`, `Vote` and `CommentEdit` inherit `Publication` class and all have a similar API. A `Comment` updates itself on update events after `Comment.update()` is called if `Comment.cid` exists.

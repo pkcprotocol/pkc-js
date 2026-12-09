@@ -619,7 +619,7 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         //@ts-expect-error
         e.details = { ...e.details, communityAddress: community.address };
         const errorTyped = <Error>e;
-        community._setStartedStateWithEmission("failed");
+        community._setStartedStateWithEmission(kuboRpcOrigin === undefined ? "failed" : "waiting-retry");
         community._clientsManager.updateKuboRpcState("stopped", kuboRpc.url);
 
         log.error(

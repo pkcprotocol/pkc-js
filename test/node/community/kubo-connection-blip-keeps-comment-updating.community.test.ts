@@ -99,10 +99,17 @@ describeSkipIfRpc("a Kubo RPC connection failure in a local community's cycle", 
         const communityErrors: (PKCError | Error)[] = [];
         const onCommunityError = (error: PKCError | Error) => communityErrors.push(error);
         community.on("error", onCommunityError);
+        const startedStates: string[] = [];
+        community.on("startedstatechange", (state) => startedStates.push(state));
+        const commentUpdatingStates: string[] = [];
+        comment.on("updatingstatechange", (state) => commentUpdatingStates.push(state));
         await proxy.down();
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
         await expect.poll(() => communityErrors.length, { timeout: 60_000, interval: 100 }).to.be.greaterThan(0);
         community.off("error", onCommunityError);
+        expect((communityErrors[0] as PKCError).code).to.equal("ERR_KUBO_RPC_CONNECTION_FAILED");
+        expect((communityErrors[0] as PKCError).details?.retriableError).to.equal(true);
+        expect(startedStates, "the community reported a blip it retries as a failure").to.include("waiting-retry");
         await proxy.up();
 
         // The community writes a newer CommentUpdate of the post once Kubo is back, and the comment takes it
@@ -116,6 +123,8 @@ describeSkipIfRpc("a Kubo RPC connection failure in a local community's cycle", 
             })
             .toEqual({ updatingState: expect.not.stringMatching(/^failed$/), newer: true });
         expect(comment.state, "the comment stopped updating").to.equal("updating");
+        expect(startedStates, "the community reported a blip it retries as a failure").not.to.include("failed");
+        expect(commentUpdatingStates, "the comment reported its community's blip as a failure").not.to.include("failed");
         expect(
             commentErrors.map((error) => (error as PKCError).code ?? error.message),
             "the comment reported a transient Kubo failure as its own"

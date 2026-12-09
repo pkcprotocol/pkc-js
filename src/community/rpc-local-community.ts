@@ -216,7 +216,8 @@ export class RpcLocalCommunity extends RpcRemoteCommunity {
             failed: ["stopped"],
             "publishing-ipns": ["publishing-ipns"],
             stopped: ["stopped"],
-            succeeded: ["stopped"]
+            succeeded: ["stopped"],
+            "waiting-retry": ["stopped"]
         };
 
         const newClientState = mapper[startedState] || [startedState]; // in case rpc server transmits a startedState we don't know about, default to startedState
