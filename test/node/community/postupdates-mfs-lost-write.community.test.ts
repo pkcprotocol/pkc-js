@@ -100,16 +100,20 @@ describeSkipIfRpc("postUpdates sync vs MFS changes that Kubo reports as done and
 
     // Every test starts from a post whose CommentUpdate is in MFS. A test that failed on a swap Kubo lost (#631) leaves
     // the bucket without it; the community's own cycle writes it again, and the next test does not fail on what this
-    // one left behind
+    // one left behind. The file is readable before that cycle is over (it still unpins, checks the bucket and publishes
+    // the record), so the wait ends with the record the cycle publishes, not with the file
     beforeEach(async () => {
         if ((await readMfsFile(mfsPath)) !== undefined) return;
+        const updatedAtBefore = community.updatedAt ?? 0;
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
         await vi.waitFor(
-            async () => expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined,
-            {
-                timeout: 60_000,
-                interval: 250
-            }
+            async () => {
+                expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined;
+                expect(community.updatedAt ?? 0, "the cycle that wrote it again has not published its record yet").to.be.greaterThan(
+                    updatedAtBefore
+                );
+            },
+            { timeout: 60_000, interval: 250 }
         );
     }, 90_000);
 
