@@ -610,6 +610,53 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         await community.stop();
     });
 
+    // A block can come back: stats return to counts the community had a minute ago, and the stats block it superseded
+    // then, still queued with its grace period, is named by the new record again. When Kubo applies that record's
+    // publish and answers with an error, the block must wait for the next publish that succeeds like the rest of it.
+    it("keeps a block a record names again pinned after its publish errored once Kubo applied it, while it was superseded", async () => {
+        const community = await startCommunityWithPagesInBlocks(pkc);
+        await publishPostWithReply(community, pkc);
+        const client = kuboClientOf(pkc);
+        const supersededStatsCid = community.statsCid!;
+        let supersededStatsText = "";
+        for await (const chunk of client.cat(supersededStatsCid)) supersededStatsText += new TextDecoder().decode(chunk);
+        const supersededStats = JSON.parse(supersededStatsText);
+
+        // A second post: the next record has other stats, and the first stats block is queued with its grace period
+        await publishRandomPost({ communityAddress: community.address, pkc });
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.statsCid !== supersededStatsCid });
+
+        vi.spyOn(community._dbHandler, "queryCommunityStats").mockReturnValue(supersededStats);
+        const publishBefore = client.name.publish;
+        let appliedButErrored: string | undefined;
+        client.name.publish = (async (...args: Parameters<KuboClient["name"]["publish"]>) => {
+            if (appliedButErrored === undefined) {
+                await publishBefore(...args);
+                appliedButErrored = String(args[0]).replace(/^\/ipfs\//, "");
+            }
+            // every publish after it fails without reaching Kubo, so the community stops before one succeeds
+            throw Error("pin-set invariant test: kubo applied the publish and answered with an error");
+        }) as KuboClient["name"]["publish"];
+        community.on("error", () => {});
+        try {
+            await publishRandomPost({ communityAddress: community.address, pkc });
+            await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
+            let recordText = "";
+            for await (const chunk of client.cat(appliedButErrored!)) recordText += new TextDecoder().decode(chunk);
+            expect(JSON.parse(recordText).statsCid, "the record Kubo applied names the superseded stats block again").to.equal(
+                supersededStatsCid
+            );
+            await community.stop();
+        } finally {
+            client.name.publish = publishBefore;
+            vi.restoreAllMocks();
+        }
+        expect(
+            await isPinned(client, supersededStatsCid),
+            "the stats block of the record Kubo published was unpinned while the record names it"
+        ).to.equal(true);
+    });
+
     it("after delete(), nothing the community pinned is still pinned", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         await publishPostWithReply(community, pkc);

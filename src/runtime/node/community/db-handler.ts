@@ -1384,9 +1384,20 @@ export class DbHandler {
         });
     }
 
-    // Rows stopped naming these, and the record that drops them is not published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH
+    // Rows stopped naming these, or a record Kubo may have published names them, and no record that drops them is
+    // published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH. This replaces an earlier time on a cid: a block superseded
+    // before, still in its grace period, can be named again by the record readers are pointed at now.
     queueCidsSupersededBeforePublish(cids: Iterable<string>): void {
-        this.queueCidsForUnpin(cids, UNPIN_AFTER_THE_NEXT_PUBLISH);
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
+        const statement = this._prepareCached(
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, ?)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = excluded.unpinAfter`
+        );
+        this.runInWriteTransaction(() => {
+            for (const cid of unique) statement.run(cid, UNPIN_AFTER_THE_NEXT_PUBLISH);
+        });
     }
 
     // The community has just published: what was waiting for that is superseded for readers from now

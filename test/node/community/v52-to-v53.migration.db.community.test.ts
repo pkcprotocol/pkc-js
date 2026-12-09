@@ -568,6 +568,14 @@ describeSkipIfRpc("unreferencedPins table (issue #671)", () => {
         expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: 10 }]);
     });
 
+    // A record whose publish errored after Kubo may have applied it names the cid again: readers can be pointed at it
+    it("a superseded cid queued to wait for the next publish stops counting down its grace period", () => {
+        dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
+        dbHandler.queueCidsSupersededBeforePublish(["QmSuperseded"]);
+        expect(rows()).to.deep.equal([{ cid: "QmSuperseded", unpinAfter: Number.MAX_SAFE_INTEGER }]);
+        expect(dbHandler.queryCidsQueuedForUnpin()).to.deep.equal([]);
+    });
+
     it("a queued cid a stored row names again is forgotten, so it is not unpinned", () => {
         dbHandler.queueCidsForUnpin(["QmSuperseded"], 10);
         dbHandler.forgetPinsNowReferenced(["QmSuperseded"]);
