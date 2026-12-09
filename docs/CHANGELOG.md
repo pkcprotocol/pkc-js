@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.180](https://github.com/pkcprotocol/pkc-js/compare/v0.0.179...v0.0.180) (2026-12-09)
+
+### Features
+
+* **community:** keep comments updating through a Kubo RPC blip, add a waiting-retry state ([#696](https://github.com/pkcprotocol/pkc-js/issues/696)) ([787887e](https://github.com/pkcprotocol/pkc-js/commit/787887e64de09d5b928e5c9c6a35503d50359dfc)), closes [#584](https://github.com/pkcprotocol/pkc-js/issues/584) [#584](https://github.com/pkcprotocol/pkc-js/issues/584)
+
+### Bug Fixes
+
+* **community:** keep unreferenced pins in a table so no cycle, restart or migration leaks them ([#676](https://github.com/pkcprotocol/pkc-js/issues/676)) ([b4b43ca](https://github.com/pkcprotocol/pkc-js/commit/b4b43ca298562ab3c52eec8a271724c710de72d4)), closes [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671) [#671](https://github.com/pkcprotocol/pkc-js/issues/671)
+
 ## [0.0.179](https://github.com/pkcprotocol/pkc-js/compare/v0.0.178...v0.0.179) (2026-12-09)
 
 ### Bug Fixes
