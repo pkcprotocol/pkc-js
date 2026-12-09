@@ -1,7 +1,7 @@
 import { mockPKC, publishRandomPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
-import { beforeAll, afterAll, afterEach, it, expect, vi } from "vitest";
+import { beforeAll, beforeEach, afterAll, afterEach, it, expect, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import {
     calculateNewCommentUpdate,
@@ -97,6 +97,21 @@ describeSkipIfRpc("postUpdates sync vs MFS changes that Kubo reports as done and
             }
         });
     }, 120_000);
+
+    // Every test starts from a post whose CommentUpdate is in MFS. A test that failed on a swap Kubo lost (#631) leaves
+    // the bucket without it; the community's own cycle writes it again, and the next test does not fail on what this
+    // one left behind
+    beforeEach(async () => {
+        if ((await readMfsFile(mfsPath)) !== undefined) return;
+        community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+        await vi.waitFor(
+            async () => expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined,
+            {
+                timeout: 60_000,
+                interval: 250
+            }
+        );
+    }, 90_000);
 
     afterEach(() => {
         vi.restoreAllMocks();
