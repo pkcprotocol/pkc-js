@@ -914,7 +914,17 @@ export class Comment
             if (this._communityForUpdating.community.raw.communityIpfs)
                 await this._communityForUpdating.update(this._communityForUpdating.community);
         } else {
-            if (!this._postForUpdating) this._postForUpdating = await this._clientsManager._createPostInstanceWithStateTranslation();
+            if (!this._postForUpdating) {
+                const updateAttempt = this._updateAttempt;
+                const postForUpdating = await this._clientsManager._createPostInstanceWithStateTranslation();
+                if (this.state !== "updating" || updateAttempt !== this._updateAttempt) {
+                    // A stop() during the attach found nothing to release, so this loop releases what it attached,
+                    // or the updating post would keep the listener count it gained and never stop (#695)
+                    await this._clientsManager.cleanUpUpdatingPostInstance();
+                    return;
+                }
+                this._postForUpdating = postForUpdating;
+            }
             if (this.state !== "updating") return; // there are cases where stop() is called in parallel
             if (this._postForUpdating!.comment.state === "stopped") {
                 await this._postForUpdating!.comment.update();
