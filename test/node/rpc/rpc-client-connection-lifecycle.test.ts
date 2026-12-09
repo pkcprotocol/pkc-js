@@ -31,6 +31,14 @@ type Responder = (opts: { request: JsonRpcRequest; connectionNumber: number; soc
 
 const respondWith = (socket: WsSocket, id: number, result: unknown) => socket.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
 
+// Below the ephemeral port range of every OS the tests run on (Linux from 32768, macOS and Windows from 49152). Tests
+// take the server down and listen on its port again; while it is down, an ephemeral port is free for any outgoing
+// connection, the client's own reconnect attempts included, and the kernel can hand it out as their local port, which
+// makes the second listen fail with EADDRINUSE (#693). A port outside that range is never handed out that way.
+const SCRIPTED_SERVER_PORTS = { first: 22000, count: 1000 };
+let scriptedServerPortOffset = Math.floor(Math.random() * SCRIPTED_SERVER_PORTS.count);
+const nextScriptedServerPort = () => SCRIPTED_SERVER_PORTS.first + (scriptedServerPortOffset++ % SCRIPTED_SERVER_PORTS.count);
+
 class ScriptedRpcServer {
     connections = 0;
     rejectUpgradesWith403 = false;
@@ -65,12 +73,34 @@ class ScriptedRpcServer {
         return `ws://127.0.0.1:${this.port}`;
     }
 
+    // The first listen() picks a port of SCRIPTED_SERVER_PORTS, every later one listens on that port again
     async listen() {
-        this.httpServer.listen(this.port, "127.0.0.1");
-        await once(this.httpServer, "listening");
-        const address = this.httpServer.address();
-        if (address === null || typeof address === "string") throw Error("Expected the scripted server to listen on a TCP port");
-        this.port = address.port;
+        const firstListen = this.port === 0;
+        for (let attempt = 1; ; attempt++) {
+            const port = firstListen ? nextScriptedServerPort() : this.port;
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const onError = (error: Error) => {
+                        this.httpServer.off("listening", onListening);
+                        reject(error);
+                    };
+                    const onListening = () => {
+                        this.httpServer.off("error", onError);
+                        resolve();
+                    };
+                    this.httpServer.once("error", onError);
+                    this.httpServer.once("listening", onListening);
+                    this.httpServer.listen(port, "127.0.0.1");
+                });
+                this.port = port;
+                return;
+            } catch (error) {
+                // Another process listens there (EADDRINUSE), or Windows reserves the port (EACCES). Only the first listen
+                // may move: the later ones are the server coming back at the URL its client knows
+                const code = (error as NodeJS.ErrnoException).code;
+                if (!firstListen || attempt >= 50 || (code !== "EADDRINUSE" && code !== "EACCES")) throw error;
+            }
+        }
     }
 
     // 1000 is what PKCWsServer.destroy() sends, terminate() is a network drop as the client sees it
