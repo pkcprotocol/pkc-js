@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.179](https://github.com/pkcprotocol/pkc-js/compare/v0.0.178...v0.0.179) (2026-12-09)
+
+### Bug Fixes
+
+* **signatures:** reject a comment update whose edit lacks communityPublicKey ([#690](https://github.com/pkcprotocol/pkc-js/issues/690)) ([247db1a](https://github.com/pkcprotocol/pkc-js/commit/247db1afdcd2c2f9727f412f9b964f9647975413)), closes [bitsocialnet/BSIPs#87](https://github.com/bitsocialnet/BSIPs/issues/87) [#689](https://github.com/pkcprotocol/pkc-js/issues/689) [#689](https://github.com/pkcprotocol/pkc-js/issues/689) [#689](https://github.com/pkcprotocol/pkc-js/issues/689) [#689](https://github.com/pkcprotocol/pkc-js/issues/689)
+
 ## [0.0.178](https://github.com/pkcprotocol/pkc-js/compare/v0.0.177...v0.0.178) (2026-12-08)
 
 ### Bug Fixes
