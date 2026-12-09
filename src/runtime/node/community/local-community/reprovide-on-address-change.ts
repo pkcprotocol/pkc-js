@@ -2,6 +2,7 @@ import { flat, isDeepEqual, unique } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { CID } from "multiformats/cid";
 import { SHARED_KUBO_READ_TIMEOUT_MS } from "../../../../clients/shared-pubsub-topic-list.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../../util.js";
 
 // How often LocalCommunity polls its own node for browser-dialable address changes. One minute is
 // short enough that a rotated WebRTC certhash or a re-issued AutoTLS name is noticed while the old
@@ -37,6 +38,7 @@ export type AddressChangeReprovidable = {
     address: string;
     pubsubTopicRoutingCid?: string;
     ipnsPubsubTopicRoutingCid?: string;
+    anchor?: { publicKey: string };
     _lastProvidedBrowserDialableSelfAddrs?: string[];
     _lastAddressReprovideCheckAt?: number;
     _clientsManager: { getDefaultKuboRpcClient: () => { _client: ReprovideKuboRpcClient } };
@@ -109,10 +111,16 @@ export async function getBrowserDialableSelfAddrsShared({
 // the pubsub-topic routing blocks used to find challenge / ipns-over-pubsub peers. These are derived
 // deterministically from the (never-changing) topics, so their router records are exactly what goes stale
 // when the node's addresses rotate. updateCid is intentionally excluded: it rotates every <=15 min and is
-// re-provided with fresh addresses on every publish, so it is already self-healing.
+// re-provided with fresh addresses on every publish, so it is already self-healing. A delegated community's
+// ipnsPubsubTopicRoutingCid is its minter's, so the anchor's topic, which readers resolve first, is added too.
 function connectionCriticalCids(community: AddressChangeReprovidable): string[] {
+    const anchorIpnsPubsubTopicRoutingCid = community.anchor
+        ? pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(community.anchor.publicKey))
+        : undefined;
     return unique(
-        [community.pubsubTopicRoutingCid, community.ipnsPubsubTopicRoutingCid].filter((cid): cid is string => typeof cid === "string")
+        [community.pubsubTopicRoutingCid, community.ipnsPubsubTopicRoutingCid, anchorIpnsPubsubTopicRoutingCid].filter(
+            (cid): cid is string => typeof cid === "string"
+        )
     );
 }
 
