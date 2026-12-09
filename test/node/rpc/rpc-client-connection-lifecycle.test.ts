@@ -13,7 +13,6 @@
 import { describe, it, afterEach, expect } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import { createServer, type Server as HTTPServer } from "node:http";
-import { once } from "node:events";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket as WsSocket, type RawData } from "ws";
 import PKCRpcClient from "../../../dist/node/clients/rpc-client/pkc-rpc-client.js";
