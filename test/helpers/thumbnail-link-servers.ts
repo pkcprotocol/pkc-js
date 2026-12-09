@@ -230,6 +230,16 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             else if (req.url === "/page-with-private-og-image") sendHtml(pageWithoutDimensions(`http://127.0.0.1:${originPort}/image.png`));
             else if (req.url === "/page-with-sized-private-og-image")
                 sendHtml(pageWithDimensions(`http://127.0.0.1:${originPort}/image.png`));
+            else if (req.url === "/page-with-long-og-image")
+                sendHtml(pageWithDimensions(`https://a${".".repeat(2500)}b.example/image.png`));
+            else if (req.url === "/page-with-zero-width")
+                sendHtml(
+                    `<!doctype html><html><head><title>Linked page</title>
+<meta property="og:image" content="http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png">
+<meta property="og:image:width" content="0">
+<meta property="og:image:height" content="630">
+</head><body><p>hello</p></body></html>`
+                );
             else if (req.url === "/page-with-private-dns-og-image")
                 sendHtml(pageWithoutDimensions(`http://${THUMBNAIL_TEST_PRIVATE_DNS_HOST}/image.png`));
             else if (req.url === "/page-with-redirecting-og-image")
@@ -350,10 +360,11 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     const defaultCaCertificates = tls.getCACertificates("default");
     tls.setDefaultCACertificates([...defaultCaCertificates, certificate.cert]);
 
-    // Sends the connections createPinnedFetch opens for test hostnames to the HTTP origin (see the top of this file).
-    // createPinnedFetch connects with http.request({ agent: false, lookup }), which opens the socket through
-    // http.Agent.prototype.createConnection. Patch that rather than net.createConnection: Node 22.19 and 22.20 copy
-    // net.createConnection onto the prototype when node:http loads, so a later net patch would never be called
+    // Sends port-80 connections createPinnedFetch opens for test hostnames to the HTTP origin (explicit non-80
+    // ports stay as requested so tests can hit dedicated raw TCP servers). createPinnedFetch connects with
+    // http.request({ agent: false, lookup }), which opens the socket through http.Agent.prototype.createConnection.
+    // Patch that rather than net.createConnection: Node 22.19 and 22.20 copy net.createConnection onto the prototype
+    // when node:http loads, so a later net patch would never be called
     const createConnection = http.Agent.prototype.createConnection;
     const toOrigin = (address: string): string => (address === THUMBNAIL_TEST_PUBLIC_ADDRESS ? "127.0.0.1" : address);
     http.Agent.prototype.createConnection = function (this: http.Agent, options: net.TcpNetConnectOpts, ...rest: unknown[]) {
@@ -371,7 +382,8 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                         );
                     else callback(null, toOrigin(address), family);
                 });
-            options = { ...options, port: originPort, lookup };
+            const targetPort = !options.port || Number(options.port) === 80 ? originPort : options.port;
+            options = { ...options, port: targetPort, lookup };
         }
         return Reflect.apply(createConnection, this, [options, ...rest]);
     } as typeof http.Agent.prototype.createConnection;
