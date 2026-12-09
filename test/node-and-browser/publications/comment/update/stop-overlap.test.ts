@@ -135,6 +135,62 @@ describeSkipIfRpc("comment.stop() overlapping on one comment (issue #695)", () =
                 }
             });
 
+            it("a reply stopped right after its update loop attached to the updating post does not keep that post running", async () => {
+                // Same shape as the community case: the reply's loop attaches to pkc._updatingComments[postCid] (which
+                // gains a listener count) and only then checks whether the reply was stopped meanwhile
+                const pkc = await config.pkcInstancePromise();
+                const staticCommunity = await publishStaticCommunityWithPostInPages({ withReplyInPostPages: true });
+                type AttachingClientsManager = {
+                    _comment: { cid?: string; stop: () => Promise<void> };
+                    _createPostInstanceWithStateTranslation: () => Promise<unknown>;
+                };
+                const post = await pkc.createComment({ cid: staticCommunity.commentCid });
+                const reply = await pkc.createComment({ cid: staticCommunity.replyCid! });
+                const clientsManagerPrototype = Object.getPrototypeOf(
+                    (reply as unknown as { _clientsManager: AttachingClientsManager })._clientsManager
+                ) as AttachingClientsManager;
+                const originalAttach = clientsManagerPrototype._createPostInstanceWithStateTranslation;
+                // Declared on this prototype itself, so it is restored from its descriptor rather than deleted
+                const originalDescriptor = Object.getOwnPropertyDescriptor(
+                    clientsManagerPrototype,
+                    "_createPostInstanceWithStateTranslation"
+                );
+                expect(originalDescriptor).to.exist;
+                let stopDuringAttach: Promise<void> | undefined;
+                let onStopIssued!: (stop: Promise<void>) => void;
+                const stopIssued = new Promise<Promise<void>>((resolve) => (onStopIssued = resolve));
+                try {
+                    await post.update();
+                    await resolveWhenConditionIsTrue({ toUpdate: post, predicate: async () => typeof post.updatedAt === "number" });
+
+                    // Defined like a class method (non-enumerable): pkc-js hides enumerable props of new instances as
+                    // runtime fields, which shadowed an assigned method with undefined
+                    Object.defineProperty(clientsManagerPrototype, "_createPostInstanceWithStateTranslation", {
+                        configurable: true,
+                        writable: true,
+                        enumerable: false,
+                        value: async function (this: AttachingClientsManager) {
+                            const attached = await originalAttach.call(this);
+                            if (this._comment.cid === staticCommunity.replyCid && !stopDuringAttach) {
+                                stopDuringAttach = this._comment.stop();
+                                onStopIssued(stopDuringAttach);
+                            }
+                            return attached;
+                        }
+                    });
+
+                    await reply.update();
+                    await await stopIssued;
+                    await reply.stop();
+                    await post.stop();
+
+                    expect(listUpdatingComments(pkc)).to.deep.equal([]);
+                } finally {
+                    Object.defineProperty(clientsManagerPrototype, "_createPostInstanceWithStateTranslation", originalDescriptor!);
+                    await destroyBoth(pkc, staticCommunity.ipnsObj.pkc);
+                }
+            });
+
             it("destroy() keeps stopping the other updating comments when one comment's stop() throws", async () => {
                 // One throwing stop() used to abort destroy() and leave every later comment and community running
                 const pkc = await config.pkcInstancePromise();
