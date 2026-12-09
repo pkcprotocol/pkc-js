@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import "../../../dist/node/index.js";
 import { registerKuboRpcOrigin } from "../../../dist/node/runtime/node/polyfill.js";
 import { kuboRpcOriginOfConnectionFailure } from "../../../dist/node/runtime/node/kubo-rpc-connection-failure.js";
+import { PKCError } from "../../../dist/node/pkc-error.js";
 
 // Issue #584. The HTTP dispatcher marks a request to a kubo node of this process that failed at the connection, so the
 // code that catches the error can tell a kubo failure from that of any other request, which fails with the same
@@ -47,5 +48,32 @@ describe("the mark on a Kubo RPC connection failure", () => {
         registerKuboRpcOrigin(`${origin}/api/v0`);
         const error = await fetchError(`${origin}/api/v0/pubsub/sub?arg=topic`);
         expect(kuboRpcOriginOfConnectionFailure(error)).to.equal(origin);
+    });
+
+    // pubsubSubscribe() and pubsubPublish() try each provider and throw one error that holds each provider's error in
+    // details.providerToError, not in its cause
+    it("is found under a pubsub error that holds a connection failure for every provider", async () => {
+        const origin = await closedOrigin();
+        registerKuboRpcOrigin(`${origin}/api/v0`);
+        const connectionFailure = await fetchError(`${origin}/api/v0/pubsub/sub?arg=topic`);
+        const combined = new PKCError("ERR_PUBSUB_FAILED_TO_SUBSCRIBE", {
+            pubsubTopic: "topic",
+            providerToError: { [`${origin}/api/v0`]: connectionFailure }
+        });
+        expect(kuboRpcOriginOfConnectionFailure(combined)).to.equal(origin);
+    });
+
+    it("is not found under a pubsub error where another provider failed for another reason", async () => {
+        const origin = await closedOrigin();
+        registerKuboRpcOrigin(`${origin}/api/v0`);
+        const connectionFailure = await fetchError(`${origin}/api/v0/pubsub/sub?arg=topic`);
+        const combined = new PKCError("ERR_PUBSUB_FAILED_TO_SUBSCRIBE", {
+            pubsubTopic: "topic",
+            providerToError: {
+                [`${origin}/api/v0`]: connectionFailure,
+                "http://other:5001/api/v0": new Error("Already subscribed to topic")
+            }
+        });
+        expect(kuboRpcOriginOfConnectionFailure(combined)).to.equal(undefined);
     });
 });

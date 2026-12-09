@@ -24,12 +24,19 @@ export function markAsKuboRpcConnectionFailure(error: Error, kuboRpcOrigin: stri
 
 // The origin of the Kubo node whose connection failed, when `error` is, or was caused by, such a failure. fetch() throws
 // `TypeError: fetch failed` with the dispatcher's error as its cause, and callers wrap errors in turn.
-export function kuboRpcOriginOfConnectionFailure(error: unknown): string | undefined {
-    let current: unknown = error;
-    for (let depth = 0; depth < 10 && current instanceof Error; depth++) {
-        const origin = (current as { [KUBO_RPC_ORIGIN]?: unknown })[KUBO_RPC_ORIGIN];
-        if (typeof origin === "string") return origin;
-        current = (current as { cause?: unknown }).cause;
+//
+// pubsubSubscribe() and pubsubPublish() try every provider and throw one error that holds each provider's error in
+// details.providerToError. That is a Kubo blip only when every provider failed at its Kubo connection: a provider that
+// failed for any other reason makes it a failure like any other.
+export function kuboRpcOriginOfConnectionFailure(error: unknown, depth = 0): string | undefined {
+    if (depth > 10 || !(error instanceof Error)) return undefined;
+    const origin = (error as { [KUBO_RPC_ORIGIN]?: unknown })[KUBO_RPC_ORIGIN];
+    if (typeof origin === "string") return origin;
+    const providerToError = (error as { details?: { providerToError?: unknown } }).details?.providerToError;
+    if (providerToError && typeof providerToError === "object") {
+        const origins = Object.values(providerToError).map((providerError) => kuboRpcOriginOfConnectionFailure(providerError, depth + 1));
+        if (origins.length > 0 && origins.every((providerOrigin) => providerOrigin !== undefined)) return origins[0];
+        return undefined;
     }
-    return undefined;
+    return kuboRpcOriginOfConnectionFailure((error as { cause?: unknown }).cause, depth + 1);
 }
