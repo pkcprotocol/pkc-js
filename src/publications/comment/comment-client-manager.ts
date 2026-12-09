@@ -1226,9 +1226,15 @@ export class CommentClientsManager extends PublicationClientsManager {
     }
 
     override async handleErrorEventFromCommunity(error: PKCError | Error) {
-        // we received a non retriable error from community instance
         if (this._comment.state === "publishing") return super.handleErrorEventFromCommunity(error);
-        else if (this._communityForUpdating?.community?.updatingState === "failed") {
+        // A failure the community tries again by itself (a Kubo RPC connection blip in a local community's cycle, #584)
+        // ends nothing here: the comment takes the community's next update as usual
+        if (error instanceof PKCError && error.details?.retriableError === true) {
+            this._log("update: the community of", this._comment.cid, "reported an error it retries by itself, still updating", error);
+            return;
+        }
+        // we received a non retriable error from community instance
+        if (this._communityForUpdating?.community?.updatingState === "failed") {
             // let's make sure
             // we're updating a comment
             const log = this._log;

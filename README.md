@@ -1536,6 +1536,8 @@ One entry of `settings.pages.posts` / `settings.pages.replies`, mirroring `Commu
 
 > Start listening for new posts on the pubsub, and publishing them in the community's IPNS record. Only usable if the community database corresponding to `community.address` exists locally  (ie. you are the community owner).
 
+A publishing cycle that fails emits `error` and the community tries again on its next cycle. When the cause was a request to the Kubo RPC that could not connect, broke, or got no answer in time, the error is `ERR_KUBO_RPC_CONNECTION_FAILED`, with `details.retriableError: true`, `details.kuboRpcUrl` and the original error in `details.error`. Comments that are updating through the community keep updating after it.
+
 #### Example
 
 ```js
