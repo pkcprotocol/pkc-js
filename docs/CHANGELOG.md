@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.182](https://github.com/pkcprotocol/pkc-js/compare/v0.0.181...v0.0.182) (2026-12-10)
+
+### Bug Fixes
+
+* **deps:** patch security advisories in the test and release tooling ([#686](https://github.com/pkcprotocol/pkc-js/issues/686)) ([63cd52a](https://github.com/pkcprotocol/pkc-js/commit/63cd52a15b7b3fd93c04e7550cc13f83d47b8252))
+
 ## [0.0.181](https://github.com/pkcprotocol/pkc-js/compare/v0.0.180...v0.0.181) (2026-12-10)
 
 ### Bug Fixes
