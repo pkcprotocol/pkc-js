@@ -206,6 +206,11 @@ export class MockHttpRouter {
         return this._requests.filter((request) => request.method === "PUT").length - this._rejectedProviderPublishCount;
     }
 
+    // Lets the process exit while the router is still listening (a router shared by a whole test worker)
+    unref(): void {
+        this._server.unref();
+    }
+
     clearRequests(): void {
         this._requests = [];
     }

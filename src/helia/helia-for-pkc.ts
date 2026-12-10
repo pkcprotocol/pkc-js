@@ -17,7 +17,7 @@ import { sha512 } from "multiformats/hashes/sha2";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { generateKeyPair } from "@libp2p/crypto/keys";
 import { createBlockstoreForLibp2pJsClient } from "../runtime/node/blockstore.js";
-import { createHeliaHostStorage, type HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
+import { createHeliaHostStorage, readHostIpnsRecord, type HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
 import { TieredBlockstore } from "./tiered-blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
 import { delegatedRoutingV1HttpApiClientContentRouting } from "@helia/delegated-routing-v1-http-api-client";
@@ -861,6 +861,15 @@ export async function createLibp2pJsClientOrUseExistingOne(
                         // previous call; nocache: true bypasses the cache entirely (explicit
                         // refresh, kubo semantics). A cache read failure must never fail the
                         // resolve, so any error falls through to the network path.
+                        // A name this node publishes (a community it hosts) or serves (an anchor): it holds the latest
+                        // record itself, as Kubo's namesys does, and nobody else may have it yet (issue #708)
+                        const ownRecordBytes = hostStorage ? readHostIpnsRecord(hostStorage, currentName) : undefined;
+                        if (ownRecordBytes) {
+                            log.trace("Serving IPNS record for", currentName, "from this node's own records");
+                            yield unmarshalIPNSRecord(ownRecordBytes).value;
+                            return;
+                        }
+
                         if (options?.nocache !== true && helia.libp2p.services.pubsub.getTopics().includes(ipnsPubsubTopic)) {
                             try {
                                 const cachedRecord = await readFreshCachedIpnsRecordFromPubsubLocalStore({
@@ -1251,15 +1260,30 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // tearing down a subscription owned by another caller.
                     const wasAlreadySubscribed = helia.libp2p.services.pubsub.getTopics().includes(topic);
                     if (!wasAlreadySubscribed) helia.libp2p.services.pubsub.subscribe(topic);
+                    // A subscriber on this same node: a community hosted here, or a publication waiting for its
+                    // challenge (issue #708). Kubo hands a node's own messages to its own subscribers, and the
+                    // pkc RPC server relies on it to publish for its clients to the communities it hosts. Gossipsub
+                    // does not (emitSelf is off, so other peers' copies are not echoed back either).
+                    const hasLocalSubscriber = pubsubEventHandler.listenerCount(topic) > 0;
                     try {
                         await warmupForTopic(topic, options);
-                        const res = await helia.libp2p.services.pubsub.publish(topic, data);
-                        log(
-                            "Published new data to pubsub topic (string, e.g. community address)",
-                            topic,
-                            "Direct gossipsub recipients (libp2p peer IDs, NOT signer/community addresses):",
-                            res.recipients.map((p) => p.toString())
-                        );
+                        try {
+                            const res = await helia.libp2p.services.pubsub.publish(topic, data);
+                            log(
+                                "Published new data to pubsub topic (string, e.g. community address)",
+                                topic,
+                                "Direct gossipsub recipients (libp2p peer IDs, NOT signer/community addresses):",
+                                res.recipients.map((p) => p.toString())
+                            );
+                        } catch (e) {
+                            // Nobody else on the topic is not a failure when the subscriber is here
+                            if (!(hasLocalSubscriber && e instanceof Error && e.message.includes("NoPeersSubscribedToTopic"))) throw e;
+                        }
+                        if (hasLocalSubscriber) {
+                            const localMessage = { data, topic, type: "signed", from: helia.libp2p.peerId };
+                            // After this call returns, as a message arriving from the network would
+                            setTimeout(() => pubsubEventHandler.emit(topic, localMessage), 0);
+                        }
                     } finally {
                         if (!wasAlreadySubscribed) helia.libp2p.services.pubsub.unsubscribe(topic);
                     }

@@ -21,6 +21,15 @@ export interface HeliaHostStorage {
 }
 
 const PEER_KEY = new Key("/pkc/libp2p-private-key");
+
+// The IPNS records the node publishes for its communities, or serves for others (an anchor's)
+export const hostIpnsRecordKey = (ipnsName: string) => new Key("/pkc/ipns-record/" + ipnsName);
+
+// A record the node itself holds for ipnsName, which it answers with as Kubo's namesys does, before any network
+export function readHostIpnsRecord(storage: HeliaHostStorage, ipnsName: string): Uint8Array | undefined {
+    const key = hostIpnsRecordKey(ipnsName);
+    return storage.datastore.has(key) ? storage.datastore.get(key) : undefined;
+}
 export const DEFAULT_HOST_LISTEN_PORT = 4002; // not Kubo's 4001, so both can run on one machine
 
 // 4002 when it is free, else a port the OS picks: two PKCs on one machine (or in one test process) must not fail on it
@@ -49,11 +58,13 @@ export async function createHeliaHostStorage({
     log: Logger;
 }): Promise<HeliaHostStorage | undefined> {
     if (!dataPath) return undefined;
-    const owned = new FsBlockstore(path.join(dataPath, "blockstore", `${key}-owned`));
+    // The key is any string the caller chose (slashes included), so it is encoded before it names files
+    const fileName = encodeURIComponent(key);
+    const owned = new FsBlockstore(path.join(dataPath, "blockstore", `${fileName}-owned`));
     await owned.open();
     const datastoreDir = path.join(dataPath, "helia");
     fs.mkdirSync(datastoreDir, { recursive: true });
-    const datastore = new SqliteDatastore(path.join(datastoreDir, `${key}.sqlite`));
+    const datastore = new SqliteDatastore(path.join(datastoreDir, `${fileName}.sqlite`));
     const privateKey = await loadOrCreatePeerKey(datastore);
     const port = await pickListenPort(DEFAULT_HOST_LISTEN_PORT);
     if (port !== DEFAULT_HOST_LISTEN_PORT)

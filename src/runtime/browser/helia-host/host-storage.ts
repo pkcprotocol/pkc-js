@@ -6,3 +6,7 @@ export type HeliaHostStorage = never;
 export async function createHeliaHostStorage(_args: { dataPath: string | undefined; key: string; log: Logger }): Promise<undefined> {
     return undefined;
 }
+
+export function readHostIpnsRecord(_storage: HeliaHostStorage, _ipnsName: string): undefined {
+    return undefined;
+}
