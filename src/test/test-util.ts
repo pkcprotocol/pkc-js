@@ -796,9 +796,15 @@ async function heliaHostTestOptions(pkcOptions: InputPKCOptions | undefined): Pr
         pubsubKuboRpcClientsOptions: [],
         // The process's verifying router, which hosts announce to and readers find them in, then the caller's or the
         // test server's mock router, which knows the test server's Kubo nodes
+        // PKC_TEST_NO_TEST_SERVER_ROUTER=1 leaves the test server's router out, for benchmarks run without the test
+        // server: a router that is down makes findProviders fail for every router (it-merge rejects on one error)
         httpRoutersOptions: [
             await heliaHostTestRouterUrl(),
-            ...(pkcOptions?.httpRoutersOptions?.length ? pkcOptions.httpRoutersOptions : ["http://localhost:20001"])
+            ...(pkcOptions?.httpRoutersOptions?.length
+                ? pkcOptions.httpRoutersOptions
+                : globalThis?.["process"]?.env?.["PKC_TEST_NO_TEST_SERVER_ROUTER"] === "1"
+                  ? []
+                  : ["http://localhost:20001"])
         ],
         libp2pJsClientsOptions: [
             {
