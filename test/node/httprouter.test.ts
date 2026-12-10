@@ -23,7 +23,9 @@ describeSkipIfRpc(`Testing HTTP router settings`, async () => {
     let pkc: PKCType;
 
     beforeAll(async () => {
-        mockHttpRouter = new MockHttpRouter();
+        // Verifying like pkc-http-router does: the records Kubo signs must pass the same check the Helia host's
+        // announcer is tested against (issue #708)
+        mockHttpRouter = new MockHttpRouter({ verifySignatures: true });
         await mockHttpRouter.start();
         httpRouterUrls = [mockHttpRouter.url];
     });
@@ -150,6 +152,7 @@ describeSkipIfRpc(`Testing HTTP router settings`, async () => {
             .filter((request) => request.method === "PUT")
             .some((request) => request.url.startsWith("/routing/v1/providers"));
         expect(hasPutRequest).to.be.true;
+        expect(mockHttpRouter.rejectedProviderPublishCount).to.equal(0);
 
         await community.delete();
     });
