@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.181](https://github.com/pkcprotocol/pkc-js/compare/v0.0.180...v0.0.181) (2026-12-10)
+
+### Bug Fixes
+
+* **comment:** stop() and pkc.destroy() no longer throw when two stops overlap on one comment ([#698](https://github.com/pkcprotocol/pkc-js/issues/698)) ([cd7ce56](https://github.com/pkcprotocol/pkc-js/commit/cd7ce56c56e7fe029fe939a06bade8c647c5bdbd)), closes [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695)
+
 ## [0.0.180](https://github.com/pkcprotocol/pkc-js/compare/v0.0.179...v0.0.180) (2026-12-09)
 
 ### Features
