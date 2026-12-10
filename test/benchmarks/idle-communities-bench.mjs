@@ -596,7 +596,11 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
         ...(benchHost
             ? {
                   host: benchHost,
-                  providerRequests: { accepted: router.acceptedProviderPublishCount, refused: router.rejectedProviderPublishCount }
+                  providerRequests: {
+                      accepted: router.acceptedProviderPublishCount,
+                      refused: router.rejectedProviderPublishCount,
+                      lookups: router.providerGetCount
+                  }
               }
             : {}),
         windowS: round(elapsedS, 0),

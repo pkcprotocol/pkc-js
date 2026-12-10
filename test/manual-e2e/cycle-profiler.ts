@@ -145,10 +145,14 @@ export function attachCycleProfiler({
     onCycle: (profile: CycleProfile) => void;
     onRepoGc: (profile: RepoGcProfile) => void;
 }): { detach: () => void } {
-    const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+    // Undefined on a community hosted on the PKC's own Helia node (issue #708): no kubo table, no repo size
+    const kuboClient = Object.keys(community._pkc.clients.kuboRpcClients).length
+        ? community._clientsManager.getDefaultKuboRpcClient()._client
+        : undefined;
     // The unwrapped stat, so the profiler's own reads stay out of the table.
-    const repoStat = kuboClient.repo.stat.bind(kuboClient.repo);
+    const repoStat = kuboClient?.repo.stat.bind(kuboClient.repo);
     const readRepoSizeMB = async (): Promise<number | undefined> => {
+        if (!repoStat) return undefined;
         try {
             const stat = await repoStat({ searchParams: new URLSearchParams({ "size-only": "true" }) });
             return Math.round(Number(stat.repoSize) / MB);
@@ -284,7 +288,7 @@ export function attachCycleProfiler({
     };
 
     let lastFinishedCycle = 0;
-    for (const methodPath of KUBO_METHODS) {
+    for (const methodPath of kuboClient ? KUBO_METHODS : []) {
         const segments = methodPath.split(".");
         const owner = segments.slice(0, -1).reduce<unknown>((object, segment) => {
             if (typeof object !== "object" || object === null) return undefined;
