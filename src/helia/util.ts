@@ -435,6 +435,8 @@ async function connectToPubsubPeersUntilSubscriber({
     };
     try {
         for await (const peer of helia.libp2p.contentRouting.findProviders(contentCid, { ...options, signal: findProvidersSignal })) {
+            // Our own provider record (a host announces its topics): there is no dialing ourselves
+            if ((peer as PeerInfo).id.equals(helia.libp2p.peerId)) continue;
             peersWithContent.push(peer as PeerInfo);
             // Issue #475: providers reachable only on private/loopback addrs are dialed after the
             // provider stream ends, so they never queue ahead of public ones.

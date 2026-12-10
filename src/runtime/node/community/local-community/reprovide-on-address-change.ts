@@ -110,7 +110,7 @@ export async function getBrowserDialableSelfAddrsShared({
 // deterministically from the (never-changing) topics, so their router records are exactly what goes stale
 // when the node's addresses rotate. updateCid is intentionally excluded: it rotates every <=15 min and is
 // re-provided with fresh addresses on every publish, so it is already self-healing.
-function connectionCriticalCids(community: AddressChangeReprovidable): string[] {
+export function connectionCriticalCids(community: AddressChangeReprovidable): string[] {
     return unique(
         [community.pubsubTopicRoutingCid, community.ipnsPubsubTopicRoutingCid].filter((cid): cid is string => typeof cid === "string")
     );
