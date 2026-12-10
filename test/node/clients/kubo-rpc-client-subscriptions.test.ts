@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import http from "node:http";
 import http2 from "node:http2";
 import type { AddressInfo } from "node:net";
@@ -16,7 +16,10 @@ type ClientsManager = {
     pubsubSubscribeOnProvider: (topic: string, handler: PubsubMessageHandler, providerUrl: string) => Promise<void>;
     pubsubUnsubscribeOnProvider: (topic: string, providerUrl: string, handler: PubsubMessageHandler) => Promise<void>;
 };
-type PKCWithInternals = PKC & { _clientsManager: ClientsManager };
+type PKCWithInternals = PKC & {
+    _clientsManager: ClientsManager;
+    _stats: { recordGatewayFailure: (url: string, type: string) => Promise<void> };
+};
 
 const base64Url = (text: string) => "u" + Buffer.from(text).toString("base64url");
 // A pubsub message as Kubo sends it: one JSON line per message, its fields multibase-encoded
@@ -77,7 +80,9 @@ describe("Kubo pubsub subscriptions through @pkcprotocol/kubo-rpc-client", () =>
                 httpRoutersOptions: []
             }
         })) as PKCWithInternals;
-        cleanups.push(() => pkc.destroy());
+        cleanups.push(async () => {
+            if (!pkc.destroyed) await pkc.destroy();
+        });
         return pkc;
     };
 
@@ -113,6 +118,29 @@ describe("Kubo pubsub subscriptions through @pkcprotocol/kubo-rpc-client", () =>
 
         await expect.poll(() => kubo.subscribes()).to.equal(2);
         await expect.poll(() => received).to.deep.equal(["on the new subscription"]);
+    });
+
+    // destroy() closes the client, which ends its subscriptions as lost. Unsubscribing first depends on pubsub/ls
+    // answering, and when it does not, the subscriptions are still open when the client closes: teardown must not
+    // count that as a failure of the provider, nor subscribe again
+    it("does not subscribe again, nor record a provider failure, for a subscription destroy() ends", async () => {
+        const topic = "topic-destroyed";
+        const kubo = await startKubo(() => {});
+        const pkc = await pkcWithPubsubProvider(kubo.url);
+        const client = pkc.clients.pubsubKuboRpcClients[kubo.url]._client;
+        client.pubsub.ls = async () => {
+            throw Error("pubsub/ls failed");
+        };
+        await pkc._clientsManager.pubsubSubscribeOnProvider(topic, () => {}, kubo.url);
+        const resubscribe = vi.spyOn(pkc._clientsManager, "pubsubSubscribeOnProvider");
+        const recordFailure = vi.spyOn(pkc._stats, "recordGatewayFailure");
+
+        await pkc.destroy();
+        // give the subscription's onError, if it runs, the time to act
+        await new Promise((resolve) => setTimeout(resolve, 300));
+
+        expect(recordFailure, "a provider failure was recorded").not.toHaveBeenCalled();
+        expect(resubscribe, "the topic was subscribed again").not.toHaveBeenCalled();
     });
 
     it("talks HTTP/2 to a node that does, subscriptions included", async () => {

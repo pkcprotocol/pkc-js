@@ -315,6 +315,8 @@ export class BaseClientsManager {
                     );
                     return;
                 }
+                // destroy() closes the clients, which ends their subscriptions as lost: no provider failed
+                if (this._pkc.destroyed) return;
                 error = err;
                 log.error(
                     "pubsubSubscribeOnProvider: pubsub callback error, topic",
