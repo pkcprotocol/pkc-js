@@ -16,7 +16,7 @@ import type { PKCError } from "../../../../pkc-error.js";
 // What stays in shared code: which cids a community still needs and when one is let go (the DB's pin bookkeeping,
 // issue #671), and every decision about what to publish. A backend is told to pin or unpin, never asked whether to.
 export interface CommunityIpfsBackend {
-    readonly kind: "kubo";
+    readonly kind: "kubo" | "helia";
 
     // ---- Content ----
 

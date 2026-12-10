@@ -19,10 +19,11 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     // Only a community that actually runs the exchange requires a pubsub provider; a node hosting
     // read-only communities alone may have none configured (issue #229), and then there is nothing
     // subscribed to drop either. An enabled community with no provider still throws, as it must.
-    const pubsubClient = topic
-        ? community._clientsManager.getDefaultKuboPubsubClient()
-        : community._clientsManager.getDefaultKuboPubsubClientIfAny();
-    if (!pubsubClient) return;
+    const kuboPubsubClient = community._clientsManager.getDefaultKuboPubsubClientIfAny();
+    // A community hosted on the PKC's libp2p-js node uses that node's gossipsub (issue #708)
+    const libp2pJsClient = kuboPubsubClient ? undefined : Object.values(community._pkc.clients.libp2pJsClients)[0];
+    if (topic && !kuboPubsubClient && !libp2pJsClient) community._clientsManager.getDefaultKuboPubsubClient(); // throws: no provider
+    if (!kuboPubsubClient && !libp2pJsClient) return;
 
     if (subscribedTopic) {
         // The topic changed while started, or settings.disablePubsubChallengeExchange was turned on (issue #229): this
@@ -41,7 +42,8 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
 
     await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
     await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
-    community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", pubsubClient.url);
+    if (kuboPubsubClient) community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", kuboPubsubClient.url);
+    else if (libp2pJsClient) community._clientsManager.updateLibp2pJsClientState("waiting-challenge-requests", libp2pJsClient.key);
     log(`_listenToIncomingRequests: Waiting for publications on pubsub topic (${topic})`);
     community._subscribedChallengePubsubTopic = topic;
 }

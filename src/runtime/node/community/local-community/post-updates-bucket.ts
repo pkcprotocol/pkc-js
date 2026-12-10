@@ -39,7 +39,7 @@ const MFS_OP_TIMEOUT_MS = 10 * 60 * 1000;
 
 // kubo's MFS defaults for a directory: a basic dag-pb directory until its links pass this many bytes
 // (name + cid, boxo's SizeEstimationLinks), then a HAMT with 256-wide shards
-const MFS_SHARD_SPLIT_THRESHOLD_BYTES = 256 * 1024;
+export const MFS_SHARD_SPLIT_THRESHOLD_BYTES = 256 * 1024;
 
 export const POST_UPDATES_BUCKET_NEXT_SUFFIX = ".next";
 
@@ -164,7 +164,9 @@ export async function rememberPostUpdatesBucketsOfPaths({
 
 // The posts' `<postCid>/update` files, as the bucket's entries for them (each a `<postCid>` directory
 // holding the file) and the blocks those are made of
-async function buildPostUpdateFiles(posts: PostUpdatesBucketRow[]): Promise<{ entries: UnixFsDirectoryEntry[]; blocks: UnixFsBlock[] }> {
+export async function buildPostUpdateFiles(
+    posts: PostUpdatesBucketRow[]
+): Promise<{ entries: UnixFsDirectoryEntry[]; blocks: UnixFsBlock[] }> {
     const { importer } = await import("ipfs-unixfs-importer");
     const blocks = new Map<string, UnixFsBlock>();
     const blockstore = {

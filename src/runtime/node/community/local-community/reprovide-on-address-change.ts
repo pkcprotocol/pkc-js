@@ -117,7 +117,7 @@ export async function getBrowserDialableSelfAddrsShared({
 // when the node's addresses rotate. updateCid is intentionally excluded: it rotates every <=15 min and is
 // re-provided with fresh addresses on every publish, so it is already self-healing. A delegated community's
 // ipnsPubsubTopicRoutingCid is its minter's, so the anchor's topic, which readers resolve first, is added too.
-function connectionCriticalCids(community: AddressChangeReprovidable): string[] {
+export function connectionCriticalCids(community: AddressChangeReprovidable): string[] {
     const anchorIpnsPubsubTopicRoutingCid = community.anchor
         ? pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(community.anchor.publicKey))
         : undefined;

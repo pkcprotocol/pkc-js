@@ -4,6 +4,9 @@ import type { unixfs } from "@helia/unixfs";
 import { hideClassPrivateProps } from "../util.js";
 import type { ipns } from "@helia/ipns";
 import type { ParsedPKCOptions } from "../types.js";
+import type { pubSubIPNSRouting } from "@helia/ipns";
+import type { HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
+import type { TieredBlockstore } from "./tiered-blockstore.js";
 
 type Libp2pJsClientInit = {
     helia: HeliaWithLibp2pPubsub;
@@ -15,6 +18,14 @@ type Libp2pJsClientInit = {
     key: string;
     countOfUsesOfInstance: number;
     ipnsPushChannel: IpnsPushChannelState;
+    host: Libp2pJsClientHost | undefined;
+};
+
+// What a node that can host communities has on top of a reader's (issue #708)
+export type Libp2pJsClientHost = {
+    storage: HeliaHostStorage;
+    blockstore: TieredBlockstore;
+    ipnsPubsubRouter: ReturnType<typeof pubSubIPNSRouting>;
 };
 
 export class Libp2pJsClient {
@@ -29,6 +40,8 @@ export class Libp2pJsClient {
     // Push-channel health state for IPNS resolution (issue #330); tests shrink its watchdog
     // window and inspect arrivals through this handle.
     _ipnsPushChannel: IpnsPushChannelState;
+    // Set when the node can host communities: Node with a dataPath (issue #708)
+    _host: Libp2pJsClientHost | undefined;
 
     /**
      * The running Helia node backing this libp2p-js client — the public, semver-covered way for
@@ -57,6 +70,7 @@ export class Libp2pJsClient {
         this.key = libp2pJsClientOptions.key;
         this.countOfUsesOfInstance = libp2pJsClientOptions.countOfUsesOfInstance;
         this._ipnsPushChannel = libp2pJsClientOptions.ipnsPushChannel;
+        this._host = libp2pJsClientOptions.host;
 
         hideClassPrivateProps(this);
     }
