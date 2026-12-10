@@ -1,7 +1,7 @@
 import { mockPKC, publishRandomPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
-import { beforeAll, afterAll, afterEach, it, expect, vi } from "vitest";
+import { beforeAll, beforeEach, afterAll, afterEach, it, expect, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import {
     calculateNewCommentUpdate,
@@ -97,6 +97,36 @@ describeSkipIfRpc("postUpdates sync vs MFS changes that Kubo reports as done and
             }
         });
     }, 120_000);
+
+    // Every test starts from a post whose CommentUpdate is in MFS. A test that failed on a swap Kubo lost (#631) leaves
+    // the bucket without it; the community's own cycle writes it again, and the next test does not fail on what this
+    // one left behind. The file is readable before that cycle is over (it still unpins and checks the bucket), and that
+    // cycle may have written the file again before this hook's first read. So the hook always waits for the next cycle
+    // to start: the publish loop runs one cycle at a time, and each one calls _listenToIncomingRequests before it writes
+    // anything, so a call made after the file is readable belongs to a cycle that started after the writer ended.
+    // startedState cannot say this: a cycle with nothing new to publish stays in publishing-ipns until the next one.
+    const nextCycleStarted = () =>
+        new Promise<void>((resolve) => {
+            const original = community._listenToIncomingRequests.bind(community);
+            const spy = vi.spyOn(community, "_listenToIncomingRequests").mockImplementation(async () => {
+                spy.mockRestore();
+                resolve();
+                return original();
+            });
+        });
+    beforeEach(async () => {
+        if ((await readMfsFile(mfsPath)) === undefined) {
+            community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+            await vi.waitFor(
+                async () => expect(await readMfsFile(mfsPath), "the post's CommentUpdate was not written again").to.not.be.undefined,
+                {
+                    timeout: 60_000,
+                    interval: 250
+                }
+            );
+        }
+        await nextCycleStarted();
+    }, 150_000);
 
     afterEach(() => {
         vi.restoreAllMocks();

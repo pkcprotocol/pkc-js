@@ -1,6 +1,6 @@
 {
     "name": "@pkcprotocol/pkc-js",
-    "version": "0.0.180",
+    "version": "0.0.182",
     "type": "module",
     "scripts": {
         "prebuild": "node config/generate-version.js",
@@ -143,11 +143,11 @@
         "zod": "4.6.7"
     },
     "devDependencies": {
-        "@commitlint/cli": "20.4.1",
-        "@commitlint/config-conventional": "20.5.0",
+        "@commitlint/cli": "21.3.0",
+        "@commitlint/config-conventional": "21.3.0",
         "@libp2p/circuit-relay-v2": "4.2.17",
         "@pkcprotocol/kubo": "0.43.2-pkc.2",
-        "@release-it/conventional-changelog": "10.0.6",
+        "@release-it/conventional-changelog": "12.0.2",
         "@types/debounce": "1.2.1",
         "@types/lodash.merge": "4.6.9",
         "@types/node": "22.19.17",
@@ -156,13 +156,13 @@
         "@types/retry": "0.12.5",
         "@types/tcp-port-used": "1.0.4",
         "@types/ws": "8.18.1",
-        "@vitest/browser-playwright": "4.1.10",
-        "@vitest/runner": "4.1.10",
-        "@vitest/ui": "4.1.10",
+        "@vitest/browser-playwright": "4.1.12",
+        "@vitest/runner": "4.1.12",
+        "@vitest/ui": "4.1.12",
         "chokidar": "3.5.3",
-        "commitizen": "4.3.1",
+        "commitizen": "6.0.0",
         "cross-env": "7.0.3",
-        "cz-conventional-changelog": "3.3.0",
+        "cz-conventional-changelog": "6.1.2",
         "debug": "4.4.3",
         "fs-extra": "11.3.4",
         "husky": "9.1.7",
@@ -172,17 +172,22 @@
         "npm-run-all": "4.1.5",
         "playwright": "1.56.1",
         "prettier": "3.2.4",
-        "release-it": "19.2.4",
-        "rimraf": "6.1.3",
+        "release-it": "21.2.0",
+        "rimraf": "6.1.4",
         "rolldown": "1.1.0",
-        "socket.io": "4.8.1",
-        "socket.io-client": "4.8.1",
+        "socket.io": "4.8.4",
+        "socket.io-client": "4.8.4",
         "tcp-port-used": "1.0.2",
         "tempy": "3.2.0",
         "typescript": "5.9.3",
-        "vite": "7.3.2",
-        "vitest": "4.1.10",
+        "vite": "7.3.8",
+        "vitest": "4.1.12",
         "wait-on": "9.0.5"
+    },
+    "overrides": {
+        "engine.io-client": {
+            "ws": "8.23.1"
+        }
     },
     "description": "TypeScript SDK for PKC (Public Key Communities), a serverless, decentralized social protocol built on IPFS, IPNS, and libp2p pubsub. Powers all PKC clients: CLI, Electron desktop, and web.",
     "publishConfig": {
@@ -221,7 +226,7 @@
     },
     "homepage": "https://github.com/pkcprotocol/pkc-js#readme",
     "engines": {
-        "node": ">=22.19.0"
+        "node": "^22.23.5 || ^24.22.3 || >=26.13.1"
     },
     "config": {
         "commitizen": {

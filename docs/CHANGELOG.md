@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.0.182](https://github.com/pkcprotocol/pkc-js/compare/v0.0.181...v0.0.182) (2026-12-10)
+
+### Bug Fixes
+
+* **deps:** patch security advisories in the test and release tooling ([#686](https://github.com/pkcprotocol/pkc-js/issues/686)) ([63cd52a](https://github.com/pkcprotocol/pkc-js/commit/63cd52a15b7b3fd93c04e7550cc13f83d47b8252))
+
+## [0.0.181](https://github.com/pkcprotocol/pkc-js/compare/v0.0.180...v0.0.181) (2026-12-10)
+
+### Bug Fixes
+
+* **comment:** stop() and pkc.destroy() no longer throw when two stops overlap on one comment ([#698](https://github.com/pkcprotocol/pkc-js/issues/698)) ([cd7ce56](https://github.com/pkcprotocol/pkc-js/commit/cd7ce56c56e7fe029fe939a06bade8c647c5bdbd)), closes [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695) [#695](https://github.com/pkcprotocol/pkc-js/issues/695)
+
 ## [0.0.180](https://github.com/pkcprotocol/pkc-js/compare/v0.0.179...v0.0.180) (2026-12-09)
 
 ### Features
