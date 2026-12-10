@@ -1,48 +1,12 @@
 import pLimit from "p-limit";
 import type { Logger } from "@pkcprotocol/pkc-logger";
-import retry from "retry";
-import { genToArray, removeMfsFilesSafely, statMfsPathSafely } from "../../../../util.js";
+import { removeMfsFilesSafely } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import type { CommentUpdatesRow, DbRepliesSortEntry } from "../../../../publications/comment/types.js";
 import type { PurgedCommentTableRows } from "../db-handler-types.js";
 import type { LocalCommunity } from "../local-community.js";
 import { calculateLocalMfsPathForCommentUpdate } from "./comment-updates.js";
 import { noteUnconfirmedRemovalsFromBuckets, rememberPostUpdatesBucketsOfPaths, statBucketsOfPaths } from "./post-updates-bucket.js";
-
-// pin.ls probe with the same retry policy as statMfsPathSafely (3 retries, 1s/2s/4s backoff). It
-// does not distinguish transient errors (`fetch failed`, ECONNRESET, ETIMEDOUT...) from deterministic
-// ones (ECONNREFUSED, 401...): those cost ~7s on the community start path before rethrowing, which
-// matches every other Kubo RPC helper in util.ts. "is not pinned" is the expected "needs a repin"
-// signal and is never retried.
-async function _pinLsWithRetries({
-    kuboRpcClient,
-    cid,
-    log,
-    inputNumOfRetries
-}: {
-    kuboRpcClient: ReturnType<LocalCommunity["_clientsManager"]["getDefaultKuboRpcClient"]>;
-    cid: string;
-    log: Logger;
-    inputNumOfRetries?: number;
-}): Promise<void> {
-    const numOfRetries = inputNumOfRetries ?? 3;
-    return new Promise<void>((resolve, reject) => {
-        const operation = retry.operation({ retries: numOfRetries, factor: 2, minTimeout: 1000 });
-        operation.attempt(async (currentAttempt) => {
-            try {
-                await genToArray(kuboRpcClient._client.pin.ls({ paths: cid }));
-                resolve();
-            } catch (error) {
-                if ((error as Error).message?.includes("is not pinned")) {
-                    reject(error);
-                    return;
-                }
-                log.error(`Failed attempt ${currentAttempt}/${numOfRetries + 1} to check whether ${cid} is pinned:`, error);
-                if (operation.retry(error as Error)) return;
-                reject(operation.mainError() || error);
-            }
-        });
-    });
-}
 
 // How many comment rows a repin walk reads at a time. The pins run 50 at a time whatever this is; the batch
 // only has to keep that limiter fed, and it is what bounds the walk's memory. The whole board used to be read
@@ -54,15 +18,8 @@ export async function repinCommentsIPFSIfNeeded(community: LocalCommunity) {
     const log = community._log;
     const latestCommentCid = community._dbHandler.queryLatestCommentCid(); // latest comment ordered by id
     if (!latestCommentCid) return;
-    const kuboRpcOrHelia = community._clientsManager.getDefaultKuboRpcClient();
-    try {
-        // Retries on transient Kubo connection errors so a daemon blip doesn't fail community.start(),
-        // same as the files.stat probe in repinCommentUpdateIfNeeded.
-        await _pinLsWithRetries({ kuboRpcClient: kuboRpcOrHelia, cid: latestCommentCid.cid, log });
-        return; // the comment is already pinned, we assume the rest of the comments are so too
-    } catch (e) {
-        if (!(<Error>e).message.includes("is not pinned")) throw e;
-    }
+    // the comment is already pinned, we assume the rest of the comments are so too
+    if (await getCommunityIpfsBackend(community).isPinned({ community, cid: latestCommentCid.cid, log })) return;
 
     log(
         "_repinCommentsIPFSIfNeeded: The latest comment is not pinned in the ipfs node, pkc-js will repin all existing comment ipfs for community",
@@ -158,19 +115,17 @@ export async function unpinStaleCids(
     // Create a concurrency limiter with a limit of 50
     const limit = pLimit(50);
 
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const backend = getCommunityIpfsBackend(community);
     const unpinned: string[] = [];
     // Process all unpinning in parallel with concurrency limit
     await Promise.all(
         cidsToUnpinNow.map((cid) =>
             limit(async () => {
                 try {
-                    await kuboRpc._client.pin.rm(cid, { recursive: true });
+                    await backend.unpin({ community, cid }); // unpinned or not pinned, it is let go of either way
                     unpinned.push(cid);
                 } catch (e) {
-                    const error = <Error>e;
-                    if (error.message.startsWith("not pinned")) unpinned.push(cid);
-                    else log.trace("unpinStaleCids: Failed to unpin cid", cid, "on community", community.address, "due to error", error);
+                    log.trace("unpinStaleCids: Failed to unpin cid", cid, "on community", community.address, "due to error", e);
                 }
             })
         )
@@ -195,16 +150,16 @@ export async function unpinStaleCids(
 // For delete() when the community's database cannot be written: the queue lives there, and the cids of the last record
 // are known without it. Returns the cids still pinned after it.
 export async function unpinCidsWithoutTheQueue(community: LocalCommunity, cids: string[]): Promise<string[]> {
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const backend = getCommunityIpfsBackend(community);
     const limit = pLimit(50);
     const stillPinned: string[] = [];
     await Promise.all(
         [...new Set(cids)].map((cid) =>
             limit(async () => {
                 try {
-                    await kuboRpc._client.pin.rm(cid, { recursive: true });
-                } catch (e) {
-                    if (!(<Error>e).message.startsWith("not pinned")) stillPinned.push(cid);
+                    await backend.unpin({ community, cid });
+                } catch {
+                    stillPinned.push(cid);
                 }
             })
         )
@@ -270,14 +225,8 @@ export async function repinCommentUpdateIfNeeded(community: LocalCommunity) {
 
     // iterating on all comment updates is not efficient, we should figure out a better way
     // Most of the time we run this function, the comment updates are already written to ipfs rpeo
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
-    try {
-        // Retries on transient Kubo connection errors so a daemon blip doesn't fail community.start().
-        await statMfsPathSafely({ kuboRpcClient: kuboRpc, path: `/${community.address}`, statOptions: { hash: true }, log });
-        return; // if the directory of this community exists, we assume all the comment updates are there
-    } catch (e) {
-        if (!(<Error>e).message.includes("file does not exist")) throw e;
-    }
+    // if the tree of this community exists, we assume all the comment updates are there
+    if (await getCommunityIpfsBackend(community).communityTreeExists({ community, log })) return;
 
     // community has no comment updates, we can return
     if (!community.lastCommentCid) return;
@@ -557,7 +506,7 @@ export async function purgeDisapprovedCommentsOlderThan(community: LocalCommunit
         for (const purgedCommentAndCommentUpdate of purgedComment.purgedTableRows)
             addAllCidsUnderPurgedCommentToBeRemoved(community, purgedCommentAndCommentUpdate);
 
-    if (community._mfsPathsToRemove.size > 0) await rmUnneededMfsPaths(community);
+    if (community._mfsPathsToRemove.size > 0) await getCommunityIpfsBackend(community).removeQueuedTreePaths({ community });
     if (community.updateCid) {
         community._blocksToRm.push(community.updateCid); // we need to remove current updateCid which references purged comments
         community._dbHandler.queueCidsForUnpin([community.updateCid]);

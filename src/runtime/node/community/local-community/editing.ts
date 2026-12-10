@@ -27,20 +27,12 @@ import { endChallengeExchangesBeingDecided } from "./exchange-end.js";
 import { setResolvedPageSorts } from "./registry-sync.js";
 import { communityIdentityPublicKey } from "./identity.js";
 import { removeFileRetryingWhileBusy } from "../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import { getCommunitiesRegistry } from "../communities-registry.js";
 import { findCommunitiesEntry } from "../../../../community/communities-entry-util.js";
 
 export async function movePostUpdatesFolderToNewAddress(community: LocalCommunity, oldAddress: string, newAddress: string) {
-    const log = community._log;
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
-    try {
-        await kuboRpc._client.files.mv(`/${oldAddress}`, `/${newAddress}`); // Could throw
-    } catch (e) {
-        if (e instanceof Error && e.message !== "file does not exist") {
-            log.error("_movePostUpdatesFolderToNewAddress: Failed to move directory of post updates in MFS", community.address, e);
-            throw e; // A critical error
-        }
-    }
+    await getCommunityIpfsBackend(community).moveCommunityTree({ community, oldAddress, newAddress });
 }
 
 export async function parseRolesToEdit(
