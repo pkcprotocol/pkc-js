@@ -1,6 +1,7 @@
 import { beforeAll, afterAll } from "vitest";
 import path from "path";
 import PKC from "../../dist/node/index.js";
+import { create as createKuboRpcClient } from "@pkcprotocol/kubo-rpc-client";
 import { createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../helpers/conditional-tests.js";
 import { MockHttpRouter } from "../../dist/node/runtime/node/test/mock-http-router.js";
@@ -177,12 +178,14 @@ describeSkipIfRpc(`Testing HTTP router settings`, async () => {
     });
 
     it(`pkc.destroy() leaves the kubo node's Routing config pointing at the http router`, async () => {
-        const kuboRpcClient = pkc.clients.kuboRpcClients[kuboNodeForHttpRouter]._client;
         await pkc.destroy();
+        // destroy() closed pkc's own client, so read the config through a new one
+        const kuboRpcClient = createKuboRpcClient({ url: kuboNodeForHttpRouter });
         const configValueRouters = (await kuboRpcClient.config.get("Routing.Routers")) as Record<
             string,
             { Parameters: { Endpoint: string } }
         >;
+        await kuboRpcClient.close();
         for (let i = 0; i < httpRouterUrls.length; i++)
             expect(configValueRouters[`HttpRouter${i + 1}`].Parameters.Endpoint).to.equal(httpRouterUrls[i]);
     });

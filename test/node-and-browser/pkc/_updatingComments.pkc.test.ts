@@ -8,7 +8,7 @@ import {
     publishVote,
     resolveWhenConditionIsTrue,
     addStringToIpfs,
-    createMockedCommunityIpns
+    publishCommunityRecordWithExtraProp
 } from "../../../dist/node/test/test-util.js";
 import { itSkipIfRpc } from "../../helpers/conditional-tests.js";
 import signers from "../../fixtures/signers.js";
@@ -308,9 +308,12 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
         );
 
         it(`doesn't resurrect _updatingComments after stop() when the community record is invalid`, async () => {
-            const { communityRecord, communityAddress: mockedCommunityAddress, ipnsObj } = await createMockedCommunityIpns({});
+            // createMockedCommunityIpns destroys its PKC, whose Kubo client then can't publish the second record
+            const { communityRecord, ipnsObj } = await publishCommunityRecordWithExtraProp();
+            const mockedCommunityAddress = ipnsObj.signer.address;
             const invalidCommunityRecord = { ...communityRecord, updatedAt: communityRecord.updatedAt + 9999 };
             await ipnsObj.publishToIpns(JSON.stringify(invalidCommunityRecord));
+            await ipnsObj.pkc.destroy();
 
             const postToPublish = await pkc.createComment({
                 signer: await pkc.createSigner(),
