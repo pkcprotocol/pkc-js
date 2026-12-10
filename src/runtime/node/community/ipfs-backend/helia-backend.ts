@@ -11,6 +11,7 @@ import type { Logger } from "@pkcprotocol/pkc-logger";
 import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
 import { HttpRouterProvider } from "../../http-router-provider/index.js";
+import { hostIpnsRecordKey } from "../../helia-host/host-storage.js";
 import type { LocalCommunity } from "../local-community.js";
 import { readStoredIpnsSequence } from "../local-community/ipns-publishing.js";
 import { MFS_SHARD_SPLIT_THRESHOLD_BYTES, bucketOfPath, buildPostUpdateFiles } from "../local-community/post-updates-bucket.js";
@@ -31,7 +32,6 @@ import type { CommunityIpfsBackend } from "./types.js";
 // deleted outright (removeBlocks), as the purge promises.
 
 const TREE_KEY_PREFIX = "/pkc/post-updates-tree/";
-const IPNS_KEY_PREFIX = "/pkc/ipns-record/";
 const LAST_FULL_REPROVIDE_KEY = new Key("/pkc/last-full-reprovide-at");
 // Kubo's reprovide interval (Provide.DHT.Interval) and first-run delay, which the routers' 24h record lifetime needs
 const FULL_REPROVIDE_INTERVAL_MS = 22 * 60 * 60 * 1000;
@@ -215,7 +215,7 @@ function parsePostUpdatesPath(community: LocalCommunity, mfsPath: string): { buc
 
 // ---- IPNS ----
 
-const ipnsDatastoreKey = (ipnsName: string) => new Key(IPNS_KEY_PREFIX + ipnsName);
+const ipnsDatastoreKey = hostIpnsRecordKey;
 
 function routingKeyOf(ipnsName: string): Uint8Array {
     return multihashToIPNSRoutingKey(peerIdFromString(ipnsName).toMultihash());
@@ -346,9 +346,12 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
             ? unmarshalIPNSRecord(client._host.storage.datastore.get(datastoreKey)).sequence
             : undefined;
         const sequence = [stored, held].reduce<bigint>((max, value) => (value !== undefined && value > max ? value : max), -1n) + 1n;
-        const record = await createIPNSRecord(privateKey, path, sequence, IPNS_RECORD_LIFETIME_MS, { ttlNs: parseTtlNs(ttl) });
+        // An /ipfs/ path, as Kubo's name.publish makes of a cid: given a bare cid, the ipns library turns it into a CIDv1
+        // path, and readers would see another updateCid than the one the community published
+        const value = path.startsWith("/") ? path : `/ipfs/${path}`;
+        const record = await createIPNSRecord(privateKey, value, sequence, IPNS_RECORD_LIFETIME_MS, { ttlNs: parseTtlNs(ttl) });
         await storeAndServeIpnsRecord({ community, ipnsName, marshaledRecord: marshalIPNSRecord(record) });
-        return { name: ipnsName, value: path };
+        return { name: ipnsName, value };
     },
 
     async getIpnsRecord({ community, ipnsName }): Promise<IPNSRecord> {

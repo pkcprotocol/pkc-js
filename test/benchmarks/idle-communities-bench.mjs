@@ -88,6 +88,12 @@
 //   BENCH_MAX_COST_RATIO (unset)  largest count's cost per community / smallest count's. Above 1 means a community
 //                            costs more the more of them there are, which is how every problem of #576 looked
 //   BENCH_MAX_CPU_PCT_PER_COMMUNITY (unset)  the largest count's cost per community, in % of one core
+//   BENCH_HOST (unset)       kubo or helia: the Helia-vs-Kubo comparison of issue #708. Both announce providers to the
+//                            same local MockHttpRouter that verifies records as pkc-http-router does, and the report
+//                            adds the provider requests it accepted and refused. kubo: the bench's Kubo with its
+//                            Routing set to that router, as setupKuboHttpRouters would. helia: no Kubo at all, the
+//                            communities hosted on the PKC's own libp2p-js node; kubo* figures are then 0. Unset:
+//                            the bench as before (Kubo, no routers)
 // All results are also written to .tmp/idle-communities-bench/report-<mode>.json.
 import { spawn, execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
@@ -103,6 +109,7 @@ import Database from "better-sqlite3";
 import PKC from "../../dist/node/index.js";
 import { createAnchorIpnsRecord, createSigner } from "../../dist/node/signer/index.js";
 import { KeyvBetterSqlite3 } from "../../dist/node/runtime/node/community/keyv-better-sqlite3.js";
+import { MockHttpRouter } from "../../dist/node/runtime/node/test/mock-http-router.js";
 
 const [mode, ...counts] = process.argv.slice(2);
 const targets = counts.map(Number);
@@ -128,6 +135,9 @@ const heapSnapshot = process.env.BENCH_HEAP_SNAPSHOT === "1";
 const kuboPprof = process.env.BENCH_KUBO_PPROF === "1";
 const kuboRoutingType = process.env.BENCH_KUBO_ROUTING_TYPE || "dht";
 const dbClose = process.env.BENCH_DB_CLOSE === "1";
+const benchHost = process.env.BENCH_HOST;
+if (benchHost !== undefined && !["kubo", "helia"].includes(benchHost)) throw new Error("BENCH_HOST is kubo or helia");
+const onHelia = benchHost === "helia";
 const progressEvery = envNumber("BENCH_PROGRESS_EVERY", 500);
 const REPUBLISH_RULE_S = 900; // MAX_SECONDS_BETWEEN_COMMUNITY_RECORDS
 const maxCostRatio = process.env.BENCH_MAX_COST_RATIO ? envNumber("BENCH_MAX_COST_RATIO", 0) : undefined;
@@ -135,49 +145,79 @@ const maxCpuPctPerCommunity = process.env.BENCH_MAX_CPU_PCT_PER_COMMUNITY ? envN
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const outDir = path.join(repoRoot, ".tmp", "idle-communities-bench");
-const runDir = path.join(outDir, `run-${mode}`);
+const runDir = path.join(outDir, `run-${mode}${benchHost ? `-${benchHost}` : ""}`);
 rmSync(runDir, { recursive: true, force: true });
 const kuboDir = path.join(runDir, "kubo");
 mkdirSync(kuboDir, { recursive: true });
 
+// issue #708: one verifying router both hosts announce to
+const router = benchHost ? new MockHttpRouter({ verifySignatures: true }) : undefined;
+if (router) await router.start();
+
 const ipfs = kuboBinaryPath();
 const kuboEnv = { ...process.env, IPFS_PATH: kuboDir, IPFS_TELEMETRY: "off" };
-execFileSync(ipfs, ["init"], { env: kuboEnv, stdio: "pipe" });
-const kuboConfigPath = path.join(kuboDir, "config");
-const kuboConfig = JSON.parse(readFileSync(kuboConfigPath, "utf8"));
-kuboConfig.Addresses = {
-    ...kuboConfig.Addresses,
-    API: `/ip4/127.0.0.1/tcp/${apiPort}`,
-    Gateway: `/ip4/127.0.0.1/tcp/${gatewayPort}`,
-    Swarm: [`/ip4/127.0.0.1/tcp/${swarmPort}`]
-};
-kuboConfig.Bootstrap = [];
-kuboConfig.Routing = { Type: kuboRoutingType, AcceleratedDHTClient: false };
-kuboConfig.Discovery = { MDNS: { Enabled: false } };
-kuboConfig.AutoConf = { Enabled: false };
-kuboConfig.DNS = { ...(kuboConfig.DNS ?? {}), Resolvers: {} };
-kuboConfig.Ipns = { ...(kuboConfig.Ipns ?? {}), DelegatedPublishers: [] };
-writeFileSync(kuboConfigPath, JSON.stringify(kuboConfig, null, 2));
+if (!onHelia) execFileSync(ipfs, ["init"], { env: kuboEnv, stdio: "pipe" });
+let daemon = { pid: undefined, kill: () => {} };
+if (!onHelia) {
+    const kuboConfigPath = path.join(kuboDir, "config");
+    const kuboConfig = JSON.parse(readFileSync(kuboConfigPath, "utf8"));
+    kuboConfig.Addresses = {
+        ...kuboConfig.Addresses,
+        API: `/ip4/127.0.0.1/tcp/${apiPort}`,
+        Gateway: `/ip4/127.0.0.1/tcp/${gatewayPort}`,
+        Swarm: [`/ip4/127.0.0.1/tcp/${swarmPort}`]
+    };
+    kuboConfig.Bootstrap = [];
+    kuboConfig.Routing = router
+        ? {
+              // What setupKuboHttpRouters sets, written before the daemon starts instead of applied with a restart
+              Type: "custom",
+              AcceleratedDHTClient: false,
+              Methods: {
+                  "find-providers": { RouterName: "HttpRoutersParallel" },
+                  provide: { RouterName: "HttpRoutersParallel" },
+                  "find-peers": { RouterName: "HttpRouterNotSupported" },
+                  "get-ipns": { RouterName: "HttpRouterNotSupported" },
+                  "put-ipns": { RouterName: "HttpRouterNotSupported" }
+              },
+              Routers: {
+                  HttpRoutersParallel: {
+                      Type: "parallel",
+                      Parameters: { Routers: [{ RouterName: "HttpRouter1", IgnoreErrors: true, Timeout: "10s" }] }
+                  },
+                  HttpRouter1: { Type: "http", Parameters: { Endpoint: router.url } },
+                  HttpRouterNotSupported: { Type: "http", Parameters: { Endpoint: "http://kubohttprouternotsupported" } }
+              }
+          }
+        : { Type: kuboRoutingType, AcceleratedDHTClient: false };
+    if (router) kuboConfig.Provide = { ...(kuboConfig.Provide ?? {}), DHT: { ...(kuboConfig.Provide?.DHT ?? {}), SweepEnabled: false } };
+    kuboConfig.Discovery = { MDNS: { Enabled: false } };
+    kuboConfig.AutoConf = { Enabled: false };
+    kuboConfig.DNS = { ...(kuboConfig.DNS ?? {}), Resolvers: {} };
+    kuboConfig.Ipns = { ...(kuboConfig.Ipns ?? {}), DelegatedPublishers: [] };
+    writeFileSync(kuboConfigPath, JSON.stringify(kuboConfig, null, 2));
 
-const daemon = spawn(ipfs, ["daemon", "--enable-pubsub-experiment", "--enable-namesys-pubsub"], {
-    env: kuboEnv,
-    stdio: ["ignore", "pipe", "pipe"]
-});
-let daemonReady = false;
-let daemonExited = false;
-daemon.stdout.on("data", (chunk) => {
-    if (chunk.toString().includes("Daemon is ready")) daemonReady = true;
-});
-daemon.stderr.on("data", () => {});
-daemon.on("exit", () => (daemonExited = true));
-while (!daemonReady) {
-    if (daemonExited) throw new Error("The Kubo daemon exited before it was ready (are the BENCH_*_PORT ports free?)");
-    await delay(100);
+    daemon = spawn(ipfs, ["daemon", "--enable-pubsub-experiment", "--enable-namesys-pubsub"], {
+        env: kuboEnv,
+        stdio: ["ignore", "pipe", "pipe"]
+    });
+    let daemonReady = false;
+    let daemonExited = false;
+    daemon.stdout.on("data", (chunk) => {
+        if (chunk.toString().includes("Daemon is ready")) daemonReady = true;
+    });
+    daemon.stderr.on("data", () => {});
+    daemon.on("exit", () => (daemonExited = true));
+    while (!daemonReady) {
+        if (daemonExited) throw new Error("The Kubo daemon exited before it was ready (are the BENCH_*_PORT ports free?)");
+        await delay(100);
+    }
 }
 
 // RSS in MB and cumulative CPU seconds of another process. /proc gives clock-tick resolution on Linux; ps is the
 // portable fallback with one-second resolution.
 const processStats = (pid) => {
+    if (pid === undefined) return { rssMb: 0, cpuS: 0 }; // BENCH_HOST=helia: there is no Kubo
     try {
         const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -294,12 +334,25 @@ const memoryBreakdown = () => {
 
 const kuboUrl = `http://127.0.0.1:${apiPort}/api/v0`;
 const createPkc = async () => {
-    const created = await PKC({
-        kuboRpcClientsOptions: [kuboUrl],
-        pubsubKuboRpcClientsOptions: [kuboUrl],
-        dataPath: path.join(runDir, "pkc"),
-        httpRoutersOptions: []
-    });
+    const created = await PKC(
+        onHelia
+            ? {
+                  kuboRpcClientsOptions: [],
+                  pubsubKuboRpcClientsOptions: [],
+                  libp2pJsClientsOptions: [
+                      { key: "idle-communities-bench", libp2pOptions: { addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] } } }
+                  ],
+                  dataPath: path.join(runDir, "pkc"),
+                  httpRoutersOptions: [router.url]
+              }
+            : {
+                  kuboRpcClientsOptions: [kuboUrl],
+                  pubsubKuboRpcClientsOptions: [kuboUrl],
+                  dataPath: path.join(runDir, "pkc"),
+                  // The bench's Kubo has its routing set already (BENCH_HOST=kubo), so pkc-js leaves it alone
+                  httpRoutersOptions: []
+              }
+    );
     created.on("error", (error) => console.error("pkc error", error?.message));
     return created;
 };
@@ -540,6 +593,12 @@ const measure = async ({ count, seconds, profile, startS, republish, name = `${m
         republish,
         recordsRequested,
         recordsPublishedInWindow,
+        ...(benchHost
+            ? {
+                  host: benchHost,
+                  providerRequests: { accepted: router.acceptedProviderPublishCount, refused: router.rejectedProviderPublishCount }
+              }
+            : {}),
         windowS: round(elapsedS, 0),
         // other work on the machine shows here: the bench itself uses about nodeCpuPct + kuboCpuPct of one core
         loadAverage1m: round(os.loadavg()[0], 1),
@@ -754,5 +813,6 @@ try {
 } finally {
     await pkc.destroy().catch((error) => console.error("destroy", error?.message));
     daemon.kill("SIGTERM");
+    await router?.destroy().catch(() => undefined);
 }
 process.exit(exitCode);
