@@ -1,6 +1,6 @@
 {
     "name": "@pkcprotocol/pkc-js",
-    "version": "0.0.183",
+    "version": "0.0.184",
     "type": "module",
     "scripts": {
         "prebuild": "node config/generate-version.js",

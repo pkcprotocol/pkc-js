@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.184](https://github.com/pkcprotocol/pkc-js/compare/v0.0.183...v0.0.184) (2026-12-11)
+
+### Features
+
+* **kubo:** switch to @pkcprotocol/kubo-rpc-client and drop the global HTTP dispatcher ([#701](https://github.com/pkcprotocol/pkc-js/issues/701)) ([0324480](https://github.com/pkcprotocol/pkc-js/commit/0324480d8db692bae5ca3f618b4da29818617c60)), closes [#700](https://github.com/pkcprotocol/pkc-js/issues/700) [#679](https://github.com/pkcprotocol/pkc-js/issues/679), references [#670](https://github.com/pkcprotocol/pkc-js/issues/670) [#607](https://github.com/pkcprotocol/pkc-js/issues/607) [#584](https://github.com/pkcprotocol/pkc-js/issues/584) [#679](https://github.com/pkcprotocol/pkc-js/issues/679)
+
 ## [0.0.183](https://github.com/pkcprotocol/pkc-js/compare/v0.0.182...v0.0.183) (2026-12-11)
 
 ### ⚠ BREAKING CHANGES
