@@ -132,11 +132,18 @@ const GATEWAYS_THAT_SUPPORT_SUBDOMAIN_RESOLUTION: Record<string, boolean> = {}; 
 const MAX_CONCURRENT_AUTHOR_NAME_RESOLUTIONS = 100;
 
 // Whether a path resolve failed because a directory on the way was read and has no entry of that name. Kubo's RPC
-// reports it as an HTTP 500 whose message is `no link named "<name>" under <cid>`, with no code of its own, and helia's
-// unixfs throws DoesNotExistError. A directory that could not be loaded fails differently (a timeout, no providers)
+// reports it as an HTTP 500 whose message is `no link named "<name>" under <cid>`, with no code of its own. helia's
+// unixfs throws a NotFoundError `No link "<name>" found under <cid>` (DoesNotExistError in older versions). A
+// directory that could not be loaded fails differently (a timeout, no providers)
 function isIpfsPathNotInFolderError(error: unknown): boolean {
     if (!(error instanceof Error)) return false;
-    return error.name === "DoesNotExistError" || (error.name === "HTTPError" && /^no link named /.test(error.message));
+    return (
+        error.name === "DoesNotExistError" ||
+        // kubo
+        (error.name === "HTTPError" && /^no link named /.test(error.message)) ||
+        // @helia/unixfs (ipfs-unixfs-exporter): the folder was read and has no such entry (issue #712)
+        (error.name === "NotFoundError" && /^No link ".*" found under /.test(error.message))
+    );
 }
 
 // What one background author name resolve came to: a verdict was cached, it learned nothing because every
