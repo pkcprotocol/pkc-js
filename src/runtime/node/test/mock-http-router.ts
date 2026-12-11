@@ -121,6 +121,10 @@ export class MockHttpRouter {
     private _maxConcurrentProviderGetCount: number;
     private _verifySignatures: boolean;
     private _rejectedProviderPublishCount = 0;
+    // Counted apart from the request log, which keeps only the last 200 requests: under load the log holds
+    // nothing but provider lookups
+    private _providerPublishCount = 0;
+    private _providerGetCount = 0;
 
     constructor(options: MockHttpRouterOptions = {}) {
         this._hostname = options.hostname ?? "127.0.0.1";
@@ -203,7 +207,12 @@ export class MockHttpRouter {
 
     // Provider PUTs that were accepted
     get acceptedProviderPublishCount(): number {
-        return this._requests.filter((request) => request.method === "PUT").length - this._rejectedProviderPublishCount;
+        return this._providerPublishCount - this._rejectedProviderPublishCount;
+    }
+
+    // Provider lookups (GET /routing/v1/providers/<cid>) received
+    get providerGetCount(): number {
+        return this._providerGetCount;
     }
 
     // Lets the process exit while the router is still listening (a router shared by a whole test worker)
@@ -239,6 +248,7 @@ export class MockHttpRouter {
 
         const requestUrl = this._buildUrl(req);
         if (req.method === "PUT" && this._isProvidersPublishPath(requestUrl.pathname)) {
+            this._providerPublishCount++;
             if (this._verifySignatures) {
                 const refusal = await this._verifyProviderPublish(body.toString("utf8"));
                 if (refusal) {
@@ -252,6 +262,7 @@ export class MockHttpRouter {
             return;
         }
         if (req.method === "GET" && this._isProvidersGetPath(requestUrl.pathname)) {
+            this._providerGetCount++;
             await this._handleProviderGet(requestUrl, res, corsHeaders);
             return;
         }
