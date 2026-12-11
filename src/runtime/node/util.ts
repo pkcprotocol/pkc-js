@@ -61,8 +61,10 @@ const THUMBNAIL_IMAGE_MAX_BYTES = 2_000_000;
 const THUMBNAIL_URL_MAX_LENGTH = 2000;
 const THUMBNAIL_MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const isPositiveDimension = (value: number | undefined): value is number =>
-    typeof value === "number" && Number.isFinite(value) && value > 0;
+const THUMBNAIL_MAX_DIMENSION = 100_000;
+// Whole pixels in a sane range, so absurd sizes from og tags or an image probe never reach a published comment
+const isSaneDimension = (value: number | undefined): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= THUMBNAIL_MAX_DIMENSION;
 
 let pinnedThumbnailFetch: typeof globalThis.fetch | undefined;
 
@@ -166,13 +168,12 @@ async function _getThumbnailPropsOfLink(
         validateUrl(thumbnailOg.thumbnailUrl);
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
-        if (!isPositiveDimension(thumbnailWidth) || !isPositiveDimension(thumbnailHeight)) {
+        if (!isSaneDimension(thumbnailWidth) || !isSaneDimension(thumbnailHeight)) {
             const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl, timeoutMs);
             thumbnailWidth = probedDimensions?.width;
             thumbnailHeight = probedDimensions?.height;
         }
-        if (!isPositiveDimension(thumbnailWidth) || !isPositiveDimension(thumbnailHeight))
-            return { thumbnailUrl: thumbnailOg.thumbnailUrl };
+        if (!isSaneDimension(thumbnailWidth) || !isSaneDimension(thumbnailHeight)) return { thumbnailUrl: thumbnailOg.thumbnailUrl };
         return { thumbnailUrl: thumbnailOg.thumbnailUrl, thumbnailUrlHeight: thumbnailHeight, thumbnailUrlWidth: thumbnailWidth };
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK", {
