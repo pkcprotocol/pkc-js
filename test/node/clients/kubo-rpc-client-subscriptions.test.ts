@@ -120,6 +120,41 @@ describe("Kubo pubsub subscriptions through @pkcprotocol/kubo-rpc-client", () =>
         await expect.poll(() => received).to.deep.equal(["on the new subscription"]);
     });
 
+    // A subscription the node ended is recovered by unsubscribing and subscribing again. destroy() can start while that
+    // unsubscribe is still waiting: the client is closed by then, so subscribing again would fail and report an error
+    // on a destroyed PKC
+    it("does not subscribe again when destroy() starts while a lost subscription is being recovered", async () => {
+        const topic = "topic-recovering";
+        const kubo = await startKubo((response, index) => {
+            if (index === 0) setTimeout(() => response.end(), 100);
+        });
+        const pkc = await pkcWithPubsubProvider(kubo.url);
+        const errors: Error[] = [];
+        pkc.on("error", (error) => errors.push(error));
+        const unsubscribeBefore = pkc._clientsManager.pubsubUnsubscribeOnProvider.bind(pkc._clientsManager);
+        let unsubscribing!: () => void;
+        const unsubscribeStarted = new Promise<void>((resolve) => (unsubscribing = resolve));
+        let releaseUnsubscribe!: () => void;
+        const unsubscribeReleased = new Promise<void>((resolve) => (releaseUnsubscribe = resolve));
+        pkc._clientsManager.pubsubUnsubscribeOnProvider = async (...args) => {
+            unsubscribing();
+            await unsubscribeReleased;
+            return unsubscribeBefore(...args);
+        };
+
+        await pkc._clientsManager.pubsubSubscribeOnProvider(topic, () => {}, kubo.url);
+        await unsubscribeStarted;
+        const resubscribe = vi.spyOn(pkc._clientsManager, "pubsubSubscribeOnProvider");
+        const destroying = pkc.destroy();
+        releaseUnsubscribe();
+        await destroying;
+        // give a re-subscribe, if one was made, the time to fail
+        await new Promise((resolve) => setTimeout(resolve, 300));
+
+        expect(resubscribe, "the topic was subscribed again").not.toHaveBeenCalled();
+        expect(errors, "an error was reported on the destroyed PKC").to.deep.equal([]);
+    });
+
     // destroy() closes the client, which ends its subscriptions as lost. Unsubscribing first depends on pubsub/ls
     // answering, and when it does not, the subscriptions are still open when the client closes: teardown must not
     // count that as a failure of the provider, nor subscribe again

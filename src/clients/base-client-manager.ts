@@ -340,6 +340,8 @@ export class BaseClientsManager {
                         e
                     );
                 }
+                // destroy() may have started, and closed the client, while this waited
+                if (this._pkc.destroyed) return;
                 await this.pubsubSubscribeOnProvider(pubsubTopic, handler, kuboPubsubRpcUrlOrLibp2pJsKey);
             }
         });
