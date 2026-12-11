@@ -268,7 +268,11 @@ export async function createLibp2pJsClientOrUseExistingOne(
             hostStorage = await createHeliaHostStorage({ dataPath: pkcOptions.dataPath, key: pkcOptions.key, log });
             if (hostStorage) {
                 const storageToClose = hostStorage;
-                hostBlockstore = new TieredBlockstore({ owned: hostStorage.owned, cache: lruBlockstore });
+                hostBlockstore = new TieredBlockstore({
+                    owned: hostStorage.owned,
+                    cache: lruBlockstore,
+                    ownedIndex: hostStorage.datastore.ownedBlocks
+                });
                 closeBlockstore = async () => {
                     await closeReaderBlockstore();
                     await storageToClose.close();
