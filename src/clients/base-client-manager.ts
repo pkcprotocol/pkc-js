@@ -301,7 +301,22 @@ export class BaseClientsManager {
                         cause
                     })
                 ),
-            handler: async (err: Error) => {
+            // `fatal` is false when one message failed to parse: the subscription still works, so it is kept, or anyone on
+            // the topic could make it be torn down and subscribed again with a message of their choice (issue #679)
+            handler: async (err: Error, fatal?: boolean) => {
+                if (fatal === false) {
+                    log.error(
+                        "pubsubSubscribeOnProvider: a pubsub message failed to parse, keeping the subscription, topic",
+                        pubsubTopic,
+                        "provider url",
+                        kuboPubsubRpcUrlOrLibp2pJsKey,
+                        "error",
+                        err
+                    );
+                    return;
+                }
+                // destroy() closes the clients, which ends their subscriptions as lost: no provider failed
+                if (this._pkc.destroyed) return;
                 error = err;
                 log.error(
                     "pubsubSubscribeOnProvider: pubsub callback error, topic",
@@ -325,6 +340,8 @@ export class BaseClientsManager {
                         e
                     );
                 }
+                // destroy() may have started, and closed the client, while this waited
+                if (this._pkc.destroyed) return;
                 await this.pubsubSubscribeOnProvider(pubsubTopic, handler, kuboPubsubRpcUrlOrLibp2pJsKey);
             }
         });

@@ -15,7 +15,7 @@ import {
 } from "../../../../dist/node/test/test-util.js";
 import { itSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { messages } from "../../../../dist/node/errors.js";
-import { CID } from "kubo-rpc-client";
+import { CID } from "@pkcprotocol/kubo-rpc-client";
 
 import { sample, uniqueBy } from "remeda";
 import { findCommentInPageInstanceRecursively } from "../../../../dist/node/pages/util.js";

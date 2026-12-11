@@ -422,7 +422,8 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                 _clientOptions: clientOptions,
                 peers: kuboRpcClient.swarm.peers,
                 url: clientOptions.url!.toString(),
-                destroy: async () => {}
+                // each client sends through connections of its own, which would stay open after destroy()
+                destroy: async () => kuboRpcClient.close()
             };
         }
     }
@@ -443,7 +444,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                     return peers;
                 },
                 url: clientOptions.url!.toString(),
-                destroy: async () => {}
+                destroy: async () => kuboRpcClient.close()
             };
         }
     }

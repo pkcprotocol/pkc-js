@@ -13,8 +13,6 @@ import { STORAGE_KEYS } from "../../constants.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
 import os from "os";
 import type { OpenGraphScraperOptions } from "open-graph-scraper/types";
-import { Agent as HttpAgent } from "http";
-import { Agent as HttpsAgent } from "https";
 // kubo-rpc-client (~371 modules) is dynamic-imported inside createKuboRpcClient (below) so it stays
 // off the eager import path; only a PKC that actually constructs a kubo client pays for it.
 import type { Logger } from "@pkcprotocol/pkc-logger";
@@ -34,7 +32,7 @@ import { DbHandler } from "./community/db-handler.js";
 import { getCommunitiesRegistry, markCommunityDbAsBeingWritten } from "./community/communities-registry.js";
 import type { CommunitiesEntryLookup } from "../../community/communities-entry-util.js";
 import Database from "better-sqlite3";
-import { registerKuboRpcOrigin, watchPubsubSubscriptionRouting } from "./polyfill.js";
+import { registerKuboRpcOrigin } from "./polyfill.js";
 import { CommentIpfsSchema, CommentUpdateSchema } from "../../publications/comment/schema.js";
 import type { PageIpfs } from "../../pages/types.js";
 import { MAX_FILE_SIZE_BYTES_FOR_COMMENT_UPDATE } from "../../constants.js";
@@ -544,34 +542,22 @@ export async function createKuboRpcClient(
     log: Logger
 ): Promise<KuboRpcClient["_client"]> {
     log.trace("createKuboRpcClient: Creating a new kubo client on node with options", kuboRpcClientOptions);
-    const { create: CreateKuboRpcClient } = await import("kubo-rpc-client");
-    const isHttpsAgent =
-        (typeof kuboRpcClientOptions.url === "string" && kuboRpcClientOptions.url.startsWith("https")) ||
-        kuboRpcClientOptions?.protocol === "https" ||
-        (kuboRpcClientOptions.url instanceof URL && kuboRpcClientOptions?.url?.protocol === "https:") ||
-        kuboRpcClientOptions.url?.toString()?.includes("https");
-    const Agent = isHttpsAgent ? HttpsAgent : HttpAgent;
+    const { create: CreateKuboRpcClient } = await import("@pkcprotocol/kubo-rpc-client");
 
     const onehourMs = 1000 * 60 * 60;
 
+    // The client sends its requests through a dispatcher of its own: no body timeout, each pubsub subscription on a
+    // connection of its own over HTTP/1.1, and over HTTP/2 when the node talks it (it asks once, h2c for http:), where
+    // subscriptions share connections up to the node's stream limit (issues #607, #670). `timeout` bounds a request
+    // until its response has been read, and a streamed one (a subscription, cat) only until its headers arrive
     const kuboRpcClient = CreateKuboRpcClient({
         ...kuboRpcClientOptions,
-        agent: kuboRpcClientOptions.agent || new Agent({ keepAlive: true, maxSockets: Infinity, timeout: onehourMs }),
         timeout: onehourMs
     });
 
-    // Its subscriptions get a connection of their own, see polyfill.ts
+    // A connection failure of its requests is marked as this Kubo node's, see polyfill.ts (issue #584)
     const endpoint = kuboRpcClient.getEndpointConfig();
-    const kuboRpcOrigin = `${endpoint.protocol}//${endpoint.host}${endpoint.port ? `:${endpoint.port}` : ""}`;
-    registerKuboRpcOrigin(kuboRpcOrigin);
-    const routing = watchPubsubSubscriptionRouting(kuboRpcOrigin, log);
-    const subscribe = kuboRpcClient.pubsub.subscribe;
-    kuboRpcClient.pubsub.subscribe = async (...args) => {
-        const reportIfNotRouted = routing.beforeSubscribe();
-        const subscribed = await subscribe(...args);
-        reportIfNotRouted();
-        return subscribed;
-    };
+    registerKuboRpcOrigin(`${endpoint.protocol}//${endpoint.host}${endpoint.port ? `:${endpoint.port}` : ""}`);
 
     return kuboRpcClient;
 }

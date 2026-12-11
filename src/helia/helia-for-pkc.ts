@@ -23,7 +23,7 @@ import { NotFoundError, type AbortOptions, type Connection } from "@libp2p/inter
 import { unixfs } from "@helia/unixfs";
 import { fetch as libp2pFetch } from "@libp2p/fetch";
 import { pubSubIPNSRouting as createIpnsPubusubRouter } from "@helia/ipns";
-import type { AddResult, NameResolveOptions as KuboNameResolveOptions } from "kubo-rpc-client";
+import type { AddResult, NameResolveOptions as KuboNameResolveOptions } from "@pkcprotocol/kubo-rpc-client";
 import type { IpfsHttpClientPubsubMessage, ParsedPKCOptions } from "../types.js";
 
 import { EventEmitter } from "events";

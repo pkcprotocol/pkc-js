@@ -20,7 +20,7 @@ import type {
     FilesStatOptions,
     FilesStatResult,
     RoutingProvideOptions
-} from "kubo-rpc-client";
+} from "@pkcprotocol/kubo-rpc-client";
 import type {
     DecryptedChallengeRequestMessageType,
     DecryptedChallengeRequestMessageTypeWithCommunityAuthor,

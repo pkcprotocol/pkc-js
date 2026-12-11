@@ -98,7 +98,7 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import v8 from "node:v8";
-import { path as kuboBinaryPath } from "kubo";
+import { path as kuboBinaryPath } from "@pkcprotocol/kubo";
 import Database from "better-sqlite3";
 import PKC from "../../dist/node/index.js";
 import { createAnchorIpnsRecord, createSigner } from "../../dist/node/signer/index.js";

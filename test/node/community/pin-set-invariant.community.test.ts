@@ -581,10 +581,12 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         const client = kuboClientOf(pkc);
         const publishBefore = client.name.publish;
         let appliedButErrored: string | undefined;
+        let updatedAtBeforeError: number | undefined;
         client.name.publish = (async (...args: Parameters<KuboClient["name"]["publish"]>) => {
             const result = await publishBefore(...args);
             if (appliedButErrored === undefined) {
                 appliedButErrored = String(args[0]).replace(/^\/ipfs\//, "");
+                updatedAtBeforeError = community.updatedAt;
                 throw Error("pin-set invariant test: kubo applied the publish and answered with an error");
             }
             return result;
@@ -594,11 +596,11 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             const vote = await publishVote({ commentCid: post.cid!, communityAddress: community.address, vote: 1, pkc });
             await vote.stop();
             await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
-            // the next cycle, which publishes a newer record
-            const updatedAtBefore = community.updatedAt!;
+            // the next cycle, which publishes a newer record. It can be done before the vote's stop() returns on a slow
+            // runner, and nothing publishes after it, so it is compared with the record of before the error
             await resolveWhenConditionIsTrue({
                 toUpdate: community,
-                predicate: async () => community.updatedAt! > updatedAtBefore && community.updateCid !== appliedButErrored
+                predicate: async () => community.updatedAt! > updatedAtBeforeError! && community.updateCid !== appliedButErrored
             });
         } finally {
             client.name.publish = publishBefore;

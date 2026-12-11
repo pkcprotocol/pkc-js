@@ -1,6 +1,6 @@
 // A request to a Kubo RPC node of this process that failed at the connection: it could not connect, the connection
-// broke, or Kubo did not answer in time (issue #584). The HTTP dispatcher (polyfill.ts) marks such an error with the Kubo
-// node's origin when it sees it. The mark is how a caller knows the failure was Kubo's and not that of another request
+// broke, or Kubo did not answer in time (issue #584). polyfill.ts marks such an error with the Kubo node's origin when
+// undici reports it. The mark is how a caller knows the failure was Kubo's and not that of another request
 // that fails the same way, a name resolver or a thumbnail fetch: the error message and code are the same for all of them.
 //
 // Dependency-free, so both polyfill.ts and the code that reads the mark can import it.

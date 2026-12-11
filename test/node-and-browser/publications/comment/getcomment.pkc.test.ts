@@ -8,7 +8,7 @@ import {
 import { itSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import { describe, it, beforeAll, afterAll, vi, expect } from "vitest";
-import { CID } from "kubo-rpc-client";
+import { CID } from "@pkcprotocol/kubo-rpc-client";
 import validCommentFixture from "../../../fixtures/signatures/comment/commentUpdate/valid_comment_ipfs.json" with { type: "json" };
 import validCommentAuthorNameDomainFixture from "../../../fixtures/signatures/comment/valid_comment_author_name_as_domain.json" with { type: "json" };
 import { messages } from "../../../../dist/node/errors.js";
