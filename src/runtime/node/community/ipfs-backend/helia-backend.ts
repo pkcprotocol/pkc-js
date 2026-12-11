@@ -127,6 +127,41 @@ async function provide({ community, cids, wait }: { community: LocalCommunity; c
 
 // Every block the node owns, every 22h like Kubo's reprovider, the first time a minute after start unless the last
 // full reprovide (kept in the datastore) is recent
+// Announces every block the node owns, and remembers when (exported for the benchmarks)
+export async function reprovideOwnedBlocks({ community }: { community: LocalCommunity }) {
+    const { client, state } = nodeStateOf(community);
+    return reprovideOwnedBlocksOfNode({ client, state });
+}
+
+// How many owned blocks one step of a full reprovide reads from the index and announces before it yields to the event
+// loop: ten requests of 100 per router, so a publish cycle running meanwhile waits at most one step
+const FULL_REPROVIDE_STEP = 1000;
+
+async function reprovideOwnedBlocksOfNode({ client, state }: { client: Libp2pJsClient & { _host: Libp2pJsClientHost }; state: NodeState }) {
+    const startedAt = performance.now();
+    let cids = 0;
+    let requests = 0;
+    let failures = 0;
+    // From the index of owned blocks, a page at a time: listing the blockstore itself would read every block back
+    for (const page of client._host.storage.datastore.ownedBlocks.pages(FULL_REPROVIDE_STEP)) {
+        // Announced by multihash, as Kubo's reprovider does (CIDv1 raw); routers match a cid of any codec to it
+        const result = await state.provider.provide(page.map((multihash) => CID.createV1(raw.code, Digest.decode(multihash)).toString()));
+        cids += page.length;
+        requests += result.requests;
+        failures += result.failures.length;
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    client._host.storage.datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
+    return { cids, requests, failures, ms: Math.round(performance.now() - startedAt) };
+}
+
+// When the next full reprovide is due. A node that never did one counts from its first start: every block was announced
+// when it was added, so it needs one only once the routers' 24h records of those announcements run out. Never sooner
+// than FIRST_FULL_REPROVIDE_DELAY_MS after a start, so starting does not compete with it.
+export function fullReprovideDueInMs({ lastFullReprovideAt, now }: { lastFullReprovideAt: number; now: number }): number {
+    return Math.max(FIRST_FULL_REPROVIDE_DELAY_MS, lastFullReprovideAt + FULL_REPROVIDE_INTERVAL_MS - now);
+}
+
 function scheduleFullReprovide({
     client,
     state,
@@ -137,17 +172,14 @@ function scheduleFullReprovide({
     log: Logger;
 }) {
     const datastore = client._host.storage.datastore;
-    const lastAt = datastore.has(LAST_FULL_REPROVIDE_KEY) ? Number(new TextDecoder().decode(datastore.get(LAST_FULL_REPROVIDE_KEY))) : 0;
-    const dueInMs = Math.max(FIRST_FULL_REPROVIDE_DELAY_MS, lastAt + FULL_REPROVIDE_INTERVAL_MS - Date.now());
+    // First start: recorded as if it had just reprovided (see fullReprovideDueInMs)
+    if (!datastore.has(LAST_FULL_REPROVIDE_KEY)) datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
+    const lastFullReprovideAt = Number(new TextDecoder().decode(datastore.get(LAST_FULL_REPROVIDE_KEY)));
+    const dueInMs = fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
     state.reprovideTimer = setTimeout(async () => {
         try {
-            const cids: string[] = [];
-            // Announced by multihash, as Kubo's reprovider does (CIDv1 raw); routers match a cid of any codec to it
-            for await (const { cid } of client._host.blockstore.owned.getAll())
-                cids.push(CID.createV1(raw.code, Digest.decode(cid.multihash.bytes)).toString());
-            const result = await state.provider.provide(cids);
-            datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
-            log(`Reprovided ${cids.length} owned blocks to the routers, ${result.failures.length} requests failed`);
+            const result = await reprovideOwnedBlocksOfNode({ client, state });
+            log(`Reprovided ${result.cids} owned blocks to the routers in ${result.ms} ms, ${result.failures} requests failed`);
         } catch (e) {
             log.error("Failed to reprovide the owned blocks", e);
         }

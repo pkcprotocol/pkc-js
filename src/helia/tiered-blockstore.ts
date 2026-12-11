@@ -18,9 +18,21 @@ export class TieredBlockstore {
         putMany?: unknown;
     };
 
-    constructor({ owned, cache }: { owned: ChildBlockstore; cache: ChildBlockstore }) {
+    // Told of every block that enters or leaves the owned tier (the host keeps an index of them, see OwnedBlockIndex)
+    private readonly ownedIndex: { add(multihash: Uint8Array): void; delete(multihash: Uint8Array): void } | undefined;
+
+    constructor({
+        owned,
+        cache,
+        ownedIndex
+    }: {
+        owned: ChildBlockstore;
+        cache: ChildBlockstore;
+        ownedIndex?: { add(multihash: Uint8Array): void; delete(multihash: Uint8Array): void };
+    }) {
         this.owned = owned;
         this.cache = cache;
+        this.ownedIndex = ownedIndex;
     }
 
     async has(cid: BlockstoreCid, options?: AbortOptions): Promise<boolean> {
@@ -38,6 +50,7 @@ export class TieredBlockstore {
     // The host's writes: what its communities publish
     async putOwned(cid: BlockstoreCid, bytes: Uint8Array, options?: AbortOptions) {
         await this.owned.put(cid, bytes, options);
+        this.ownedIndex?.add(cid.multihash.bytes);
         return cid;
     }
 
@@ -64,7 +77,10 @@ export class TieredBlockstore {
     }
 
     async delete(cid: BlockstoreCid, options?: AbortOptions): Promise<void> {
-        if (await this.owned.has(cid, options)) await this.owned.delete(cid, options);
+        if (await this.owned.has(cid, options)) {
+            await this.owned.delete(cid, options);
+            this.ownedIndex?.delete(cid.multihash.bytes);
+        }
         if (await this.cache.has(cid, options)) await this.cache.delete(cid, options);
     }
 
