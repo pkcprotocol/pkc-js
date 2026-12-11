@@ -1,4 +1,5 @@
 import net, { type AddressInfo } from "node:net";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import type { PinnedFetchOptions } from "linkpeek/node";
@@ -231,19 +232,24 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
             expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
         });
 
-        it("probes dimensions when og:image:width is 0 instead of returning a zero width", async () => {
-            const { community, emit } = createFakeCommunity();
+        for (const [label, path] of [
+            ["is 0", "/page-with-zero-width"],
+            ["is above 100,000", "/page-with-huge-width"]
+        ]) {
+            it(`probes dimensions when og:image:width ${label} instead of returning it`, async () => {
+                const { community, emit } = createFakeCommunity();
 
-            const props = await getThumbnailPropsOfLink("http://thumbnail-zero-width-test.example/page-with-zero-width", community);
+                const props = await getThumbnailPropsOfLink(`http://thumbnail-zero-width-test.example${path}`, community);
 
-            expect(emit).not.toHaveBeenCalled();
-            expect(servers.originRequestUrls()).to.deep.equal(["/page-with-zero-width", "/image.png"]);
-            expect(props).to.deep.equal({
-                thumbnailUrl: `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`,
-                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
-                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+                expect(emit).not.toHaveBeenCalled();
+                expect(servers.originRequestUrls()).to.deep.equal([path, "/image.png"]);
+                expect(props).to.deep.equal({
+                    thumbnailUrl: `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`,
+                    thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                    thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+                });
             });
-        });
+        }
 
         for (const [label, rawResponse] of [
             ["an out-of-range HTTP status code (999)", "HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n"],
@@ -277,5 +283,119 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
                 }
             });
         }
+    });
+
+    // A server can send its body in 1-byte chunks (Transfer-Encoding: chunked). Each case must finish well within the
+    // timeout, without blocking the event loop (the node keeps handling pubsub and RPC) and without using hundreds of MB
+    describe("a body sent in 1-byte chunks", () => {
+        const ONE_BYTE_HOST = "thumbnail-one-byte-chunks-test.example";
+        let rawServer: net.Server;
+        let rawPort: number;
+        const bodies: Record<string, { headers: string; body: string }> = {
+            "/whitespace": { headers: "", body: " ".repeat(100_000) },
+            "/large-page": {
+                headers: "Content-Type: text/html\r\n",
+                body: `<html><head><title>Large</title></head><body>${"a".repeat(2_000_000)}`
+            },
+            "/page-with-one-byte-image": {
+                headers: "Content-Type: text/html\r\n",
+                body: `<html><head><meta property="og:image" content="http://${ONE_BYTE_HOST}:PORT/image.jpg"></head></html>`
+            },
+            // A JPEG start followed by fill bytes: probe-image-size keeps reading to the 2 MB cap
+            "/image.jpg": { headers: "Content-Type: image/jpeg\r\n", body: `\xff\xd8${"\xff".repeat(2_000_000)}` }
+        };
+
+        beforeAll(async () => {
+            rawServer = net.createServer((socket) => {
+                socket.on("error", () => {});
+                socket.once("data", (request) => {
+                    const path = request.toString("latin1").split(" ")[1];
+                    const { headers, body } = bodies[path];
+                    socket.write(`HTTP/1.1 200 OK\r\n${headers}Transfer-Encoding: chunked\r\n\r\n`);
+                    const content = body.replace("PORT", String(rawPort));
+                    let sent = 0;
+                    const pump = () => {
+                        while (sent < content.length) {
+                            const piece = content.slice(sent, sent + 10_000);
+                            sent += piece.length;
+                            const framed = Array.from(piece, (character) => `1\r\n${character}\r\n`).join("");
+                            if (!socket.write(Buffer.from(framed, "latin1"))) return void socket.once("drain", pump);
+                        }
+                        socket.end("0\r\n\r\n");
+                    };
+                    pump();
+                });
+            });
+            await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", resolve));
+            rawPort = (rawServer.address() as AddressInfo).port;
+        });
+
+        afterAll(async () => {
+            await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+        });
+
+        const measure = async <T>(run: () => Promise<T>) => {
+            const delay = monitorEventLoopDelay({ resolution: 10 });
+            delay.enable();
+            const rssBefore = process.memoryUsage.rss();
+            let peakRss = rssBefore;
+            const sampler = setInterval(() => (peakRss = Math.max(peakRss, process.memoryUsage.rss())), 5);
+            const started = performance.now();
+            try {
+                const result = await run();
+                return {
+                    result,
+                    elapsedMs: performance.now() - started,
+                    longestStallMs: delay.max / 1e6,
+                    rssGrowthMb: (peakRss - rssBefore) / 1e6
+                };
+            } finally {
+                clearInterval(sampler);
+                delay.disable();
+            }
+        };
+
+        it("decides a whitespace body without Content-Type is not a page", { timeout: 30_000 }, async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const { result, elapsedMs, longestStallMs, rssGrowthMb } = await measure(() =>
+                getThumbnailPropsOfLink(`http://${ONE_BYTE_HOST}:${rawPort}/whitespace`, community)
+            );
+
+            expect(result).to.equal(undefined);
+            expect(emit).not.toHaveBeenCalled();
+            expect(elapsedMs).to.be.lessThan(5_000);
+            expect(longestStallMs).to.be.lessThan(500);
+            expect(rssGrowthMb).to.be.lessThan(300);
+        });
+
+        it("reads a 2 MB page", { timeout: 30_000 }, async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const { result, elapsedMs, longestStallMs, rssGrowthMb } = await measure(() =>
+                getThumbnailPropsOfLink(`http://${ONE_BYTE_HOST}:${rawPort}/large-page`, community)
+            );
+
+            expect(result).to.equal(undefined);
+            expect(emit).not.toHaveBeenCalled();
+            expect(elapsedMs).to.be.lessThan(5_000);
+            expect(longestStallMs).to.be.lessThan(500);
+            expect(rssGrowthMb).to.be.lessThan(300);
+        });
+
+        it("gives up on an image without readable dimensions in its first 2 MB", { timeout: 30_000 }, async () => {
+            const { community, emit } = createFakeCommunity();
+
+            const { result, elapsedMs, longestStallMs, rssGrowthMb } = await measure(() =>
+                getThumbnailPropsOfLink(`http://${ONE_BYTE_HOST}:${rawPort}/page-with-one-byte-image`, community)
+            );
+
+            expect(result).to.equal(undefined);
+            expect(emit).toHaveBeenCalledOnce();
+            expect(emit.mock.calls[0][1].code).to.equal("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK");
+            expect(elapsedMs).to.be.lessThan(5_000);
+            expect(longestStallMs).to.be.lessThan(500);
+            expect(rssGrowthMb).to.be.lessThan(300);
+        });
     });
 });

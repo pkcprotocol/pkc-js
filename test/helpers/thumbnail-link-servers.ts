@@ -232,11 +232,11 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
                 sendHtml(pageWithDimensions(`http://127.0.0.1:${originPort}/image.png`));
             else if (req.url === "/page-with-long-og-image")
                 sendHtml(pageWithDimensions(`https://a${".".repeat(2500)}b.example/image.png`));
-            else if (req.url === "/page-with-zero-width")
+            else if (req.url === "/page-with-zero-width" || req.url === "/page-with-huge-width")
                 sendHtml(
                     `<!doctype html><html><head><title>Linked page</title>
 <meta property="og:image" content="http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png">
-<meta property="og:image:width" content="0">
+<meta property="og:image:width" content="${req.url === "/page-with-zero-width" ? "0" : "999999999"}">
 <meta property="og:image:height" content="630">
 </head><body><p>hello</p></body></html>`
                 );
