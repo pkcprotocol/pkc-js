@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.0.183](https://github.com/pkcprotocol/pkc-js/compare/v0.0.182...v0.0.183) (2026-12-11)
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** pkc-js now requires Node ^22.23.5, ^24.22.3 or >=26.13.1 (engines.node, up
+  from ">=22.19.0"). Upgrade Node before upgrading pkc-js; projects with engine-strict set
+  will refuse to install it on other Node versions.
+
+### Build
+
+* **deps:** require Node 22.23.5 and update the release and commit tooling ([#705](https://github.com/pkcprotocol/pkc-js/issues/705)) ([fe2b0a0](https://github.com/pkcprotocol/pkc-js/commit/fe2b0a0d17c1917177f5073592c8b1766be89591)), closes [#704](https://github.com/pkcprotocol/pkc-js/issues/704)
+
 ## [0.0.182](https://github.com/pkcprotocol/pkc-js/compare/v0.0.181...v0.0.182) (2026-12-10)
 
 ### Bug Fixes
