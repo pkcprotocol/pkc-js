@@ -1,6 +1,9 @@
 import http from "node:http";
 import { URL } from "node:url";
 import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { bases } from "multiformats/basics";
+import { peerIdFromString } from "@libp2p/peer-id";
 
 // From https://specs.ipfs.tech/routing/http-routing-v1
 
@@ -54,7 +57,44 @@ export type MockHttpRouterOptions = {
     faultMode?: MockHttpRouterFaultMode;
     // HTTP status code used when faultMode === "errorStatus" (default 500).
     errorStatusCode?: number;
+    // Verify provider PUTs as pkc-http-router does (IPIP-0526): each record's Signature over sha256 of its raw
+    // Payload bytes with the key in Payload.ID, and Payload.Timestamp at most 24h old and 1h ahead. One bad record
+    // rejects the whole request with 403.
+    verifySignatures?: boolean;
 };
+
+const MAX_PROVIDER_TIMESTAMP_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_PROVIDER_TIMESTAMP_SKEW_MS = 60 * 60 * 1000;
+const multibaseDecoders = new Map<string, { decode: (text: string) => Uint8Array }>(
+    Object.values(bases).map((base) => [base.prefix as string, base])
+);
+
+// The raw text of every `"Payload": {...}` object in a JSON body, in order: a verifier checks the bytes that were
+// sent, never a re-serialization of them.
+export function extractRawProviderPayloads(body: string): string[] {
+    const payloads: string[] = [];
+    const marker = /"Payload"\s*:\s*\{/g;
+    let match: RegExpExecArray | null;
+    while ((match = marker.exec(body))) {
+        const start = match.index + match[0].length - 1;
+        let depth = 0;
+        let inString = false;
+        for (let i = start; i < body.length; i++) {
+            const char = body[i];
+            if (inString) {
+                if (char === "\\") i++;
+                else if (char === '"') inString = false;
+            } else if (char === '"') inString = true;
+            else if (char === "{") depth++;
+            else if (char === "}" && --depth === 0) {
+                payloads.push(body.slice(start, i + 1));
+                marker.lastIndex = i + 1;
+                break;
+            }
+        }
+    }
+    return payloads;
+}
 
 const PROVIDERS_PUBLISH_PATH = "/routing/v1/providers";
 const PROVIDERS_GET_PREFIX = "/routing/v1/providers/";
@@ -79,6 +119,12 @@ export class MockHttpRouter {
     // queue is (or is not) the bottleneck.
     private _inFlightProviderGetCount: number;
     private _maxConcurrentProviderGetCount: number;
+    private _verifySignatures: boolean;
+    private _rejectedProviderPublishCount = 0;
+    // Counted apart from the request log, which keeps only the last 200 requests: under load the log holds
+    // nothing but provider lookups
+    private _providerPublishCount = 0;
+    private _providerGetCount = 0;
 
     constructor(options: MockHttpRouterOptions = {}) {
         this._hostname = options.hostname ?? "127.0.0.1";
@@ -91,6 +137,7 @@ export class MockHttpRouter {
         this._abortedProviderGetCount = 0;
         this._inFlightProviderGetCount = 0;
         this._maxConcurrentProviderGetCount = 0;
+        this._verifySignatures = options.verifySignatures ?? false;
         this._server = http.createServer((req, res) => {
             this._handleRequest(req, res).catch((error) => {
                 if (!res.headersSent) {
@@ -153,6 +200,26 @@ export class MockHttpRouter {
         this._baseUrl = undefined;
     }
 
+    // Provider PUTs refused by signature or timestamp verification (verifySignatures)
+    get rejectedProviderPublishCount(): number {
+        return this._rejectedProviderPublishCount;
+    }
+
+    // Provider PUTs that were accepted
+    get acceptedProviderPublishCount(): number {
+        return this._providerPublishCount - this._rejectedProviderPublishCount;
+    }
+
+    // Provider lookups (GET /routing/v1/providers/<cid>) received
+    get providerGetCount(): number {
+        return this._providerGetCount;
+    }
+
+    // Lets the process exit while the router is still listening (a router shared by a whole test worker)
+    unref(): void {
+        this._server.unref();
+    }
+
     clearRequests(): void {
         this._requests = [];
     }
@@ -181,10 +248,21 @@ export class MockHttpRouter {
 
         const requestUrl = this._buildUrl(req);
         if (req.method === "PUT" && this._isProvidersPublishPath(requestUrl.pathname)) {
+            this._providerPublishCount++;
+            if (this._verifySignatures) {
+                const refusal = await this._verifyProviderPublish(body.toString("utf8"));
+                if (refusal) {
+                    this._rejectedProviderPublishCount++;
+                    res.writeHead(403, { ...corsHeaders, "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ error: refusal }));
+                    return;
+                }
+            }
             this._handleProviderPublish(body, res, corsHeaders);
             return;
         }
         if (req.method === "GET" && this._isProvidersGetPath(requestUrl.pathname)) {
+            this._providerGetCount++;
             await this._handleProviderGet(requestUrl, res, corsHeaders);
             return;
         }
@@ -231,6 +309,34 @@ export class MockHttpRouter {
 
     private _isProvidersGetPath(pathname: string) {
         return pathname.startsWith(PROVIDERS_GET_PREFIX) && pathname.length > PROVIDERS_GET_PREFIX.length;
+    }
+
+    // Why the request is refused, or undefined when every record in it verifies
+    private async _verifyProviderPublish(body: string): Promise<string | undefined> {
+        let parsed: { Providers?: { Signature?: unknown; Payload?: { ID?: unknown; Timestamp?: unknown } }[] };
+        try {
+            parsed = JSON.parse(body);
+        } catch {
+            return "invalid_json";
+        }
+        const providers = parsed.Providers ?? [];
+        const rawPayloads = extractRawProviderPayloads(body);
+        if (rawPayloads.length !== providers.length) return "payload_count_mismatch";
+        for (const [index, provider] of providers.entries()) {
+            const { Signature: signature, Payload: payload } = provider;
+            if (typeof signature !== "string" || signature.length < 2) return "missing_signature";
+            if (typeof payload?.ID !== "string") return "missing_id";
+            if (typeof payload.Timestamp !== "number") return "missing_timestamp";
+            const ageMs = Date.now() - payload.Timestamp;
+            if (ageMs > MAX_PROVIDER_TIMESTAMP_AGE_MS || ageMs < -MAX_PROVIDER_TIMESTAMP_SKEW_MS) return "timestamp_out_of_range";
+            const decoder = multibaseDecoders.get(signature[0]);
+            if (!decoder) return "unknown_multibase";
+            const publicKey = peerIdFromString(payload.ID).publicKey;
+            if (!publicKey) return "peer_id_has_no_public_key";
+            const digest = (await sha256.digest(new TextEncoder().encode(rawPayloads[index]))).digest;
+            if (!(await publicKey.verify(digest, decoder.decode(signature)))) return "invalid_signature";
+        }
+        return undefined;
     }
 
     private _handleProviderPublish(bodyBuffer: Buffer, res: http.ServerResponse, corsHeaders: Record<string, string>) {

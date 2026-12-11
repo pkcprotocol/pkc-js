@@ -15,12 +15,14 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     // Only a community that actually runs the exchange requires a pubsub provider; a node hosting
     // read-only communities alone may have none configured (issue #229), and then there is nothing
     // subscribed to drop either. An enabled community with no provider still throws, as it must.
-    const pubsubClient = topic
-        ? community._clientsManager.getDefaultKuboPubsubClient()
-        : community._clientsManager.getDefaultKuboPubsubClientIfAny();
-    if (!pubsubClient) return;
+    const kuboPubsubClient = community._clientsManager.getDefaultKuboPubsubClientIfAny();
+    // A community hosted on the PKC's libp2p-js node uses that node's gossipsub (issue #708)
+    const libp2pJsClient = kuboPubsubClient ? undefined : Object.values(community._pkc.clients.libp2pJsClients)[0];
+    if (topic && !kuboPubsubClient && !libp2pJsClient) community._clientsManager.getDefaultKuboPubsubClient(); // throws: no provider
+    const pubsubLister = kuboPubsubClient?._client ?? libp2pJsClient?.heliaWithKuboRpcClientFunctions;
+    if (!pubsubLister) return;
     const subscribedTopics = await listSubscribedPubsubTopicsShared({
-        client: pubsubClient._client,
+        client: pubsubLister,
         maxAgeMs: community._pkc.publishInterval * SHARED_TOPIC_LIST_MAX_AGE_AS_FRACTION_OF_PUBLISH_INTERVAL
     });
     // Whatever we joined last, which is the only way to know a topic is ours: the kubo node is shared
@@ -53,7 +55,8 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     if (!subscribedTopics.has(topic)) {
         await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
         await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
-        community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", pubsubClient.url);
+        if (kuboPubsubClient) community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", kuboPubsubClient.url);
+        else if (libp2pJsClient) community._clientsManager.updateLibp2pJsClientState("waiting-challenge-requests", libp2pJsClient.key);
         log(`_listenToIncomingRequests: Waiting for publications on pubsub topic (${topic})`);
     }
     community._subscribedChallengePubsubTopic = topic;
