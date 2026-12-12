@@ -3,17 +3,9 @@ import type { Logger } from "@pkcprotocol/pkc-logger";
 import * as cborg from "cborg";
 import { sha256 } from "js-sha256";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
-import {
-    calculateIpfsCidV0,
-    getIpnsRecordInLocalKuboNode,
-    removeBlocksFromKuboNode,
-    retryKuboIpfsAddAndProvide,
-    statMfsPathSafely,
-    timestamp
-} from "../../../../util.js";
+import { calculateIpfsCidV0, statMfsPathSafely, timestamp } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import env from "../../../../version.js";
-import { PKCError } from "../../../../pkc-error.js";
-import { kuboRpcOriginOfConnectionFailure } from "../../kubo-rpc-connection-failure.js";
 import { STORAGE_KEYS } from "../../../../constants.js";
 import { calculateExpectedSignatureSize } from "../../util.js";
 import { isAbsentPathError, markPostsMissingFromBucketForRewrite } from "./post-updates-bucket.js";
@@ -33,13 +25,7 @@ import {
     updateCommentsThatNeedToBeUpdated,
     writePostUpdatesToMfs
 } from "./comment-updates.js";
-import {
-    cleanUpIpfsRepoIfDue,
-    purgeDisapprovedCommentsOlderThan,
-    rmUnneededMfsPaths,
-    unpinPinsLeftUnreferenced,
-    unpinStaleCids
-} from "./cleanup.js";
+import { purgeDisapprovedCommentsOlderThan, unpinPinsLeftUnreferenced, unpinStaleCids } from "./cleanup.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
@@ -201,19 +187,10 @@ async function calculateNextCommunityRecord(
     const newPostUpdates = await community._calculateNewPostUpdates();
     const newModQueue = await community._pageGenerator.generateModQueuePages();
 
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
-
     const statsContent = deterministicStringify(stats);
     community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(statsContent)]);
     const statsCid = (
-        await retryKuboIpfsAddAndProvide({
-            ipfsClient: kuboRpcClient._client,
-            log,
-            content: statsContent,
-            addOptions: { pin: true },
-            provideOptions: { recursive: true },
-            provideInBackground: true
-        })
+        await getCommunityIpfsBackend(community).addContent({ community, log, content: statsContent, pin: true, provide: "background" })
     ).path;
 
     const currentTimestamp = timestamp();
@@ -358,17 +335,16 @@ async function publishCommunityRecordToIpns(
     cycleStartedAtMs: number
 ): Promise<void> {
     const { log, newIpns, newModQueue, editIdsToIncludeInNextUpdate } = build;
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
+    const backend = getCommunityIpfsBackend(community);
 
     const contentToPublish = deterministicStringify(newCommunityRecord);
     community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(contentToPublish)]);
-    const file = await retryKuboIpfsAddAndProvide({
-        ipfsClient: kuboRpcClient._client,
+    const file = await backend.addContent({
+        community,
         log,
         content: contentToPublish, // you need to do deterministic here or otherwise cids in commentUpdate.replies won't match up correctly
-        addOptions: { pin: true },
-        provideOptions: { recursive: true },
-        provideInBackground: false
+        pin: true,
+        provide: "await"
     });
     // No size check here: the record's size is its UTF-8 bytes, checked before the add by
     // _validateCommunitySizeSchemaAndSignatureBeforePublishing. `file.size` is the UnixFS DAG size, which is larger
@@ -386,9 +362,9 @@ async function publishCommunityRecordToIpns(
         ...(newCommunityRecord.statsCid ? [newCommunityRecord.statsCid] : []),
         ...Object.values(build.newPostsAllPageCids ?? {}).flat()
     ];
-    let publishRes: Awaited<ReturnType<typeof publishIpnsRecordContinuingStoredSequence>>;
+    let publishRes: Awaited<ReturnType<typeof backend.publishIpnsRecord>>;
     try {
-        publishRes = await publishIpnsRecordContinuingStoredSequence({ community, kuboRpcClient, path: file.path, ttl });
+        publishRes = await backend.publishIpnsRecord({ community, path: file.path, ttl });
     } catch (e) {
         // Kubo can apply a publish and still answer with an error (its routing put failing after it stored the record,
         // or the answer not arriving), and readers resolving the name are then pointed at this record. Its pins wait
@@ -406,7 +382,7 @@ async function publishCommunityRecordToIpns(
     // failure in that window leaves these pins without a record of them instead, as before this table (issue #671).
     community._dbHandler.forgetPinsNowReferenced(cidsOfTheNewRecord);
 
-    community._clientsManager.updateKuboRpcState("stopped", kuboRpcClient.url);
+    backend.setClientState({ community, state: "stopped" });
     addOldPageCidsToCidsToUnpin(community, community.raw.communityIpfs?.modQueue, newIpns.modQueue).catch((err) =>
         log.error(
             "_resolveIpnsAndLogIfPotentialProblematicSequence: Failed to add old page cids of community.modQueue to _cidsToUnpin",
@@ -437,12 +413,7 @@ async function publishCommunityRecordToIpns(
         // that record is stored: the database would keep naming the record just superseded and unpinned, and the
         // pins of the published one would be named by nothing (issue #671). The blocks stay queued for the next cycle.
         try {
-            const removedBlocks = await removeBlocksFromKuboNode({
-                ipfsClient: community._clientsManager.getDefaultKuboRpcClient()._client,
-                log,
-                cids: community._blocksToRm,
-                options: { force: true }
-            });
+            const removedBlocks = await backend.removeBlocks({ community, log, cids: community._blocksToRm });
             log("_resolveIpnsAndLogIfPotentialProblematicSequence: Removed blocks", removedBlocks, "from kubo node");
             community._blocksToRm = community._blocksToRm.filter((blockCid) => !removedBlocks.includes(blockCid));
         } catch (e) {
@@ -489,7 +460,7 @@ async function publishCommunityRecordToIpns(
     // The update trigger was consumed at the start of this cycle in updateCommunityIpnsIfNeeded, so a
     // write that landed during the publish keeps it set for the next cycle.
     try {
-        const ipnsRecord = await getIpnsRecordInLocalKuboNode(kuboRpcClient, community.signer.address);
+        const ipnsRecord = await backend.getIpnsRecord({ community, ipnsName: community.signer.address });
 
         await community._dbHandler.keyvSet(STORAGE_KEYS[STORAGE_KEYS.LAST_IPNS_RECORD], cborg.encode(ipnsRecord));
     } catch (e) {
@@ -612,7 +583,7 @@ function reportCycleIfSlow({
 export async function syncIpnsWithDb(community: LocalCommunity) {
     const log = community._log;
 
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
+    const backend = getCommunityIpfsBackend(community);
     const cycleStartedAtMs = performance.now();
     const phasesMs: Record<string, number> = {};
     const timed = async <T>(phase: string, run: () => Promise<T>): Promise<T> => {
@@ -629,7 +600,7 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         await timed("providePubsubTopicRoutingCids", () => providePubsubTopicRoutingCidsIfNeeded(community));
         await timed("adjustPostUpdatesBuckets", () => adjustPostUpdatesBucketsIfNeeded(community));
         community._setStartedStateWithEmission("publishing-ipns");
-        community._clientsManager.updateKuboRpcState("publishing-ipns", kuboRpc.url);
+        backend.setClientState({ community, state: "publishing-ipns" });
         await timed("purgeDisapprovedComments", () => purgeDisapprovedCommentsOlderThan(community));
         // Before any CommentUpdate or page is generated, so a package replaced in the registry applies to this cycle
         await timed("syncWithRegistries", () => syncWithRegistries(community));
@@ -639,30 +610,21 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         // writePostUpdatesToMfs drains the queue only on cycles that write a post, so drain it on
         // every cycle. A failure throws before the update trigger is consumed, so the next pass
         // retries (issue #420).
-        if (community._mfsPathsToRemove.size > 0) await timed("rmUnneededMfsPaths", () => rmUnneededMfsPaths(community));
+        if (community._mfsPathsToRemove.size > 0) await timed("rmUnneededMfsPaths", () => backend.removeQueuedTreePaths({ community }));
         requireCommunityUpdateIfModQueueChanged(community);
         await timed("updateCommunityIpns", () => updateCommunityIpnsIfNeeded(community, cidsUpdatedInThisCycle));
-        await timed("cleanUpIpfsRepo", () => cleanUpIpfsRepoIfDue(community));
+        await timed("cleanUpIpfsRepo", () => backend.cleanUpRepoIfDue({ community }));
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
     } catch (caught) {
         reportCycleIfSlow({ community, cycleMs: performance.now() - cycleStartedAtMs, phasesMs, log });
-        // A request to Kubo that failed at the connection is a blip the next cycle tries again, not a failure of the
-        // community: the error says so, and whoever follows the community keeps following it (issue #584)
-        const kuboRpcOrigin = kuboRpcOriginOfConnectionFailure(caught);
-        const e =
-            kuboRpcOrigin === undefined
-                ? caught
-                : new PKCError("ERR_KUBO_RPC_CONNECTION_FAILED", {
-                      retriableError: true,
-                      kuboRpcUrl: kuboRpc.url,
-                      kuboRpcOrigin,
-                      error: caught
-                  });
+        // A failure to reach the node is a blip the next cycle tries again, not a failure of the community (issue #584)
+        const retriableError = backend.asRetriableConnectionError({ community, error: caught });
+        const e = retriableError ?? caught;
         //@ts-expect-error
         e.details = { ...e.details, communityAddress: community.address };
         const errorTyped = <Error>e;
-        community._setStartedStateWithEmission(kuboRpcOrigin === undefined ? "failed" : "waiting-retry");
-        community._clientsManager.updateKuboRpcState("stopped", kuboRpc.url);
+        community._setStartedStateWithEmission(retriableError === undefined ? "failed" : "waiting-retry");
+        backend.setClientState({ community, state: "stopped" });
 
         log.error(
             `sync: Failed to sync community`,

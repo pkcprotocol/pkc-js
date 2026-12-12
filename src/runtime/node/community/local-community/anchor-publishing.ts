@@ -1,7 +1,7 @@
 import { peerIdFromString } from "@libp2p/peer-id";
 import { STORAGE_KEYS } from "../../../../constants.js";
 import { PKCError } from "../../../../pkc-error.js";
-import { getIpnsRecordInLocalKuboNode } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import type { LocalCommunity } from "../local-community.js";
 import type { AnchorPublishPreparation, PublishedAnchorRecord } from "../../../../community/types.js";
 
@@ -39,10 +39,9 @@ export function getHighestAcceptedAnchorSequence(community: LocalCommunity): big
 // routers merely failed us — the caller must never turn that ambiguity into a sequence of 0.
 async function lookupAnchorRecordOnNetwork(community: LocalCommunity, anchorName: string) {
     const log = community._log;
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
     try {
         return await Promise.race([
-            getIpnsRecordInLocalKuboNode(kuboRpcClient, anchorName),
+            getCommunityIpfsBackend(community).getIpnsRecord({ community, ipnsName: anchorName }),
             new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), ANCHOR_LOOKUP_TIMEOUT_MS))
         ]);
     } catch (e) {
@@ -91,15 +90,10 @@ export async function prepareAnchorPublish(community: LocalCommunity): Promise<A
     };
 }
 
-// Pushes an already-signed record out through kubo. name.publish cannot do this: it signs with a key
-// from the node's keystore, and the whole point is that we do not have As. routing.put takes the bytes
-// as they are, forwards them to the delegated HTTP routers, and subscribes this node to the anchor's
-// ipns-over-pubsub topic so it serves the record to peers.
+// Pushes an already-signed record out as it is: the record is signed by the anchor key, which we do not have, so the
+// node only stores it, forwards it to the routers and serves it to peers.
 async function putAnchorRecordThroughKubo(community: LocalCommunity, anchorName: string, recordBytes: Uint8Array) {
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
-    // allowOffline so a node with no reachable router still stores and serves the record locally rather
-    // than failing the owner's publish outright.
-    for await (const _event of kuboRpcClient._client.routing.put(`/ipns/${anchorName}`, recordBytes, { allowOffline: true }));
+    await getCommunityIpfsBackend(community).putForeignIpnsRecord({ community, ipnsName: anchorName, recordBytes });
 }
 
 // Serializes publishes per community address, keyed by address rather than by instance because the same

@@ -2,7 +2,8 @@ import { clone, difference, keys, pick } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { default as lodashDeepMerge } from "lodash.merge";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
-import { calculateIpfsCidV0, getErrorCodeFromMessage, isStringDomain, retryKuboIpfsAddAndProvide, timestamp } from "../../../../util.js";
+import { calculateIpfsCidV0, getErrorCodeFromMessage, isStringDomain, timestamp } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import { PKCError } from "../../../../pkc-error.js";
 import {
     _validateSignatureOfPKCRecord,
@@ -576,17 +577,14 @@ export async function storeComment(
     // Strip runtime-only author fields (nameResolved, address, publicKey, etc.) before IPFS storage
     commentIpfs.author = cleanWireAuthor(commentIpfs.author);
 
-    const ipfsClient = community._clientsManager.getDefaultKuboRpcClient();
-
     const file = pendingApproval
         ? undefined
-        : await retryKuboIpfsAddAndProvide({
-              ipfsClient: ipfsClient._client,
+        : await getCommunityIpfsBackend(community).addContent({
+              community,
               log,
               content: deterministicStringify(commentIpfs),
-              addOptions: { pin: true },
-              provideOptions: { recursive: true },
-              provideInBackground: false
+              pin: true,
+              provide: "await"
           });
 
     const commentCid = file?.path || (await calculateIpfsCidV0(deterministicStringify(commentIpfs)));

@@ -19,8 +19,7 @@ import type {
 import type { LocalCommunity } from "../local-community.js";
 import { createCommunityAuthorMemo, type CalculatedCommentUpdate, type CommunityAuthorMemo } from "../db-handler.js";
 import type { CommentUpdateToWriteToDbAndPublishToIpfs } from "./defaults.js";
-import { rmUnneededMfsPaths } from "./cleanup.js";
-import { writePostUpdatesToBucket } from "./post-updates-bucket.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
 
@@ -320,8 +319,6 @@ export async function writePostUpdatesToMfs(
 ): Promise<number> {
     const log = community._log;
 
-    const postUpdatesDirectory = `/${community.address}`;
-
     // Drop post updates whose comment was purged after this sync cycle captured it. A concurrent
     // purge (storeCommentModeration) deletes the comment from the DB and removes its postUpdates MFS
     // entry; writing the captured update back here would resurrect the purged post in postUpdates, and
@@ -333,8 +330,8 @@ export async function writePostUpdatesToMfs(
             `_syncPostUpdatesFilesystemWithIpfs: Skipping ${purgedMidSyncCount} post CommentUpdate(s) for community ${community.address} whose comment was purged mid-sync`
         );
 
-    const kuboRpc = community._clientsManager.getDefaultKuboRpcClient();
-    await rmUnneededMfsPaths(community);
+    const backend = getCommunityIpfsBackend(community);
+    await backend.removeQueuedTreePaths({ community });
 
     const rowsByBucketPath = new Map<string, typeof liveCommentUpdates>();
     for (const row of liveCommentUpdates) {
@@ -353,7 +350,7 @@ export async function writePostUpdatesToMfs(
     community._mfsPathRemovalWatchers.add(mfsPathsRemovedDuringWrites);
     try {
         for (const [bucketPath, rows] of rowsByBucketPath)
-            await writePostUpdatesToBucket({
+            await backend.writePostUpdatesBucket({
                 community,
                 bucketPath,
                 posts: rows.map((row) => ({
@@ -395,10 +392,10 @@ export async function writePostUpdatesToMfs(
             `_syncPostUpdatesFilesystemWithIpfs: ${mfsPathsPurgedDuringWrites.length} post CommentUpdate(s) of community ${community.address} were purged during the MFS writes. Removing their MFS entries`
         );
         for (const mfsPath of mfsPathsPurgedDuringWrites) community._mfsPathsToRemove.add(mfsPath);
-        await rmUnneededMfsPaths(community);
+        await backend.removeQueuedTreePaths({ community });
     }
-    // Every swap has flushed already: this is for the folder's cid in the log line below
-    const postUpdatesDirectoryCid = liveCommentUpdates.length > 0 ? await kuboRpc._client.files.flush(postUpdatesDirectory) : undefined;
+    // For the tree's cid in the log line below
+    const postUpdatesDirectoryCid = liveCommentUpdates.length > 0 ? await backend.flushCommunityTree({ community }) : undefined;
 
     log(
         "_syncPostUpdatesFilesystemWithIpfs: Community",

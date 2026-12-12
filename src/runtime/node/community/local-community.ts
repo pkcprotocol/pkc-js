@@ -23,9 +23,9 @@ import {
     hideClassPrivateProps,
     ipnsNameToIpnsOverPubsubTopic,
     isStringDomain,
-    pubsubTopicToDhtKey,
-    retryKuboIpfsAddAndProvide
+    pubsubTopicToDhtKey
 } from "../../../util.js";
+import { getCommunityIpfsBackend } from "./ipfs-backend/index.js";
 import { communityIdentityPublicKey } from "./local-community/identity.js";
 import {
     prepareAnchorPublish as prepareAnchorPublishFreeFunction,
@@ -85,7 +85,6 @@ import { purgeDisapprovedCommentsOlderThan } from "./local-community/cleanup.js"
 import {
     addOldPageCidsToCidsToUnpin,
     calculateLatestUpdateTrigger,
-    calculateNewPostUpdates,
     shouldResolveDomainForVerification,
     updateCommunityIpnsIfNeeded
 } from "./local-community/ipns-publishing.js";
@@ -492,8 +491,6 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     }
 
     async _addCommentRowToIPFS(unpinnedCommentRow: CommentsTableRow, log: Logger) {
-        const ipfsClient = this._clientsManager.getDefaultKuboRpcClient();
-
         const finalCommentIpfsJson = deriveCommentIpfsFromCommentTableRow(unpinnedCommentRow);
         const commentIpfsContent = deterministicStringify(finalCommentIpfsJson);
         const contentHash: string = await calculateIpfsHash(commentIpfsContent);
@@ -501,13 +498,12 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
             throw Error("Unable to recreate the CommentIpfs. This is a critical error");
         }
 
-        const addRes = await retryKuboIpfsAddAndProvide({
-            ipfsClient: ipfsClient._client,
+        const addRes = await getCommunityIpfsBackend(this).addContent({
+            community: this,
             log,
             content: commentIpfsContent,
-            addOptions: { pin: true },
-            provideOptions: { recursive: true },
-            provideInBackground: false
+            pin: true,
+            provide: "await"
         });
         if (addRes.path !== unpinnedCommentRow.cid) throw Error("Unable to recreate the CommentIpfs. This is a critical error");
         log.trace(
@@ -678,7 +674,7 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // Production callers in ipns-publishing.ts/lifecycle.ts/editing.ts go through the
     // methods so the stubs intercept.
     async _calculateNewPostUpdates() {
-        return calculateNewPostUpdates(this);
+        return getCommunityIpfsBackend(this).calculatePostUpdates({ community: this });
     }
 
     _calculateLatestUpdateTrigger() {

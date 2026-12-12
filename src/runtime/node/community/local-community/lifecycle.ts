@@ -3,7 +3,8 @@ import type { Logger } from "@pkcprotocol/pkc-logger";
 import { LRUCache } from "../../../../lru-cache.js";
 import { PKCError } from "../../../../pkc-error.js";
 import env from "../../../../version.js";
-import { pubsubTopicToDhtKey, removeMfsFilesSafely, sleepUntilTimeoutOrAbort } from "../../../../util.js";
+import { pubsubTopicToDhtKey, sleepUntilTimeoutOrAbort } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import { iterateOverPageCidsToFindAllCids } from "../../../../pages/util.js";
 import { moveCommunityDbToDeletedDirectory, unregisterLocalCommunity } from "../../util.js";
 import { holdEventLoopWatch } from "../../event-loop-watch.js";
@@ -31,10 +32,8 @@ import {
     type ChallengeExchangeEndReason
 } from "./exchange-end.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
-import { reprovideOnAddressChangeIfDue } from "./reprovide-on-address-change.js";
 import { repinCommentUpdateIfNeeded, unpinCidsWithoutTheQueue, unpinStaleCids } from "./cleanup.js";
 import {
-    importCommunitySignerIntoIpfsIfNeeded,
     setChallengesToDefaultIfNotDefined,
     updateDbInternalState,
     updateInstancePropsWithStartedCommunityOrDb,
@@ -42,7 +41,6 @@ import {
 } from "./db-state.js";
 import { calculateLatestUpdateTrigger, msUntilLastPublishIsTooOld, syncIpnsWithDb } from "./ipns-publishing.js";
 import { getPersistedAnchorRecordBytes, reprovideAnchorRecordIfDue, reprovideAnchorRecordIfNeeded } from "./anchor-publishing.js";
-import { cancelKuboIpnsPubsubSubscriptions } from "../../../../clients/kubo-ipns-pubsub.js";
 import type { CommunityState, CommunityUpdatingState } from "../../../../community/types.js";
 import type { DecryptedChallengeAnswer } from "../../../../pubsub-messages/types.js";
 import type { RemoteCommunity } from "../../../../community/remote-community.js";
@@ -175,9 +173,9 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
                 // Re-announce browser-dialable (WSS/WebRTC) addresses to HTTP routers when they rotate, so browsers
                 // don't hit NoValidAddressesError against stale addresses. Throttled internally; runs inside the
                 // publish loop so it's torn down with the loop on stop(). Its own failures must not break publishing.
-                await reprovideOnAddressChangeIfDue(community).catch((e) =>
-                    log.error("_publishLoop: Failed to re-provide connection CIDs on address change", e)
-                );
+                await getCommunityIpfsBackend(community)
+                    .reprovideOnAddressChangeIfDue({ community })
+                    .catch((e) => log.error("_publishLoop: Failed to re-provide connection CIDs on address change", e));
                 // Keep the anchor -> minter binding alive: its routers expire it, and this node is the only
                 // party online that can put it (the owner holds As and is offline by design). Its failures
                 // must not break publishing either.
@@ -367,7 +365,7 @@ async function startCommunity({ community, giveUpKind }: { community: LocalCommu
             log: community._log
         });
         // Import community keys onto ipfs node
-        await importCommunitySignerIntoIpfsIfNeeded(community);
+        await getCommunityIpfsBackend(community).ensureSignerKey({ community });
         // Force-provides the never-changing pubsub-topic routing CIDs (the connection-critical CIDs the
         // address-change re-provide watches) with the node's current browser-dialable addresses on start.
         await providePubsubTopicRoutingCidsIfNeeded(community, true);
@@ -673,10 +671,9 @@ export async function stopWithinOperation(
 
 // The names this community publishes through kubo: its own, and its anchor's when it is delegated.
 async function cancelIpnsPubsubSubscriptionsOfCommunity(community: LocalCommunity) {
-    await cancelKuboIpnsPubsubSubscriptions({
-        kuboRpcClient: community._clientsManager.getDefaultKuboRpcClient(),
-        ipnsNames: [community.signer?.address, community.anchor?.publicKey],
-        log: community._log
+    await getCommunityIpfsBackend(community).cancelIpnsPubsubSubscriptions({
+        community,
+        ipnsNames: [community.signer?.address, community.anchor?.publicKey]
     });
 }
 
@@ -770,8 +767,6 @@ async function stopCommunity(community: LocalCommunity, exchangeEndReason: Chall
         } catch (e) {
             log.error(`stop: Failed to unlock start lock on community (${community.address})`, e);
         }
-        const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
-
         community._setStartedStateWithEmission("stopped");
         untrackStartedCommunity(community._pkc, community);
         processStartedCommunities.untrack(community);
@@ -779,7 +774,7 @@ async function stopCommunity(community: LocalCommunity, exchangeEndReason: Chall
         community._inFlightPublicationExchanges.clear();
         await community._dbHandler.rollbackAllTransactions();
         await community._updateStartedValue();
-        community._clientsManager.updateKuboRpcState("stopped", kuboRpcClient.url);
+        getCommunityIpfsBackend(community).setClientState({ community, state: "stopped" });
         community._clientsManager.updateKuboRpcPubsubStateIfProviderExists("stopped");
         if (community._dbHandler) community._dbHandler.destoryConnection();
         log(`stop: Stopped the running of local community (${community.address})`);
@@ -829,22 +824,14 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
 
     if (community.state === "updating" || community.state === "started") await stopWithinOperation(community);
 
-    const kuboClient = community._clientsManager.getDefaultKuboRpcClient();
-    if (!kuboClient) throw Error("Ipfs client is not defined");
-
-    if (typeof community.signer?.ipnsKeyName === "string")
-        // Key may not exist on ipfs node
-        try {
-            await kuboClient._client.key.rm(community.signer.ipnsKeyName);
-        } catch (e) {
-            log.error("delete: Failed to delete ipns key", community.signer.ipnsKeyName, e);
-        }
+    const backend = getCommunityIpfsBackend(community);
+    await backend.removeSignerKey({ community, log });
     // Also for a community that was not started here: the stop() above cancels only what this instance published, and
     // a resolve of the name since (a follower on this node) subscribes kubo to it again. key.rm does not unsubscribe.
     await cancelIpnsPubsubSubscriptionsOfCommunity(community);
 
     try {
-        await removeMfsFilesSafely({ kuboRpcClient: kuboClient, paths: ["/" + community.address], log });
+        await backend.removeCommunityTree({ community, log });
     } catch (e) {
         log.error("delete: Failed to delete community mfs folder", "/" + community.address, e);
     }
@@ -868,7 +855,9 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
         // refuses writes, and the walk does not need the database
         cidsOfTheRecord.push(...Object.values(lastPosts.pageCids ?? {}));
         try {
-            cidsOfTheRecord.push(...(await iterateOverPageCidsToFindAllCids({ pages: lastPosts, clientManager: community._clientsManager })));
+            cidsOfTheRecord.push(
+                ...(await iterateOverPageCidsToFindAllCids({ pages: lastPosts, clientManager: community._clientsManager }))
+            );
         } catch (e) {
             log.error("delete: Failed to walk the pages of community.posts to find the cids to unpin", e);
         }
