@@ -10,6 +10,7 @@ import {
     isIpns,
     isIpfsPath,
     isIpnsPath,
+    isNoFreeLocalPortError,
     isStringDomain,
     raceAgainstAbort,
     throwIfAbortSignalAborted
@@ -414,7 +415,14 @@ export class BaseClientsManager {
             }
         }
 
-        const combinedError = new PKCError("ERR_PUBSUB_FAILED_TO_SUBSCRIBE", { pubsubTopic, providerToError });
+        // a node out of local ports gets an error that says so, not a generic one with the cause nested in each provider's
+        // error (issue #670). Only when every provider failed that way: otherwise the ports are not the whole story.
+        const providerErrors = Object.values(providerToError);
+        const noFreeLocalPort = providerErrors.length > 0 && providerErrors.every((providerError) => isNoFreeLocalPortError(providerError));
+        const combinedError = new PKCError(noFreeLocalPort ? "ERR_PUBSUB_SUBSCRIBE_NO_FREE_LOCAL_PORT" : "ERR_PUBSUB_FAILED_TO_SUBSCRIBE", {
+            pubsubTopic,
+            providerToError
+        });
 
         this.emitError(combinedError);
         throw combinedError;
