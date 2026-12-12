@@ -439,6 +439,7 @@ export enum messages {
     ERR_PAGE_GENERATED_IS_OVER_EXPECTED_SIZE = "Page generated is over expected size. This is a critical error and a bug in pkc-js",
     // Pubsub errors
     ERR_PUBSUB_FAILED_TO_SUBSCRIBE = "Failed to subscribe on pubsub",
+    ERR_PUBSUB_SUBSCRIBE_NO_FREE_LOCAL_PORT = "Failed to subscribe on pubsub: the machine has no free local TCP port to connect to the pubsub provider. Over HTTP/1.1 each pubsub subscription holds a connection of its own, about 28,000 at most on Linux. Use a Kubo that speaks HTTP/2 on its RPC port, such as @pkcprotocol/kubo, or widen the local port range (net.ipv4.ip_local_port_range)",
     ERR_PUBSUB_FAILED_TO_UNSUBSCRIBE = "Failed to unsubscribe on pubsub",
     ERR_PUBSUB_FAILED_TO_PUBLISH = "Failed to publish on pubsub",
     ERR_PUBSUB_DID_NOT_RECEIVE_RESPONSE_AFTER_PUBLISHING_CHALLENGE_REQUEST = "Did not receive response to challenge request in the specified time",

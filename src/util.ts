@@ -1477,3 +1477,12 @@ export function hasTransientNetworkErrorCode(details: NetworkErrorDetails): bool
     if (details.code && TRANSIENT_NETWORK_ERROR_CODES.has(details.code)) return true;
     return details.causes?.some(hasTransientNetworkErrorCode) ?? false;
 }
+
+// True when `error`, or an error it was caused by, failed to connect because the machine had no free local TCP port
+// (EADDRNOTAVAIL). Over HTTP/1.1 every pubsub subscription holds a connection of its own to the one Kubo RPC address,
+// so a node runs out at about 28,000 of them on Linux (issue #670).
+export function isNoFreeLocalPortError(error: unknown): boolean {
+    const hasCode = (details: NetworkErrorDetails): boolean => details.code === "EADDRNOTAVAIL" || (details.causes?.some(hasCode) ?? false);
+    const details = extractNetworkErrorDetails(error);
+    return details !== undefined && hasCode(details);
+}
