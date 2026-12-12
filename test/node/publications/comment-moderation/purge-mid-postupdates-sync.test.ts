@@ -132,6 +132,8 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
         // Make the next sync cycle rewrite the post's CommentUpdate so the interceptor gets to hold
         // that exact write while the purge runs to completion
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+        // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+        community._communityUpdateTrigger = true;
 
         const raceDeadline = Date.now() + 60_000;
         while (!raceExercised) {

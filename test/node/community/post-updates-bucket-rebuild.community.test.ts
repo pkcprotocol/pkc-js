@@ -205,6 +205,8 @@ describeSkipIfRpc("postUpdates bucket built in node and swapped into MFS (issues
 
         // Make the next cycle rebuild the bucket for another post, with the purged one among the kept entries
         community._dbHandler.forceUpdateOnAllCommentsWithCid([posts[1].cid!]);
+        // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+        community._communityUpdateTrigger = true;
         const raceDeadline = Date.now() + 60_000;
         while (!raceExercised) {
             if (Date.now() > raceDeadline) throw Error("Timed out waiting for the sync loop to rebuild the bucket");

@@ -137,6 +137,9 @@ describeSkipIfRpc("community.postUpdates", async () => {
         const subPrivate = community as never as Record<string, number[]>;
         const currentBuckets = subPrivate._postUpdatesBuckets;
         subPrivate._postUpdatesBuckets = [43200, ...currentBuckets];
+        // No write changes the bucket list of a running community, so nothing has asked for a cycle: ask as a write
+        // does (issue #643)
+        (community as LocalCommunity)._communityUpdateTrigger = true;
         await resolveWhenConditionIsTrue({
             toUpdate: community,
             predicate: async () =>
