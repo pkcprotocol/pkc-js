@@ -4,15 +4,16 @@ import { default as nodeNativeFunctions } from "./native-functions.js";
 import type { KuboRpcClient, NativeFunctions } from "../../types.js";
 import path from "path";
 import assert from "assert";
-import scraper from "open-graph-scraper";
-import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
+import { Readable } from "node:stream";
+import { preview, validateUrl, type PreviewOptions } from "linkpeek";
+import { createPinnedFetch } from "linkpeek/node";
+import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { PKCError } from "../../pkc-error.js";
 import probe from "probe-image-size";
 import { PKC } from "../../pkc/pkc.js";
 import { STORAGE_KEYS } from "../../constants.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
 import os from "os";
-import type { OpenGraphScraperOptions } from "open-graph-scraper/types";
 // kubo-rpc-client (~371 modules) is dynamic-imported inside createKuboRpcClient (below) so it stays
 // off the eager import path; only a PKC that actually constructs a kubo client pays for it.
 import type { Logger } from "@pkcprotocol/pkc-logger";
@@ -54,58 +55,95 @@ export const getDefaultCommunityDbConfig = async (communityAddress: string, pkc:
     };
 };
 
-async function _getThumbnailUrlOfLink(url: string, agent?: { https: any; http: any }) {
+const THUMBNAIL_FETCH_TIMEOUT_MS = 10_000;
+const THUMBNAIL_PAGE_MAX_BYTES = 2_000_000;
+const THUMBNAIL_IMAGE_MAX_BYTES = 2_000_000;
+const THUMBNAIL_URL_MAX_LENGTH = 2000;
+const THUMBNAIL_MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const THUMBNAIL_MAX_DIMENSION = 100_000;
+// Whole pixels in a sane range, so absurd sizes from og tags or an image probe never reach a published comment
+const isSaneDimension = (value: number | undefined): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= THUMBNAIL_MAX_DIMENSION;
+
+let pinnedThumbnailFetch: typeof globalThis.fetch | undefined;
+
+// Links and images come from anonymous authors, so private and internal addresses are refused for them and for
+// every redirect. Without a proxy, each hop's DNS answer is checked and the connection goes to the checked address.
+// With fetchThumbnailUrlsProxyUrl set, the proxy resolves hostnames: IP literals are still refused, but a public
+// name that resolves to a private address is not.
+function createThumbnailFetch(proxyHttpUrl?: string): { fetch: typeof globalThis.fetch; close: () => Promise<void> } {
+    if (!proxyHttpUrl) {
+        pinnedThumbnailFetch ??= createPinnedFetch();
+        return { fetch: pinnedThumbnailFetch, close: async () => {} };
+    }
+    const dispatcher = new ProxyAgent(proxyHttpUrl);
+    const fetchThroughProxy = ((input: string | URL, init?: Parameters<typeof undiciFetch>[1]) =>
+        undiciFetch(input, { ...init, dispatcher })) as unknown as typeof globalThis.fetch;
+    return { fetch: fetchThroughProxy, close: () => dispatcher.destroy() };
+}
+
+async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.fetch, timeoutMs: number) {
     const imageExtensions = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
     const lowerCaseLink = url.toLowerCase();
     if (imageExtensions.some((ext) => lowerCaseLink.endsWith(ext))) {
         return { thumbnailUrl: url };
     }
 
-    const options: OpenGraphScraperOptions & { agent?: { https: any; http: any } } = {
-        url,
-        fetchOptions: {
-            // not sure which prop is used here, but let's use both
-            //@ts-expect-error
-            downloadLimit: 2000000,
-            size: 2000000
-        }
+    const options: PreviewOptions = {
+        maxBytes: THUMBNAIL_PAGE_MAX_BYTES,
+        timeout: timeoutMs,
+        maxRedirects: THUMBNAIL_MAX_REDIRECTS,
+        includeBodyContent: true,
+        fetch: fetchImpl
     };
+    const result = await preview(url, options);
 
-    if (agent) options["agent"] = agent;
-
-    const res = await scraper(options);
-
-    if (res.error) {
-        throw res;
-    }
-    if (!res?.result?.ogImage) return undefined;
+    if (result.statusCode >= 400) throw new Error(`The link answered with HTTP status ${result.statusCode}`);
+    if (!result.image) return undefined;
 
     return {
-        thumbnailUrl: res.result.ogImage[0].url,
-        thumbnailUrlWidth: Number(res.result.ogImage[0].width),
-        thumbnailUrlHeight: Number(res.result.ogImage[0].height)
+        thumbnailUrl: result.image,
+        thumbnailUrlWidth: result.imageWidth ?? undefined,
+        thumbnailUrlHeight: result.imageHeight ?? undefined
     };
 }
 
 // Should be moved to community.ts
+// timeoutMs is only passed by tests, so that a stalled host fails in less than THUMBNAIL_FETCH_TIMEOUT_MS
 export async function getThumbnailPropsOfLink(
     url: string,
     community: RemoteCommunity,
-    proxyHttpUrl?: string
+    proxyHttpUrl?: string,
+    { timeoutMs = THUMBNAIL_FETCH_TIMEOUT_MS }: { timeoutMs?: number } = {}
+): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
+    let thumbnailFetch: ReturnType<typeof createThumbnailFetch> | undefined;
+    try {
+        return await _getThumbnailPropsOfLink(url, community, proxyHttpUrl, timeoutMs, () => {
+            thumbnailFetch = createThumbnailFetch(proxyHttpUrl);
+            return thumbnailFetch.fetch;
+        });
+    } finally {
+        await thumbnailFetch?.close();
+    }
+}
+
+async function _getThumbnailPropsOfLink(
+    url: string,
+    community: RemoteCommunity,
+    proxyHttpUrl: string | undefined,
+    timeoutMs: number,
+    createFetch: () => typeof globalThis.fetch
 ): Promise<{ thumbnailUrl: string; thumbnailUrlWidth?: number; thumbnailUrlHeight?: number } | undefined> {
     const log = community._log;
 
-    const agent = proxyHttpUrl
-        ? {
-              http: new HttpProxyAgent({ proxy: proxyHttpUrl }),
-              https: new HttpsProxyAgent({ proxy: proxyHttpUrl })
-          }
-        : undefined;
-
+    let fetchImpl: typeof globalThis.fetch;
     let thumbnailOg: Awaited<ReturnType<typeof _getThumbnailUrlOfLink>>;
 
     try {
-        thumbnailOg = await _getThumbnailUrlOfLink(url, agent);
+        // Created here so that a malformed fetchThumbnailUrlsProxyUrl ends in the same error as a failed fetch
+        fetchImpl = createFetch();
+        thumbnailOg = await _getThumbnailUrlOfLink(url, fetchImpl, timeoutMs);
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_URL_OF_LINK", {
             error: e,
@@ -122,16 +160,20 @@ export async function getThumbnailPropsOfLink(
     if (!thumbnailOg) return undefined;
 
     try {
+        // Reject overly long URLs before validateUrl and before publishing them as thumbnailUrl
+        if (thumbnailOg.thumbnailUrl.length > THUMBNAIL_URL_MAX_LENGTH)
+            throw new Error(`The thumbnail URL is longer than ${THUMBNAIL_URL_MAX_LENGTH} characters`);
+        // Readers' clients load the published thumbnail, so it gets the same address check as the probe even when
+        // the page already gives the size and nothing here fetches it
+        validateUrl(thumbnailOg.thumbnailUrl);
         let thumbnailHeight = thumbnailOg.thumbnailUrlHeight;
         let thumbnailWidth = thumbnailOg.thumbnailUrlWidth;
-        if (typeof thumbnailHeight !== "number" || thumbnailHeight === 0 || isNaN(thumbnailHeight)) {
-            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, agent);
-            if (probedDimensions) {
-                thumbnailHeight = probedDimensions.height;
-                thumbnailWidth = probedDimensions.width;
-            }
+        if (!isSaneDimension(thumbnailWidth) || !isSaneDimension(thumbnailHeight)) {
+            const probedDimensions = await fetchDimensionsOfImage(thumbnailOg.thumbnailUrl, fetchImpl, timeoutMs);
+            thumbnailWidth = probedDimensions?.width;
+            thumbnailHeight = probedDimensions?.height;
         }
-        if (typeof thumbnailWidth !== "number" || typeof thumbnailHeight !== "number") return { thumbnailUrl: thumbnailOg.thumbnailUrl };
+        if (!isSaneDimension(thumbnailWidth) || !isSaneDimension(thumbnailHeight)) return { thumbnailUrl: thumbnailOg.thumbnailUrl };
         return { thumbnailUrl: thumbnailOg.thumbnailUrl, thumbnailUrlHeight: thumbnailHeight, thumbnailUrlWidth: thumbnailWidth };
     } catch (e) {
         const pkcError = new PKCError("ERR_FAILED_TO_FETCH_THUMBNAIL_DIMENSION_OF_LINK", {
@@ -148,9 +190,74 @@ export async function getThumbnailPropsOfLink(
     }
 }
 
-async function fetchDimensionsOfImage(imageUrl: string, agent?: any): Promise<{ width: number; height: number } | undefined> {
-    const result = await probe(imageUrl, { agent });
-    if (typeof result?.width === "number") return { width: result.width, height: result.height };
+// Reads the image through the same guarded fetch as the page: every hop is checked, at most
+// THUMBNAIL_IMAGE_MAX_BYTES are read, and probe-image-size stops as soon as it has the dimensions.
+async function fetchDimensionsOfImage(
+    imageUrl: string,
+    fetchImpl: typeof globalThis.fetch,
+    timeoutMs: number
+): Promise<{ width: number; height: number } | undefined> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`Fetching the image took longer than ${timeoutMs} ms`)), timeoutMs);
+    try {
+        let url = imageUrl;
+        for (let redirects = 0; ; redirects++) {
+            validateUrl(url);
+            const response = await fetchImpl(url, {
+                redirect: "manual",
+                signal: controller.signal,
+                // The same User-Agent linkpeek sends for the page; some image hosts refuse requests without one
+                headers: { "user-agent": "Twitterbot/1.0" }
+            });
+            if (REDIRECT_STATUSES.has(response.status)) {
+                await response.body?.cancel();
+                const location = response.headers.get("location");
+                if (!location) throw new Error(`The image answered with HTTP status ${response.status} and no location`);
+                if (redirects >= THUMBNAIL_MAX_REDIRECTS)
+                    throw new Error(`The image redirected more than ${THUMBNAIL_MAX_REDIRECTS} times`);
+                url = new URL(location, url).href;
+                continue;
+            }
+            if (!response.ok || !response.body) {
+                await response.body?.cancel();
+                throw new Error(`The image answered with HTTP status ${response.status}`);
+            }
+            const reader = response.body.getReader();
+            const imageStream = Readable.from(
+                (async function* () {
+                    let bytesRead = 0;
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) return;
+                            bytesRead += value.byteLength;
+                            if (bytesRead > THUMBNAIL_IMAGE_MAX_BYTES)
+                                throw new Error(`The image has no readable dimensions in its first ${THUMBNAIL_IMAGE_MAX_BYTES} bytes`);
+                            yield value;
+                        }
+                    } finally {
+                        await reader.cancel().catch(() => {});
+                    }
+                })()
+            );
+            const onAbort = () => imageStream.destroy(controller.signal.reason);
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            try {
+                const result = await probe(imageStream);
+                if (typeof result?.width === "number") return { width: result.width, height: result.height };
+                return undefined;
+            } finally {
+                controller.signal.removeEventListener("abort", onAbort);
+                // probe resolves as soon as it has the header, possibly while a read is still pending. destroy()
+                // alone would queue the generator's return() behind that read, so a host that stalls after the
+                // header would keep its connection open. Cancelling the reader first settles the read and closes it.
+                await reader.cancel().catch(() => {});
+                imageStream.destroy();
+            }
+        }
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 export const nativeFunctions: NativeFunctions = nodeNativeFunctions;
