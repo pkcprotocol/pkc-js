@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.185](https://github.com/pkcprotocol/pkc-js/compare/v0.0.184...v0.0.185) (2026-12-13)
+
+### Bug Fixes
+
+* **pubsub:** say a subscribe failed because no local TCP port was free ([#714](https://github.com/pkcprotocol/pkc-js/issues/714)) ([8a69bed](https://github.com/pkcprotocol/pkc-js/commit/8a69bed57976a6aaf5610c76f14a9627fe70e6c1))
+
 ## [0.0.184](https://github.com/pkcprotocol/pkc-js/compare/v0.0.183...v0.0.184) (2026-12-11)
 
 ### Features
