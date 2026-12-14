@@ -107,6 +107,11 @@ export const createCommunityAuthorMemo = (): CommunityAuthorMemo => ({
 
 // Per-connection temp table holding the rowids of the comments the update cycle has to recalculate (issue #355)
 const COMMENTS_TO_UPDATE_TEMP_TABLE = "temp.commentsToUpdate";
+const CHANGED_COMMENTS = "changedComments";
+// Rowids start at 1 each time we empty the journal. A row past the limit means a full scan is needed.
+const CHANGE_JOURNAL_LIMIT = 4096;
+const JOURNAL_OVERFLOW = `EXISTS (SELECT 1 FROM ${CHANGED_COMMENTS} WHERE rowid > ${CHANGE_JOURNAL_LIMIT})`;
+
 // SQLite matches expression indexes by the expression itself. A malformed legacy row must not
 // prevent opening the database to run the migration sweeps.
 const COMMENT_SIGNATURE_SQL = "CASE WHEN json_valid(signature) THEN json_extract(signature, '$.signature') END";
@@ -223,6 +228,7 @@ export class DbHandler {
     // Advanced by every write to the publication tables (comments, votes, edits, moderations, aliases, purges). The
     // update cycle's author memo (CommunityAuthorMemo) is only reused while it stays the same.
     private _publicationWriteGeneration = 0;
+    private _lastFlagScan?: { connection: BetterSqlite3Database; address: string; dataVersion: number };
 
     // Every method that writes a publication (a vote, comment, edit, moderation, an approval, a purge) calls this.
     // Besides dropping what was memoized from the old rows, it asks the community for a new record, which wakes its
@@ -413,6 +419,7 @@ export class DbHandler {
 
         //@ts-expect-error
         this._db = this._keyv = undefined;
+        this._lastFlagScan = undefined;
         this._transactionDepth = 0;
 
         log("destroyConnection: Destroyed DB connection to community", this._community.address, "successfully");
@@ -2547,7 +2554,8 @@ export class DbHandler {
     //   8. every ancestor of a flagged comment (its counts, last reply and reply pages read the child's row).
     // Pending-approval comments are never flagged and stop the parent-chain walk.
     // Make sure the tests in commentsToUpdate.db.community.test.ts are passing after changing any of them.
-    private _collectCommentsToBeUpdated(): void {
+    private _collectCommentsToBeUpdated(incremental: boolean): void {
+        const affected = (column: string) => (incremental ? `${column} IN (SELECT cid FROM temp.${CHANGED_COMMENTS}) AND` : "");
         const windowed = this._buildWindowedReplySortArms(timestamp());
         const notPending = (alias: string) => `(${alias}.pendingApproval IS NULL OR ${alias}.pendingApproval != 1)`;
         const countedChildAddress = this._communityIdentityClauseNamed("c", "countedChild");
@@ -2557,7 +2565,7 @@ export class DbHandler {
         const countedChild = `
                 FROM ${TABLES.COMMENTS} c
                 JOIN ${TABLES.COMMENT_UPDATES} cu_child ON c.cid = cu_child.cid
-                WHERE c.parentCid IS NOT NULL
+                WHERE ${affected("c.parentCid")} c.parentCid IS NOT NULL
                   AND ${countedChildAddress.clause}
                   AND ${notPending("c")}
                   AND (cu_child.removed IS NOT 1 AND cu_child.removed IS NOT TRUE)
@@ -2567,11 +2575,11 @@ export class DbHandler {
         const arms: string[] = [
             `${insert}
             SELECT c.rowid FROM ${TABLES.COMMENTS} c LEFT JOIN ${TABLES.COMMENT_UPDATES} cu ON c.cid = cu.cid
-            WHERE ${notPending("c")}
+            WHERE ${affected("c.cid")} ${notPending("c")}
             AND (cu.cid IS NULL OR (cu.publishedToPostUpdatesMFS = 0 OR cu.publishedToPostUpdatesMFS IS FALSE))`,
             `${insert}
             SELECT c.rowid FROM ${TABLES.COMMENTS} c JOIN ${TABLES.COMMENT_UPDATES} cu ON c.cid = cu.cid
-            WHERE ${notPending("c")}
+            WHERE ${affected("c.cid")} ${notPending("c")}
             AND (
                 EXISTS (SELECT 1 FROM ${TABLES.VOTES} v WHERE v.commentCid = c.cid AND v.insertedAt >= cu.insertedAt)
                 OR EXISTS (SELECT 1 FROM ${TABLES.COMMENT_EDITS} ce WHERE ce.commentCid = c.cid AND ce.insertedAt >= cu.insertedAt)
@@ -2588,7 +2596,7 @@ export class DbHandler {
             FROM ${TABLES.COMMENT_UPDATES} cu_parent
             JOIN ${TABLES.COMMENTS} parent ON parent.cid = cu_parent.cid
             LEFT JOIN child_counts cc ON cc.cid = cu_parent.cid
-            WHERE ${notPending("parent")}
+            WHERE ${affected("parent.cid")} ${notPending("parent")}
               AND COALESCE(cc.actual_child_count, 0) != COALESCE(cu_parent.childCount, 0)`,
             `${insert}
             WITH last_child_rowids AS (
@@ -2601,7 +2609,7 @@ export class DbHandler {
             JOIN ${TABLES.COMMENTS} parent ON parent.cid = cu_parent.cid
             LEFT JOIN last_child_rowids lc ON lc.cid = cu_parent.cid
             LEFT JOIN ${TABLES.COMMENTS} last_child ON last_child.rowid = lc.last_child_rowid
-            WHERE ${notPending("parent")}
+            WHERE ${affected("parent.cid")} ${notPending("parent")}
               AND COALESCE(last_child.cid, '') != COALESCE(cu_parent.lastChildCid, '')`,
             `${insert}
             SELECT DISTINCT parent.rowid
@@ -2610,7 +2618,7 @@ export class DbHandler {
             CROSS JOIN json_each(cu_parent.replies) sort_entry
             CROSS JOIN json_each(json_extract(sort_entry.value, '$.commentCids')) child_ref
             JOIN ${TABLES.COMMENT_UPDATES} cu_child ON cu_child.cid = child_ref.value
-            WHERE cu_parent.replies IS NOT NULL
+            WHERE ${affected("parent.cid")} cu_parent.replies IS NOT NULL
               AND json_type(sort_entry.value, '$.commentCids') = 'array'
               -- Compare against the parent's updatedAt, not its insertedAt (issue #230). insertedAt is
               -- the batch's start timestamp, shared by every row the batch writes (issue #209/#211),
@@ -2653,11 +2661,11 @@ export class DbHandler {
     // Runs `read` with the temp table of comments to update filled, and empties it afterwards whatever happens.
     // The table is one per connection: the update loop is the only caller on a community's own connection, and
     // a test handler is a connection of its own.
-    private _withCommentsToBeUpdated<Result>(read: () => Result): Result {
+    private _withCommentsToBeUpdated<Result>(read: () => Result, incremental = false): Result {
         this._db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${COMMENTS_TO_UPDATE_TEMP_TABLE} (id INTEGER PRIMARY KEY)`);
         this._db.exec(`DELETE FROM ${COMMENTS_TO_UPDATE_TEMP_TABLE}`);
         try {
-            this._collectCommentsToBeUpdated();
+            this._collectCommentsToBeUpdated(incremental);
             return read();
         } finally {
             this._db.exec(`DELETE FROM ${COMMENTS_TO_UPDATE_TEMP_TABLE}`);
@@ -2681,19 +2689,75 @@ export class DbHandler {
         );
     }
 
+    // Keep track of inputs to the first five checks between publish cycles. TEMP triggers follow this
+    // connection's transactions, including savepoint rollbacks and writes during an asynchronous publish.
+    // A deleted or reparented reply can no longer lead us to its old parent, so remember that parent too.
+    private _trackChangedComments() {
+        this._db.exec(`CREATE TEMP TABLE IF NOT EXISTS ${CHANGED_COMMENTS} (cid TEXT NOT NULL PRIMARY KEY)`);
+        for (const table of [TABLES.COMMENTS, TABLES.COMMENT_UPDATES, TABLES.VOTES, TABLES.COMMENT_EDITS, TABLES.COMMENT_MODERATIONS]) {
+            const key = table === TABLES.COMMENTS || table === TABLES.COMMENT_UPDATES ? "cid" : "commentCid";
+            for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+                const columns = [];
+                if (event !== "DELETE") columns.push(`NEW.${key}`);
+                if (event !== "INSERT") {
+                    columns.push(`OLD.${key}`);
+                    if (table === TABLES.COMMENTS) columns.push("OLD.parentCid");
+                }
+                const writes = columns.map(
+                    (column) => `INSERT INTO ${CHANGED_COMMENTS} SELECT ${column} WHERE ${column} IS NOT NULL ON CONFLICT DO NOTHING;`
+                );
+                this._db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS track_${table}_${event} AFTER ${event} ON main.${table}
+                    WHEN NOT ${JOURNAL_OVERFLOW}
+                    BEGIN ${writes.join(" ")} END`);
+            }
+        }
+    }
+
     // The same set as queryCommentsToBeUpdated, grouped by depth as plain arrays of cids in rowid order: what the update
     // cycle holds for the whole board is then one string per comment to update (3.1M comments: 250 MB against 750 MB
     // of {cid, depth} objects, and 2.7 GB of full rows before issue #355).
     queryCidsToBeUpdatedByDepth(): Map<number, string[]> {
+        // Other connections do not run our triggers. A reopen, external commit or identity change
+        // therefore requires a full scan. Never advance the checkpoint inside a caller's transaction.
+        const previous = this._lastFlagScan;
+        this._lastFlagScan = undefined;
+        const address = this._community.address;
+        const dataVersion = this._db.pragma("main.data_version", { simple: true }) as number;
+        const incremental =
+            previous?.connection === this._db &&
+            previous.address === address &&
+            previous.dataVersion === dataVersion &&
+            !this._db.inTransaction &&
+            !this._prepareCached(`SELECT ${JOURNAL_OVERFLOW}`).pluck().get();
+        if (incremental) {
+            // Counts, lastChildCid and stored replies (including flattened pages) depend on descendants.
+            // Time windows and both cascades still run across the entire board.
+            this._db.exec(`WITH RECURSIVE affected(cid) AS (
+                SELECT cid FROM temp.${CHANGED_COMMENTS}
+                UNION
+                SELECT c.parentCid FROM affected a JOIN ${TABLES.COMMENTS} c ON c.cid = a.cid WHERE c.parentCid IS NOT NULL
+            ) INSERT OR IGNORE INTO temp.${CHANGED_COMMENTS} SELECT cid FROM affected`);
+        }
         return this._withCommentsToBeUpdated(() => {
             const cidsByDepth = new Map<number, string[]>();
+            let count = 0;
             for (const [cid, depth] of this._selectCommentsToBeUpdated().raw(true).iterate() as IterableIterator<[string, number]>) {
+                count++;
                 const cids = cidsByDepth.get(depth);
                 if (cids) cids.push(cid);
                 else cidsByDepth.set(depth, [cid]);
             }
+            // Recheck every flagged row even if the cycle fails before writing it. For a large
+            // rebuild, prefer a fresh scan over retaining a second board-sized set of cids.
+            if (!this._db.inTransaction && count <= CHANGE_JOURNAL_LIMIT) {
+                if (!incremental) this._trackChangedComments();
+                this._db.exec(`DELETE FROM temp.${CHANGED_COMMENTS};
+                    INSERT INTO temp.${CHANGED_COMMENTS}
+                    SELECT c.cid FROM ${COMMENTS_TO_UPDATE_TEMP_TABLE} t JOIN ${TABLES.COMMENTS} c ON c.rowid = t.id`);
+                this._lastFlagScan = { connection: this._db, address, dataVersion };
+            }
             return cidsByDepth;
-        });
+        }, incremental);
     }
 
     // The comment rows behind a list of cids, parsed, in the order the cids were given (a cid with no row is
@@ -2719,10 +2783,10 @@ export class DbHandler {
         const now = timestamp(); // All timestamps are in seconds
         const { clause: commentAddrClause, params: commentAddrParams } = this._communityIdentityClauseNamed("comments", "statsComments");
         const { clause: votesAddrClause, params: votesAddrParams } = this._communityIdentityClauseNamed("comments_for_votes", "statsVotes");
-        const removedCommentsClause = this._removedClause("cu_comments");
-        const deletedCommentsClause = this._deletedFromUpdatesClause("cu_comments");
-        const removedVotesClause = this._removedClause("cu_votes");
-        const deletedVotesClause = this._deletedFromUpdatesClause("cu_votes");
+        // The hidden set is normally tiny. Scan only removed or edited updates instead of probing
+        // every comment's update twice. cid is NOT NULL, and a comment with no update stays visible.
+        const hidden = `SELECT cid FROM ${TABLES.COMMENT_UPDATES}
+            WHERE (removed IS TRUE OR edit IS NOT NULL) AND (removed IS TRUE OR json_extract(edit, '$.deleted') = 1)`;
         const pendingCommentsClause = this._pendingApprovalClause("comments");
         type PostAndReplyCounts = Pick<
             CommunityStats,
@@ -2741,23 +2805,21 @@ export class DbHandler {
         >;
         const postAndReplyCountsQuery = `
             SELECT
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END), 0) AS hourPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END), 0) AS dayPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END), 0) AS weekPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END), 0) AS monthPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END), 0) AS yearPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 THEN 1 ELSE 0 END), 0) AS allPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END), 0) AS hourReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END), 0) AS dayReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END), 0) AS weekReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END), 0) AS monthReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END), 0) AS yearReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 THEN 1 ELSE 0 END), 0) AS allReplyCount
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR}) AS hourPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY}) AS dayPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK}) AS weekPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH}) AS monthPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR}) AS yearPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0) AS allPostCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR}) AS hourReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY}) AS dayReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK}) AS weekReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH}) AS monthReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR}) AS yearReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0) AS allReplyCount
             FROM ${TABLES.COMMENTS} AS comments
-            LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
             WHERE ${commentAddrClause}
-              AND ${removedCommentsClause}
-              AND ${deletedCommentsClause}
+              AND comments.cid NOT IN (${hidden})
               AND ${pendingCommentsClause}
         `;
         const postAndReplyCounts = this._db.prepare(postAndReplyCountsQuery).get(commentAddrParams) as PostAndReplyCounts;
@@ -2770,42 +2832,31 @@ export class DbHandler {
             monthActive: number;
             yearActive: number;
         };
+        // An author is active in a window if their latest eligible comment or vote is inside it.
         const activeIdentityRowsQuery = `
             SELECT
                 activity.authorSignerAddress AS authorSignerAddress,
-                MAX(activity.hour_active) AS hourActive,
-                MAX(activity.day_active) AS dayActive,
-                MAX(activity.week_active) AS weekActive,
-                MAX(activity.month_active) AS monthActive,
-                MAX(activity.year_active) AS yearActive
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} AS hourActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.DAY} AS dayActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} AS weekActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} AS monthActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} AS yearActive
             FROM (
                 SELECT
                     comments.authorSignerAddress,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    comments.timestamp
                 FROM ${TABLES.COMMENTS} AS comments
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
                 WHERE ${commentAddrClause}
-                  AND ${removedCommentsClause}
-                  AND ${deletedCommentsClause}
+                  AND comments.cid NOT IN (${hidden})
                   AND ${pendingCommentsClause}
                 UNION ALL
                 SELECT
                     votes.authorSignerAddress,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    votes.timestamp
                 FROM ${TABLES.VOTES} AS votes
                 INNER JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_votes ON cu_votes.cid = comments_for_votes.cid
                 WHERE ${votesAddrClause}
-                  AND ${removedVotesClause}
-                  AND ${deletedVotesClause}
+                  AND votes.commentCid NOT IN (${hidden})
             ) AS activity
             GROUP BY activity.authorSignerAddress
         `;
@@ -2823,7 +2874,7 @@ export class DbHandler {
                     comments.authorSignerAddress AS aliasSignerAddress,
                     alias.originalAuthorPublicKey AS originalAuthorPublicKey
                 FROM ${TABLES.PSEUDONYMITY_ALIASES} AS alias
-                INNER JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
+                CROSS JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
                 WHERE comments.authorSignerAddress IN (${aliasPlaceholders})
             `;
             const aliasRows = this._db.prepare(aliasesQuery).all(...uniqueActiveAddresses) as {
@@ -3020,7 +3071,9 @@ export class DbHandler {
             WITH post_data AS (
                 SELECT c.cid, c.timestamp, cu.postUpdatesBucket AS current_bucket,
                     CASE ${caseClauses} ELSE ${maxBucket} END AS new_bucket
-                FROM ${TABLES.COMMENTS} as c INNER JOIN ${TABLES.COMMENT_UPDATES} as cu ON c.cid = cu.cid
+                -- Start with the partial index of bucketed posts. Looking up the bucket of every
+                -- comment instead probes all replies, which never have a bucket.
+                FROM ${TABLES.COMMENT_UPDATES} AS cu CROSS JOIN ${TABLES.COMMENTS} AS c ON c.cid = cu.cid
                 WHERE ${addrClause}
                   AND (c.pendingApproval IS NULL OR c.pendingApproval != 1)
                   AND cu.postUpdatesBucket IS NOT NULL AND cu.postUpdatesBucket != ?
@@ -3196,7 +3249,7 @@ export class DbHandler {
             FROM ${TABLES.COMMENT_UPDATES} cu
             INNER JOIN ${TABLES.COMMENTS} c ON c.cid = cu.cid
             LEFT JOIN first_disapproved fd ON fd.cid = cu.cid
-            WHERE (COALESCE(cu.approved, 1) = 0 OR cu.approved = 'false')
+            WHERE (cu.approved = 0 OR cu.approved = 'false')
               AND COALESCE(fd.first_disapproved_at, cu.updatedAt) <= ?
         `
             )
