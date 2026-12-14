@@ -634,13 +634,14 @@ export async function syncIpnsWithDb(community: LocalCommunity) {
         await timed("unpinPinsLeftUnreferenced", () => unpinPinsLeftUnreferenced(community));
         await timed("listenToIncomingRequests", () => community._listenToIncomingRequests());
         await timed("providePubsubTopicRoutingCids", () => providePubsubTopicRoutingCidsIfNeeded(community));
-        await timed("adjustPostUpdatesBuckets", () => adjustPostUpdatesBucketsIfNeeded(community));
         community._setStartedStateWithEmission("publishing-ipns");
         community._clientsManager.updateKuboRpcState("publishing-ipns", kuboRpc.url);
         await timed("purgeDisapprovedComments", () => purgeDisapprovedCommentsOlderThan(community));
         // Before any CommentUpdate or page is generated, so a package replaced in the registry applies to this cycle
         await timed("syncWithRegistries", () => syncWithRegistries(community));
         const cidsUpdatedInThisCycle = await timed("updateCommentsAndWritePostUpdates", () => updateCommentsAndWritePostUpdates(community));
+        const moved = await timed("adjustPostUpdatesBuckets", () => adjustPostUpdatesBucketsIfNeeded(community));
+        for (const cid of moved) cidsUpdatedInThisCycle.push(cid);
         // The record's postUpdates cids are stat'd from MFS, so a path still queued here (e.g. a purge
         // whose own MFS cleanup failed) would keep the purged CommentUpdate in the published record.
         // writePostUpdatesToMfs drains the queue only on cycles that write a post, so drain it on

@@ -204,7 +204,7 @@ export async function calculateNewCommentUpdate(opts: {
 export async function validateCommentUpdateSignature(
     community: LocalCommunity,
     newCommentUpdate: CommentUpdateType,
-    comment: CommentsTableRow,
+    comment: Pick<CommentsTableRow, "signature" | "cid" | "depth" | "postCid">,
     log: Logger
 ) {
     // This function should be deleted at some point, once the protocol ossifies
@@ -316,7 +316,11 @@ export async function updateCommentsThatNeedToBeUpdated(
 // are done. Returns how many files were written.
 export async function writePostUpdatesToMfs(
     community: LocalCommunity,
-    postCommentUpdateRows: (CommentUpdateToWriteToDbAndPublishToIpfs & { localMfsPath: string })[]
+    postCommentUpdateRows: {
+        newCommentUpdate: CommentUpdateType;
+        newCommentUpdateToWriteToDb: Pick<CommentUpdatesTableRowInsert, "postUpdatesBucket">;
+        localMfsPath: string;
+    }[]
 ): Promise<number> {
     const log = community._log;
 
@@ -432,17 +436,49 @@ export async function syncPostUpdatesWithIpfs(
     community._dbHandler.markCommentsAsPublishedToPostUpdates(cidsUpdatedInThisCycle);
 }
 
-export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity) {
-    if (!community.postUpdates) return;
-    // Look for posts whose buckets should be changed
-
-    const log = community._log;
-    const postsWithOutdatedPostUpdateBucket = community._dbHandler.queryPostsWithOutdatedBuckets(community._postUpdatesBuckets);
-    if (postsWithOutdatedPostUpdateBucket.length === 0) return;
-
-    community._dbHandler.forceUpdateOnAllCommentsWithCid(postsWithOutdatedPostUpdateBucket.map((post) => post.cid));
-
-    log(
-        `_adjustPostUpdatesBucketsIfNeeded: Found ${postsWithOutdatedPostUpdateBucket.length} posts with outdated buckets and forced their updates`
-    );
+// Run after content updates. A genuinely changed post has already chosen its new bucket.
+// Flagging an age-only move before the flag query also re-signs the author's other comments
+// and their ancestors, changing unrelated page CIDs. Rebuild the existing signed wire record
+// from the same rows as the page generator and change only its MFS location.
+export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity): Promise<string[]> {
+    if (!community.postUpdates) return [];
+    const db = community._dbHandler;
+    const outdated = db.queryPostsWithOutdatedBuckets(community._postUpdatesBuckets);
+    const moved: string[] = [];
+    for (let i = 0; i < outdated.length; i += COMMENT_UPDATE_SLICE_SIZE) {
+        const moves = db.stagePostUpdateBucketMoves(outdated.slice(i, i + COMMENT_UPDATE_SLICE_SIZE));
+        if (!moves.length) continue;
+        community._communityUpdateTrigger = true;
+        const destinations = new Map<string, number>();
+        for (const move of moves) {
+            destinations.set(move.cid, move.newBucket);
+            community._mfsPathsToRemove.add(`${calculateLocalMfsPathForPostUpdatesBucket(community, move.currentBucket)}/${move.cid}`);
+            moved.push(move.cid);
+        }
+        const entries = db.resolveRepliesCidRefsForEntries(db.queryCommentAndCommentUpdateByCids([...destinations.keys()]));
+        if (entries.length !== moves.length) throw Error("Missing post while moving postUpdates buckets");
+        // Reply rows are read again when assembling the wire form. If one no longer matches
+        // the signed record, fail before removing the old file and retry with a fresh update.
+        for (const { comment, commentUpdate } of entries) {
+            const cid = commentUpdate.cid;
+            await validateCommentUpdateSignature(
+                community,
+                commentUpdate,
+                { cid, postCid: cid, depth: comment.depth, signature: comment.signature },
+                community._log
+            );
+        }
+        await writePostUpdatesToMfs(
+            community,
+            entries.map(({ commentUpdate }) => {
+                const postUpdatesBucket = destinations.get(commentUpdate.cid)!;
+                return {
+                    newCommentUpdate: commentUpdate,
+                    newCommentUpdateToWriteToDb: { postUpdatesBucket },
+                    localMfsPath: calculateLocalMfsPathForCommentUpdate(community, commentUpdate, postUpdatesBucket)
+                };
+            })
+        );
+    }
+    return moved;
 }

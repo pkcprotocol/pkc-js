@@ -2294,13 +2294,15 @@ export class DbHandler {
 
     queryCommentAndCommentUpdateByCids(
         cids: string[],
-        opts: { commentUpdateCols: string[]; commentIpfsCols: string[] }
+        opts?: { commentUpdateCols: string[]; commentIpfsCols: string[] }
     ): PageIpfs["comments"] {
         if (cids.length === 0) return [];
-        const mapper = this._positionalMapperFor({
-            commentIpfsCols: this._existingColumns(TABLES.COMMENTS, opts.commentIpfsCols),
-            commentUpdateCols: this._existingColumns(TABLES.COMMENT_UPDATES, opts.commentUpdateCols)
-        });
+        const mapper = opts
+            ? this._positionalMapperFor({
+                  commentIpfsCols: this._existingColumns(TABLES.COMMENTS, opts.commentIpfsCols),
+                  commentUpdateCols: this._existingColumns(TABLES.COMMENT_UPDATES, opts.commentUpdateCols)
+              })
+            : this._pageEntryMapper(undefined, true);
         const entries: PageIpfs["comments"] = [];
         this._forEachCidBatch<unknown[]>(
             cids,
@@ -3087,6 +3089,16 @@ export class DbHandler {
             currentBucket: number;
             newBucket: number;
         }[];
+    }
+
+    // Only the storage path changes. Leave the signature, updatedAt and the insertedAt watermark
+    // alone. A failed write stays unpublished and the normal retry path will pick it up.
+    stagePostUpdateBucketMoves(moves: { cid: string; currentBucket: number; newBucket: number }[]) {
+        const stage = this._prepareCached(`UPDATE ${TABLES.COMMENT_UPDATES}
+            SET postUpdatesBucket = @newBucket, publishedToPostUpdatesMFS = 0
+            WHERE cid = @cid AND postUpdatesBucket = @currentBucket AND publishedToPostUpdatesMFS = 1`);
+        // A purge or a request to regenerate an update can land between slices.
+        return this._db.transaction(() => moves.filter((move) => stage.run(move).changes > 0))();
     }
 
     queryLatestAuthorEdit(cid: string, authorSignerAddress: string): CommentEditPubsubMessagePublication | undefined {

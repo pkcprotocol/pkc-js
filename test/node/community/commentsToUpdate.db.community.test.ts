@@ -254,6 +254,24 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
         return full.map(({ cid }) => cid);
     };
 
+    it("keeps a failed bucket move retryable without overwriting pending work or advancing the vote watermark", () => {
+        const post = insertComment();
+        const pending = insertComment();
+        const insertedAt = currentTimestamp() - 100;
+        insertCommentUpdate(post, { postUpdatesBucket: 86400, publishedToPostUpdatesMFS: 1, insertedAt });
+        insertCommentUpdate(pending, { postUpdatesBucket: 86400, publishedToPostUpdatesMFS: 0 });
+        const moves = [post, pending, { cid: "purged" }].map(({ cid }) => ({ cid, currentBucket: 86400, newBucket: 604800 }));
+        expect(dbHandler!.stagePostUpdateBucketMoves(moves)).toEqual([moves[0]]);
+        expect(dbHandler!.queryCommentUpdateBucketAndReplies(pending)?.postUpdatesBucket).toBe(86400);
+        // No acknowledgement after a failed swap. Both the ordinary scan and the incremental scan retry it.
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, pending.cid]);
+        dbHandler!.markCommentsAsPublishedToPostUpdates([post.cid, pending.cid]);
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        expect(dbHandler!.stagePostUpdateBucketMoves([moves[0]])).toEqual([]);
+        insertVote(post, { insertedAt: insertedAt + 1 });
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
+
     it("retries unfinished work and notices changes after a clean cycle, including a removed child", () => {
         const post = insertComment();
         const reply = insertComment({ depth: 1, parentCid: post.cid, postCid: post.cid });
