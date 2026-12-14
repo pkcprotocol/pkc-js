@@ -1,17 +1,20 @@
 import { retryKuboBlockPutPinAndProvidePubsubTopic } from "../../../../util.js";
 import type { LocalCommunity } from "../local-community.js";
-import { challengeExchangePubsubTopic, communityChallengePubsubTopic } from "./comment-updates.js";
-import { listSubscribedPubsubTopicsShared } from "../../../../clients/shared-pubsub-topic-list.js";
+import { challengeExchangePubsubTopic } from "./comment-updates.js";
 
-// Communities on one node spread their cycles over the publishInterval, so a list reused for a quarter of it
-// costs the node about four pubsub.ls() calls per interval however many communities it hosts (issue #576).
-const SHARED_TOPIC_LIST_MAX_AGE_AS_FRACTION_OF_PUBLISH_INTERVAL = 1 / 4;
-
+// Makes sure the community listens on the pubsub topic of its challenge exchange, and on no other. Called at start and on
+// every publish cycle, so it has to cost nothing when nothing changed: it compares the topic the community wants with the
+// one it subscribed, and asks the node nothing. A subscription made here is held until it is unsubscribed: when the node
+// loses it (it restarted, the connection dropped) the pubsub client subscribes again on its own (issue #644), so no cycle
+// checks the node's topic list, which every started community used to read.
 export async function listenToIncomingRequests(community: LocalCommunity) {
     const log = community._log;
-    // Make sure community listens to pubsub topic
-    // Code below is to handle in case the ipfs node restarted and the subscription got lost or something
     const topic = challengeExchangePubsubTopic(community);
+    // Whatever we joined last, which is the only way to know a topic is ours: the kubo node is shared
+    // with every other community on it.
+    const subscribedTopic = community._subscribedChallengePubsubTopic;
+    if (subscribedTopic === topic) return;
+
     // Only a community that actually runs the exchange requires a pubsub provider; a node hosting
     // read-only communities alone may have none configured (issue #229), and then there is nothing
     // subscribed to drop either. An enabled community with no provider still throws, as it must.
@@ -19,43 +22,26 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
         ? community._clientsManager.getDefaultKuboPubsubClient()
         : community._clientsManager.getDefaultKuboPubsubClientIfAny();
     if (!pubsubClient) return;
-    const subscribedTopics = await listSubscribedPubsubTopicsShared({
-        client: pubsubClient._client,
-        maxAgeMs: community._pkc.publishInterval * SHARED_TOPIC_LIST_MAX_AGE_AS_FRACTION_OF_PUBLISH_INTERVAL
-    });
-    // Whatever we joined last, which is the only way to know a topic is ours: the kubo node is shared
-    // with every other community on it, so kubo's subscription list cannot be diffed safely.
-    const staleTopic = community._subscribedChallengePubsubTopic;
-    const unsubscribeStaleTopicIfNeeded = async (currentTopic: string | undefined) => {
-        if (!staleTopic || staleTopic === currentTopic) return;
-        if (subscribedTopics.has(staleTopic))
-            await community._clientsManager.pubsubUnsubscribe(staleTopic, community.handleChallengeExchange);
-        community._subscribedChallengePubsubTopic = undefined;
-        log(`_listenToIncomingRequests: Stopped listening on the previous challenge exchange pubsub topic (${staleTopic})`);
-    };
 
-    if (!topic) {
-        // settings.disablePubsubChallengeExchange is on (issue #229). This runs on every sync-loop
-        // iteration, so toggling the setting on while started drops the subscription without a restart.
-        const disabledTopic = communityChallengePubsubTopic(community);
-        if (disabledTopic && subscribedTopics.has(disabledTopic)) {
-            await community._clientsManager.pubsubUnsubscribe(disabledTopic, community.handleChallengeExchange);
-            if (community._subscribedChallengePubsubTopic === disabledTopic) community._subscribedChallengePubsubTopic = undefined;
-            log(`_listenToIncomingRequests: Challenge exchange is disabled, unsubscribed from pubsub topic (${disabledTopic})`);
-        }
-        await unsubscribeStaleTopicIfNeeded(undefined);
-        return;
+    if (subscribedTopic) {
+        // The topic changed while started, or settings.disablePubsubChallengeExchange was turned on (issue #229): this
+        // runs on every sync-loop iteration, so either takes effect without a restart. Drop the topic we joined,
+        // otherwise kubo keeps delivering requests to a handler on a topic we no longer advertise and the
+        // subscription leaks for the lifetime of the node.
+        await community._clientsManager.pubsubUnsubscribe(subscribedTopic, community.handleChallengeExchange);
+        community._subscribedChallengePubsubTopic = undefined;
+        log(
+            topic
+                ? `_listenToIncomingRequests: Stopped listening on the previous challenge exchange pubsub topic (${subscribedTopic})`
+                : `_listenToIncomingRequests: Challenge exchange is disabled, unsubscribed from pubsub topic (${subscribedTopic})`
+        );
     }
-    // A community can change its pubsubTopic while started. Drop the topic we joined for the previous
-    // one, otherwise kubo keeps delivering requests to a handler on a topic we no longer advertise and
-    // the subscription leaks for the lifetime of the node.
-    await unsubscribeStaleTopicIfNeeded(topic);
-    if (!subscribedTopics.has(topic)) {
-        await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
-        await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
-        community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", pubsubClient.url);
-        log(`_listenToIncomingRequests: Waiting for publications on pubsub topic (${topic})`);
-    }
+    if (!topic) return;
+
+    await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
+    await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
+    community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", pubsubClient.url);
+    log(`_listenToIncomingRequests: Waiting for publications on pubsub topic (${topic})`);
     community._subscribedChallengePubsubTopic = topic;
 }
 

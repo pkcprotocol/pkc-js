@@ -1,7 +1,6 @@
 import { flat, isDeepEqual, unique } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { CID } from "multiformats/cid";
-import { SHARED_KUBO_READ_TIMEOUT_MS } from "../../../../clients/shared-pubsub-topic-list.js";
 
 // How often LocalCommunity polls its own node for browser-dialable address changes. One minute is
 // short enough that a rotated WebRTC certhash or a re-issued AutoTLS name is noticed while the old
@@ -75,6 +74,11 @@ export async function getBrowserDialableSelfAddrs(client: ReprovideKuboRpcClient
 // so one read serves all of them (issue #576): overlapping callers join one request, and its result is reused for
 // `maxAgeMs`. Keyed by the kubo client, which the communities of a PKC share. Every caller is told when the read it
 // was handed was made. The requests carry a timeout because all the communities that joined one wait on it together.
+// How long a read that every community of a node waits on may take. The kubo client's own timeout is an hour, and one
+// request that never answers would hold the publish loop of every community that joined it for that long. A read
+// each community made for itself held up only that community.
+export const SHARED_KUBO_READ_TIMEOUT_MS = 60_000;
+
 type SelfAddrsRead = { addrs: string[]; readAtMs: number };
 const sharedSelfAddrsByClient = new WeakMap<object, { inFlight?: Promise<SelfAddrsRead>; stored?: SelfAddrsRead }>();
 

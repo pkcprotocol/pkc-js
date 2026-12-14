@@ -58,24 +58,6 @@ describe(`community.start`, async () => {
         await newCommunity.stop();
     });
 
-    itSkipIfRpc(`Community can receive publications after pubsub topic subscription disconnects`, async () => {
-        // There are cases where ipfs node can fail and be restarted
-        // When that happens, the subscription to community.pubsubTopic will not be restored
-        // The restoration of subscription should happen within the sync loop of Community
-        const localCommunity = community as LocalCommunity;
-        await localCommunity._pkc._clientsManager
-            .getDefaultKuboPubsubClient()!
-            ._client.pubsub.unsubscribe(localCommunity.pubsubTopic!, localCommunity.handleChallengeExchange);
-        const listedTopics = async () => await localCommunity._pkc._clientsManager.getDefaultKuboPubsubClient()!._client.pubsub.ls();
-        expect(await listedTopics()).to.not.include(community.address);
-
-        // The community resubscribes at the start of its next sync cycle, so the wait is bounded by whatever cycle is in
-        // flight plus the idle interval, not by a fixed multiple of publishInterval. Poll instead of sleeping (#481).
-        await vi.waitFor(async () => expect(await listedTopics()).to.include(community.address), { timeout: 30_000, interval: 250 });
-
-        await publishRandomPost({ communityAddress: community.address, pkc: pkc }); // Should receive publication since subscription to pubsub topic has been restored
-    });
-
     it(`Community.start() will publish an update regardless if there's a new data`, async () => {
         const community1 = await createSubWithNoChallenge({}, pkc);
         await community1.start();

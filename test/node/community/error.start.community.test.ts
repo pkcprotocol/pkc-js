@@ -74,36 +74,4 @@ describeSkipIfRpc(`Local community emits errors properly in the publish loop`, a
             expect(error.message).to.equal("Failed to copy a file");
         }
     });
-
-    it(`community.start can recover if pubsub.ls() fails`, async () => {
-        const community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity | RpcLocalCommunity;
-        await community.start();
-        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
-        const errors: PKCError[] = [];
-        community.on("error", (err: PKCError | Error) => {
-            errors.push(err as PKCError);
-        });
-
-        const pubsubClient = Object.values(pkc.clients.pubsubKuboRpcClients)[0]._client;
-
-        const originalPubsub = pubsubClient.pubsub.ls.bind(pubsubClient.pubsub);
-        pubsubClient.pubsub.ls = () => {
-            throw Error("Failed to ls pubsub topics");
-        };
-
-        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => errors.length === 3, eventName: "error" });
-
-        pubsubClient.pubsub.ls = originalPubsub;
-
-        const remotePKC = await mockPKCNoDataPathWithOnlyKuboClient();
-        await publishRandomPost({ communityAddress: community.address, pkc: remotePKC }); // pubsub topic is working
-        await remotePKC.destroy();
-
-        await community.delete();
-        expect(errors.length).to.be.greaterThan(0);
-
-        for (const error of errors) {
-            expect(error.message).to.equal("Failed to ls pubsub topics");
-        }
-    });
 });

@@ -28,7 +28,6 @@ import {
     FailedToFetchCommunityFromGatewaysError,
     PKCError
 } from "../pkc-error.js";
-import { guardDetached } from "../detached-guard.js";
 import type { PubsubMessage } from "../pubsub-messages/types.js";
 import type { PubsubSubscriptionHandler, ResultOfFetchingCommunity } from "../types.js";
 import * as cborg from "cborg";
@@ -44,7 +43,6 @@ import { convertBase58IpnsNameToBase36Cid } from "../signer/util.js";
 import pTimeout from "p-timeout";
 import { InflightResourceTypes } from "../util/inflight-fetch-manager.js";
 import { NameResolutionCache } from "./name-resolution-cache.js";
-import { invalidateSharedPubsubTopicList, noteSubscribedPubsubTopic, noteUnsubscribedPubsubTopic } from "./shared-pubsub-topic-list.js";
 import type { NameResolveCacheOptions } from "../schema.js";
 import { isNameNormalizedForResolver } from "../name-normalization.js";
 
@@ -286,75 +284,55 @@ export class BaseClientsManager {
 
         const timeBefore = Date.now();
 
-        // The pubsub client calls this from a stream callback and does not await or catch it, so a throw or a rejection
-        // here (the provider is gone, so subscribing again fails) is an unhandled rejection that ends the process. The
-        // guard reports it as an "error" of the pkc instead: delivered to a listener, and, as documented, thrown when
-        // nothing listens.
-        const handlePubsubError = guardDetached({
-            entryPoint: `pubsub onError (${kuboPubsubRpcUrlOrLibp2pJsKey})`,
-            log,
-            onFailure: (cause) =>
-                this._pkc.emit(
-                    "error",
-                    new PKCError("ERR_FAILED_TO_RESUBSCRIBE_TO_PUBSUB_TOPIC_AFTER_ERROR", {
-                        pubsubTopic,
-                        pubsubProviderUrl: kuboPubsubRpcUrlOrLibp2pJsKey,
-                        cause
-                    })
-                ),
-            // `fatal` is false when one message failed to parse: the subscription still works, so it is kept, or anyone on
-            // the topic could make it be torn down and subscribed again with a message of their choice (issue #679)
-            handler: async (err: Error, fatal?: boolean) => {
-                if (fatal === false) {
-                    log.error(
-                        "pubsubSubscribeOnProvider: a pubsub message failed to parse, keeping the subscription, topic",
-                        pubsubTopic,
-                        "provider url",
-                        kuboPubsubRpcUrlOrLibp2pJsKey,
-                        "error",
-                        err
-                    );
-                    return;
-                }
-                // destroy() closes the clients, which ends their subscriptions as lost: no provider failed
-                if (this._pkc.destroyed) return;
-                error = err;
+        // A subscription is one long response of the node, and it is lost when that response ends: the node crashed, was
+        // restarted or shut down, or the connection dropped. The kubo client keeps a lost subscription and asks the node
+        // for it again, however long the node stays away, until it is open, unsubscribed, or the client is closed by
+        // destroy() (`resubscribe`, issue #644). So a subscription made here is held until pubsubUnsubscribeOnProvider:
+        // nobody has to check on it, and nothing reads the node's topic list. Nothing has failed while it is being
+        // brought back, so nothing is emitted as an error of the pkc; the loss counts against the provider in the stats.
+        const subscribeOptions = {
+            resubscribe: true,
+            // only a message that failed to parse reaches this: the subscription goes on, or anyone on the topic could
+            // have it torn down with a message of their choice (issue #679)
+            onError: (err: Error) =>
                 log.error(
-                    "pubsubSubscribeOnProvider: pubsub callback error, topic",
+                    "pubsubSubscribeOnProvider: a pubsub message failed to parse, keeping the subscription, topic",
+                    pubsubTopic,
+                    "provider url",
+                    kuboPubsubRpcUrlOrLibp2pJsKey,
+                    "error",
+                    err
+                ),
+            onLost: (err: Error) => {
+                log.error(
+                    "pubsubSubscribeOnProvider: lost the subscription to topic",
                     pubsubTopic,
                     "provider url",
                     kuboPubsubRpcUrlOrLibp2pJsKey,
                     "error",
                     err,
-                    "Will unsubscribe and re-attempt to subscribe"
+                    "The pubsub client subscribes again until the provider gives it back"
                 );
+                this._pkc._stats
+                    .recordGatewayFailure(kuboPubsubRpcUrlOrLibp2pJsKey, "pubsub-subscribe")
+                    .catch((e) => log.error("pubsubSubscribeOnProvider: failed to record the lost subscription in the stats", e));
+            },
+            // trace: with thousands of subscriptions on a provider that is away, this is called hundreds of times a second
+            onRetry: (err: Error, attempt: number) =>
+                log.trace(
+                    `pubsubSubscribeOnProvider: attempt ${attempt} to subscribe again to pubsub topic (${pubsubTopic}) on (${kuboPubsubRpcUrlOrLibp2pJsKey}) failed`,
+                    err?.message
+                ),
+            onRecovered: () =>
+                log(`pubsubSubscribeOnProvider: subscribed again to pubsub topic (${pubsubTopic}) on (${kuboPubsubRpcUrlOrLibp2pJsKey})`)
+        };
 
-                await this._pkc._stats.recordGatewayFailure(kuboPubsubRpcUrlOrLibp2pJsKey, "pubsub-subscribe");
-                try {
-                    await this.pubsubUnsubscribeOnProvider(pubsubTopic, kuboPubsubRpcUrlOrLibp2pJsKey, handler);
-                } catch (e) {
-                    log.error(
-                        "pubsubSubscribeOnProvider: Failed to unsubscribe after onError, topic",
-                        pubsubTopic,
-                        "provider url",
-                        kuboPubsubRpcUrlOrLibp2pJsKey,
-                        e
-                    );
-                }
-                // destroy() may have started, and closed the client, while this waited
-                if (this._pkc.destroyed) return;
-                await this.pubsubSubscribeOnProvider(pubsubTopic, handler, kuboPubsubRpcUrlOrLibp2pJsKey);
-            }
-        });
-
-        let error: Error | undefined;
         try {
             await pRetry(
                 async () => {
                     try {
-                        await pubsubClient.pubsub.subscribe(pubsubTopic, handler, { onError: handlePubsubError });
+                        await pubsubClient.pubsub.subscribe(pubsubTopic, handler, subscribeOptions);
                     } catch (e) {
-                        invalidateSharedPubsubTopicList(pubsubClient);
                         // Only a transient socket-level failure is retried, e.g. kubo's API refusing connections
                         // while saturated (#422). Anything else, including "Already subscribed", stops immediately.
                         const networkErrorDetails = extractNetworkErrorDetails(e);
@@ -378,12 +356,6 @@ export class BaseClientsManager {
                     }
                 }
             );
-            if (error) {
-                invalidateSharedPubsubTopicList(pubsubClient);
-                throw error;
-            }
-            // the node now has this topic: the shared list learns it here, without a new pubsub.ls() (issue #607)
-            noteSubscribedPubsubTopic({ client: pubsubClient, topic: pubsubTopic });
             await this._pkc._stats.recordGatewaySuccess(kuboPubsubRpcUrlOrLibp2pJsKey, "pubsub-subscribe", Date.now() - timeBefore);
             this.pubsubProviderSubscriptions[kuboPubsubRpcUrlOrLibp2pJsKey].push(pubsubTopic);
         } catch (e) {
@@ -435,15 +407,7 @@ export class BaseClientsManager {
         if (!pubsubClient) throw new PKCError("ERR_INVALID_PUBSUB_PROVIDER", { pubsubProviderUrl: kuboPubsubRpcUrlOrLibp2pJsKey });
 
         try {
-            try {
-                await pubsubClient.pubsub.unsubscribe(pubsubTopic, handler);
-            } catch (e) {
-                // what the failed call left on the node is not known: nobody may act on a list read before it
-                invalidateSharedPubsubTopicList(pubsubClient);
-                throw e;
-            }
-            // drops the shared list only when it has this topic (issue #607)
-            noteUnsubscribedPubsubTopic({ client: pubsubClient, topic: pubsubTopic });
+            await pubsubClient.pubsub.unsubscribe(pubsubTopic, handler);
             this.pubsubProviderSubscriptions[kuboPubsubRpcUrlOrLibp2pJsKey] = this.pubsubProviderSubscriptions[
                 kuboPubsubRpcUrlOrLibp2pJsKey
             ].filter((subPubsubTopic) => subPubsubTopic !== pubsubTopic);

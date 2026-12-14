@@ -5,9 +5,9 @@ import {
     normalizeSelfAddrsForProvider,
     reprovideConnectionCidsIfBrowserAddrsChanged,
     reprovideOnAddressChangeIfDue,
-    ADDRESS_REPROVIDE_POLL_INTERVAL_MS
+    ADDRESS_REPROVIDE_POLL_INTERVAL_MS,
+    SHARED_KUBO_READ_TIMEOUT_MS
 } from "../../../dist/node/runtime/node/community/local-community/reprovide-on-address-change.js";
-import { SHARED_KUBO_READ_TIMEOUT_MS } from "../../../dist/node/clients/shared-pubsub-topic-list.js";
 import type {
     AddressChangeReprovidable,
     ReprovideKuboRpcClient
