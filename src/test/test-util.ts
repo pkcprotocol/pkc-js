@@ -1033,13 +1033,15 @@ async function _publishWithExpectedResultOnce({
         milliseconds: timeoutMs,
         message: error
     });
+    // Armed before publish() so a response that arrives during it is not missed. If publish() throws, nothing awaits
+    // this promise any more, and its later rejection would be unhandled (issue #715): handled here, cleared below
+    validateResponsePromise.catch(() => {});
 
-    await publication.publish();
     try {
+        await publication.publish();
         await validateResponsePromise;
-    } catch (error) {
-        throw error;
     } finally {
+        validateResponsePromise.clear();
         cleanupChallengeVerificationListener?.();
     }
 }
