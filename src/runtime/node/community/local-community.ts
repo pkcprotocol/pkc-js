@@ -278,6 +278,8 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
         //@ts-expect-error
         this._pageGenerator = undefined;
         //@ts-expect-error
+        this._privateModQueue = undefined;
+        //@ts-expect-error
         this._challengeAnswerPromises = undefined;
         //@ts-expect-error
         this._challengeAnswerResolveReject = undefined;
