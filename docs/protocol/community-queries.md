@@ -18,26 +18,26 @@ Comments held by a challenge with `pendingApproval: true` used to be published i
 const query = await pkc.createCommunityQuery({
     communityAddress,
     signer, // a key with a role at the community
-    queries: { modQueue: true }
+    query: { name: "modQueue" }
 });
 await query.publish();
 // once "challengeverification" arrived with challengeSuccess: true
-const modQueue = query.results.modQueue; // a ModQueuePages, like community.modQueue
+const modQueue = query.result; // a ModQueuePages, like community.modQueue
 const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
 ```
 
 Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication fields:
 
 ```json
-{ "communityQuery": { "queries": { "modQueue": true }, "communityPublicKey": "...", "timestamp": 0, "protocolVersion": "...", "signature": {} } }
+{ "communityQuery": { "query": { "name": "modQueue" }, "communityPublicKey": "...", "timestamp": 0, "protocolVersion": "...", "signature": {} } }
 ```
 
 | Rule | Detail |
 |---|---|
-| `queries` is keyed by query name | One request can carry several queries |
-| A query without options is `true`, never `{}` | Empty objects are stripped from every record before it is signed (`removeNullUndefinedEmptyObjectsValuesRecursively`), so `{ modQueue: {} }` would be signed and sent as no query at all. A query that has options is an object with at least one key |
+| One query per publication | `query` is `{ name, options? }`. A client that needs two things publishes two queries. This keeps one type per field, needs no rule for duplicates or partial answers, and lets a community challenge or rate-limit by query name later |
+| `options` is absent when a query takes none | Empty objects are stripped from every record before it is signed (`removeNullUndefinedEmptyObjectsValuesRecursively`), so `options: {}` is sent as no `options`. `name` keeps `query` from ever being empty. `modQueue` takes no options |
 | Named queries only | There are no field paths. Each name is defined here and has a fixed meaning |
-| Strict | One unknown name, or one the signer has no role for, refuses the whole request. The `reason` ends with `: <queryName>` (`ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED`, `ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE`) |
+| Strict | An unknown name, or one the signer has no role for, is refused. The `reason` ends with `: <queryName>` (`ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED`, `ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE`) |
 | Refused before challenges | The check is in `checkPublicationValidity`, so a stranger costs the community one decrypt and one signature check |
 | Checked again before answering | `answerCommunityQuery` repeats the role check: an interactive challenge can hold the exchange open for minutes, and a role removed meanwhile must not be answered |
 | Challenges apply | Like every publication. `exclude.publicationType.communityQuery` excuses queries from a challenge |
@@ -48,18 +48,18 @@ Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication
 `encrypted` of the verification decrypts, with the pubsub key of the exchange, to:
 
 ```json
-{ "queryResults": { "ciphertext": "...", "iv": "...", "tag": "...", "type": "ed25519-aes-gcm" } }
+{ "queryResult": { "ciphertext": "...", "iv": "...", "tag": "...", "type": "ed25519-aes-gcm" } }
 ```
 
-`queryResults` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.signature.publicKey`, so only the signer of the query opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the signer (`createCommunityQuery(signedMessage)`, which is what the RPC server builds) leaves `results` empty and does not fail.
+`queryResult` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.signature.publicKey`, so only the signer of the query opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the signer (`createCommunityQuery(signedMessage)`, which is what the RPC server builds) leaves `result` unset and does not fail.
 
-The client decrypts it with the signer's private key and the public key that signed the verification, which is the community's. It decrypts to one entry per query:
+The client decrypts it with the signer's private key and the public key that signed the verification, which is the community's. It decrypts to the result of the query that was asked. For `modQueue`:
 
 ```json
-{ "modQueue": { "stateId": "p7Xq2mE4vT9sKc1LhR8dZw", "pageCids": { "pendingApproval": "Qm..." }, "key": "<32 bytes, base64>" } }
+{ "stateId": "p7Xq2mE4vT9sKc1LhR8dZw", "pageCids": { "pendingApproval": "Qm..." }, "key": "<32 bytes, base64>" }
 ```
 
-For an empty queue the entry is `{ "stateId": "..." }` only: no `pageCids` and no `key`, the way a record has no `modQueue` while a public queue is empty. `query.results.modQueue.pageCids` is `{}` then.
+For an empty queue the result is `{ "stateId": "..." }` only: no `pageCids` and no `key`, the way a record has no `modQueue` while a public queue is empty. `query.result.pageCids` is `{}` then.
 
 ## The private mod queue
 
@@ -118,7 +118,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 
 | File | Purpose |
 |---|---|
-| `src/publications/community-query/` | Schemas, types and the `CommunityQuery` class (decrypts `queryResults`) |
+| `src/publications/community-query/` | Schemas, types and the `CommunityQuery` class (decrypts `queryResult`) |
 | `src/pages/pages.ts` | `PrivateModQueuePages`: fetch, decrypt, verify |
 | `src/signer/encryption.ts` | `aes-256-gcm` helpers and envelope encoding |
 | `src/runtime/node/community/local-community/community-query.ts` | Answers a validated query |
@@ -127,7 +127,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 
 ## Common Mistakes
 
-- Writing `queries: { modQueue: {} }`. It is stripped before signing; use `true`.
+- Writing `queries: { modQueue: true }` or a list of queries. A publication carries one `query: { name }`; the keyed `queries` is the community record's list of what can be asked.
 - Reading `community.modQueue` on a community whose record has `queries.modQueue`. It is empty by design.
 - Editing `settings` without spreading the current ones, which silently makes the queue public.
 - Expecting the node owner to read the queue without a role. The query is authorized by `community.roles`, not by hosting the community.

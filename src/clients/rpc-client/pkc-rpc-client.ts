@@ -925,8 +925,8 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         return res;
     }
 
-    // The server runs the exchange for a query this client signed. It cannot read the answers, which the community
-    // encrypts to the signer of the query, and forwards them as it got them (issue #717)
+    // The server runs the exchange for a query this client signed. It cannot read the answer, which the community
+    // encrypts to the signer of the query, and forwards it as it got it (issue #717)
     async publishCommunityQuery(communityQuery: CommunityQueryChallengeRequestToEncryptType): Promise<RpcSubscriptionIdResult> {
         const res = await this._subscribe("publishCommunityQuery", [communityQuery], "fail");
         return res;

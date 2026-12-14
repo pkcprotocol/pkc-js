@@ -1387,7 +1387,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     }
 
     // A read of private community data, such as a mod queue the community does not publish (issue #717). The community
-    // answers in the challenge verification, encrypted to `signer`, and the answers land on `communityQuery.results`
+    // answers in the challenge verification, encrypted to `signer`, and the answer lands on `communityQuery.result`
     async createCommunityQuery(
         options: CreateCommunityQueryPublicationOptions | CommunityQueryPubsubMessagePublication | CommunityQueryJson
     ): Promise<CommunityQuery> {

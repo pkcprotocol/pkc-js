@@ -80,13 +80,13 @@ describeSkipIfRpc.sequential("Private mod queue: more than one page", async () =
         const query = await remotePKC.createCommunityQuery({
             communityAddress: community.address,
             signer: modSigner,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         const verification = new Promise((resolve) => query.once("challengeverification", resolve));
         await query.publish();
         await verification;
 
-        const modQueue = query.results.modQueue!;
+        const modQueue = query.result!;
         const readCids: string[] = [];
         const pageCids: string[] = [];
         let pageCid = modQueue.pageCids.pendingApproval as string | undefined;

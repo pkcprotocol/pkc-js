@@ -361,9 +361,9 @@ class Publication extends TypedEmitter<PublicationEvents> {
         throw Error("should be handled in comment, not publication");
     }
 
-    // Only a CommunityQuery gets a verification with `queryResults` (issue #717), and it overrides this
-    protected async _decryptQueryResultsAndUpdateProps(args: {
-        queryResults: EncryptedEncoded;
+    // Only a CommunityQuery gets a verification with `queryResult` (issue #717), and it overrides this
+    protected async _decryptQueryResultAndUpdateProps(args: {
+        queryResult: EncryptedEncoded;
         communityMessagePublicKey: Uint8Array;
     }): Promise<void> {
         throw Error("should be handled in communityQuery, not publication");
@@ -396,15 +396,15 @@ class Publication extends TypedEmitter<PublicationEvents> {
                 return;
             }
         }
-        if (verification.queryResults) {
+        if (verification.queryResult) {
             // The RPC server ran the exchange and could not read these: they are encrypted to the signer this client holds
             try {
-                await this._decryptQueryResultsAndUpdateProps({
-                    queryResults: verification.queryResults,
+                await this._decryptQueryResultAndUpdateProps({
+                    queryResult: verification.queryResult,
                     communityMessagePublicKey: verification.signature.publicKey
                 });
             } catch (e) {
-                this._log.error("_handleRpcChallengeVerification: Failed to read the query results of a challenge verification", e);
+                this._log.error("_handleRpcChallengeVerification: Failed to read the query result of a challenge verification", e);
                 await this._tearDownThenWriteFailure(e as PKCError | Error);
                 return;
             }
@@ -594,7 +594,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
                 }
 
                 try {
-                    // The verification of a query carries its answers, the verification of anything else a comment
+                    // The verification of a query carries its answer, the verification of anything else a comment
                     if (this.getType() === "communityQuery")
                         decryptedQueryVerification = parseDecryptedCommunityQueryChallengeVerification(decryptedJson);
                     else decryptedChallengeVerification = parseDecryptedChallengeVerification(decryptedJson);
@@ -654,15 +654,15 @@ class Publication extends TypedEmitter<PublicationEvents> {
                 "_handleIncomingChallengeVerificationPubsubMessage: Updated the props of this instance with challengeverification.encrypted"
             );
         }
-        if (decryptedQueryVerification?.queryResults) {
+        if (decryptedQueryVerification?.queryResult) {
             try {
-                await this._decryptQueryResultsAndUpdateProps({
-                    queryResults: decryptedQueryVerification.queryResults,
+                await this._decryptQueryResultAndUpdateProps({
+                    queryResult: decryptedQueryVerification.queryResult,
                     communityMessagePublicKey: msg.signature.publicKey
                 });
             } catch (e) {
                 log.error(
-                    "_handleIncomingChallengeVerificationPubsubMessage: Failed to read the query results of a challenge verification",
+                    "_handleIncomingChallengeVerificationPubsubMessage: Failed to read the query result of a challenge verification",
                     e
                 );
                 await this._tearDownThenWriteFailure(e as PKCError | Error);
@@ -1962,7 +1962,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
                         decryptedChallengeVerification
                     );
                     // need to remove publicatioon fields from challenge verification otherwise verifyChallengeVerification will throw
-                    const publicationFieldsToRemove = ["comment", "commentUpdate", "queryResults"] as const;
+                    const publicationFieldsToRemove = ["comment", "commentUpdate", "queryResult"] as const;
                     verificationHandling = this._handleIncomingChallengeVerificationPubsubMessage(
                         omit(decryptedChallengeVerification, publicationFieldsToRemove)
                     );

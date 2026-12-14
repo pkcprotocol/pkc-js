@@ -153,7 +153,7 @@ Each subscribe/publish method returns `{subscriptionId: number}` and streams JSO
 - `method: publishCommentEdit, params: [CommentEditChallengeRequestToEncrypt]`
 - `method: publishCommentModeration, params: [CommentModerationChallengeRequestToEncrypt]`
 - `method: publishCommunityEdit, params: [CommunityEditChallengeRequestToEncrypt]`
-- `method: publishCommunityQuery, params: [CommunityQueryChallengeRequestToEncrypt]`: a read of private community data (see `docs/protocol/community-queries.md`). The client signs the query; the server runs the exchange. The `challengeverification` event carries `queryResults` as the community sent it, an envelope encrypted to the signer of the query that the server cannot open
+- `method: publishCommunityQuery, params: [CommunityQueryChallengeRequestToEncrypt]`: a read of private community data (see `docs/protocol/community-queries.md`). The client signs the query; the server runs the exchange. The `challengeverification` event carries `queryResult` as the community sent it, an envelope encrypted to the signer of the query that the server cannot open
 - `method: publishChallengeAnswers, params: [{subscriptionId: number, challengeAnswers: {[challengeIndex: string]: string}}], result: {success: true}`: `challengeAnswers` is a non-empty object keyed by the index of the challenge each answer is for, e.g. `{"0": "1+1=2", "2": "6"}`. An array is rejected
 - [`method: communitiesSubscribe, params: []`](#communitiessubscribe)
 - [`method: settingsSubscribe, params: []`](#settingssubscribe)
