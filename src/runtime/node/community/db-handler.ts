@@ -107,6 +107,9 @@ export const createCommunityAuthorMemo = (): CommunityAuthorMemo => ({
 
 // Per-connection temp table holding the rowids of the comments the update cycle has to recalculate (issue #355)
 const COMMENTS_TO_UPDATE_TEMP_TABLE = "temp.commentsToUpdate";
+// SQLite matches expression indexes by the expression itself. A malformed legacy row must not
+// prevent opening the database to run the migration sweeps.
+const COMMENT_SIGNATURE_SQL = "CASE WHEN json_valid(signature) THEN json_extract(signature, '$.signature') END";
 
 const TABLES = Object.freeze({
     COMMENTS: "comments",
@@ -588,6 +591,34 @@ export class DbHandler {
         this._db.exec(`CREATE INDEX IF NOT EXISTS idx_comments_postCid ON ${TABLES.COMMENTS}(postCid)`);
     }
 
+    // A new comment checks for duplicates before and after the challenge (#653). SQLite needs an index
+    // for each side of the signature OR, and likewise for the author address/domain lookup in moderation.
+    // Match the predicates of the two MAX queries so SQLite can read the last eligible number directly.
+    private _createPublicationIndexes() {
+        const notPending = this._pendingApprovalClause(TABLES.COMMENTS);
+        this._db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_comments_signature ON ${TABLES.COMMENTS}(${COMMENT_SIGNATURE_SQL});
+            CREATE INDEX IF NOT EXISTS idx_comments_originalCommentSignatureEncoded
+                ON ${TABLES.COMMENTS}(originalCommentSignatureEncoded) WHERE originalCommentSignatureEncoded IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_comments_number
+                ON ${TABLES.COMMENTS}(number) WHERE number IS NOT NULL AND ${notPending};
+            CREATE INDEX IF NOT EXISTS idx_comments_postNumber
+                ON ${TABLES.COMMENTS}(postNumber) WHERE postNumber IS NOT NULL AND depth = 0 AND ${notPending};
+            CREATE INDEX IF NOT EXISTS idx_comments_pendingApproval
+                ON ${TABLES.COMMENTS}(pendingApproval) WHERE pendingApproval = 1;
+            CREATE INDEX IF NOT EXISTS idx_commentModerations_targetAuthorSignerAddress
+                ON ${TABLES.COMMENT_MODERATIONS}(targetAuthorSignerAddress) WHERE targetAuthorSignerAddress IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_commentModerations_targetAuthorDomain
+                ON ${TABLES.COMMENT_MODERATIONS}(targetAuthorDomain) WHERE targetAuthorDomain IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_postBuckets
+                ON ${TABLES.COMMENT_UPDATES}(postUpdatesBucket, cid) WHERE postUpdatesBucket IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_disapproved
+                ON ${TABLES.COMMENT_UPDATES}(cid) WHERE approved = 0 OR approved = 'false';
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_removedOrEdited
+                ON ${TABLES.COMMENT_UPDATES}(cid) WHERE removed IS TRUE OR edit IS NOT NULL;
+        `);
+    }
+
     private _createVotesTable(tableName: string) {
         this._db.exec(`
             CREATE TABLE IF NOT EXISTS ${tableName} (
@@ -811,6 +842,7 @@ export class DbHandler {
 
         this._createCommentsIndexes(); // idempotent; the migration loop above recreates the tables without them
         this._createAuthorIndexes();
+        this._createPublicationIndexes();
 
         if (needToMigrate) {
             // Before the sweeps below, so they do not verify rows that are about to go
@@ -2387,7 +2419,7 @@ export class DbHandler {
         const row = this._db
             .prepare(
                 `SELECT 1 FROM ${TABLES.COMMENTS}
-                 WHERE json_extract(signature, '$.signature') = ?
+                 WHERE ${COMMENT_SIGNATURE_SQL} = ?
                     OR originalCommentSignatureEncoded = ?
                  LIMIT 1`
             )
@@ -2396,10 +2428,12 @@ export class DbHandler {
     }
 
     queryCommentBySignatureEncoded(signatureEncoded: string): CommentsTableRow | undefined {
+        // Keep the first stored match even if an older row matches the second branch of the OR.
         const row = this._prepareCached(
             `SELECT * FROM ${TABLES.COMMENTS}
-                 WHERE json_extract(signature, '$.signature') = ?
+                 WHERE ${COMMENT_SIGNATURE_SQL} = ?
                     OR originalCommentSignatureEncoded = ?
+                 ORDER BY rowid
                  LIMIT 1`
         ).get(signatureEncoded, signatureEncoded) as CommentsTableRow | undefined;
         if (!row) return undefined;
