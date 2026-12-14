@@ -802,9 +802,11 @@ async function runChallengeExchangeIfNeeded(
     }
 
     // In the turn the exchange stops being one that is being decided, so a stop always finds a request either there
-    // (and ends its exchange) or marked here (and does not wait for its publication to be stored)
+    // (and ends its exchange) or past it. A stop waits for a request past it until its publication is stored and
+    // verified, except an accepted CommunityEdit, marked here (see ChallengeRequestBeingHandled.acceptedCommunityEdit)
     const requestBeingHandled = community._challengeRequestsBeingHandled?.get(answerPromiseKey);
-    if (requestBeingHandled && challengeVerification.challengeSuccess) requestBeingHandled.accepted = true;
+    if (requestBeingHandled && challengeVerification.challengeSuccess && decryptedRequestWithCommunityAuthor.communityEdit)
+        requestBeingHandled.acceptedCommunityEdit = true;
     return challengeVerification;
 }
 
@@ -849,7 +851,7 @@ export async function handleChallengeRequest(community: LocalCommunity, request:
     let markHandled!: () => void;
     const requestBeingHandled: ChallengeRequestBeingHandled = {
         pubsubTopic: challengeExchangePubsubTopic(community),
-        accepted: false,
+        acceptedCommunityEdit: false,
         handled: new Promise<void>((resolve) => (markHandled = resolve))
     };
     const requestsBeingHandled = (community._challengeRequestsBeingHandled ??= new Map());

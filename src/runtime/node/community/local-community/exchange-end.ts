@@ -20,9 +20,11 @@ export type ChallengeRequestBeingHandled = {
     // The topic the community ran its challenge exchange on when the request arrived, undefined when the exchange was
     // off (settings.disablePubsubChallengeExchange). Everything the exchange publishes goes out on it.
     pubsubTopic: string | undefined;
-    // The exchange passed, and its publication is being stored. A stop does not wait for such a request: storing a
-    // CommunityEdit calls edit(), which waits in the operation queue behind that very stop.
-    accepted: boolean;
+    // The exchange passed and its publication is a CommunityEdit, which is being stored. A stop does not wait for such
+    // a request: storing a CommunityEdit calls edit(), which waits in the operation queue behind that very stop. Any
+    // other accepted publication is stored straight into the DB, which the stop closes, so the stop waits for it: a
+    // stop that did not lost the publication to the closed DB and told its author after stop() resolved (issue #721).
+    acceptedCommunityEdit: boolean;
     // Settles once the handler has unwound. Never rejects.
     handled: Promise<void>;
 };
@@ -49,13 +51,15 @@ export function endChallengeExchangesBeingDecided(community: LocalCommunity, rea
 }
 
 // Waits until the community is handling no challenge request any more, for at most
-// community._maxMsStopWaitsForChallengeRequests. Called by a stop, which has failed each of them (see stopCommunity),
-// so what is waited for is their failed verifications going out. A request that arrives during the wait is waited for
-// too. One whose exchange passed is not (see ChallengeRequestBeingHandled.accepted).
+// community._maxMsStopWaitsForChallengeRequests. Called by a stop, which has failed each exchange still being decided
+// (see stopCommunity), so what is waited for is their failed verifications going out, and the accepted publications
+// being stored and verified. A request that arrives during the wait is waited for too. An accepted CommunityEdit is
+// not (see ChallengeRequestBeingHandled.acceptedCommunityEdit).
 export async function waitForChallengeRequestsBeingHandled(community: LocalCommunity): Promise<void> {
-    const notAccepted = () => [...(community._challengeRequestsBeingHandled?.values() ?? [])].filter((request) => !request.accepted);
+    const toWaitFor = () =>
+        [...(community._challengeRequestsBeingHandled?.values() ?? [])].filter((request) => !request.acceptedCommunityEdit);
     const deadline = Date.now() + community._maxMsStopWaitsForChallengeRequests;
-    for (let waitingFor = notAccepted(); waitingFor.length > 0; waitingFor = notAccepted()) {
+    for (let waitingFor = toWaitFor(); waitingFor.length > 0; waitingFor = toWaitFor()) {
         const msLeft = deadline - Date.now();
         if (msLeft <= 0) {
             community._log.error(
