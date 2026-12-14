@@ -176,6 +176,7 @@ type CommunityRecordBuild = {
     newIpns: Omit<CommunityIpfsType, "signature">;
     newPostsAllPageCids: Record<string, string[]> | undefined;
     newModQueue: Awaited<ReturnType<LocalCommunity["_pageGenerator"]["generateModQueuePages"]>>;
+    combinedHashOfPendingCommentsCids: string;
     editIdsToIncludeInNextUpdate: (string | undefined)[];
 };
 
@@ -199,7 +200,10 @@ async function calculateNextCommunityRecord(
     if (cidsUpdatedInThisCycle.length > 0) community._dbHandler.markCommentsAsPublishedToPostUpdates(cidsUpdatedInThisCycle);
 
     const newPostUpdates = await community._calculateNewPostUpdates();
-    const newModQueue = await community._pageGenerator.generateModQueuePages();
+    // A private mod queue (settings.queries.modQueue, issue #717) is not published: the record carries only who may ask
+    // for it and a random value that changes when it does. Its pages are built when a moderator asks
+    const privateModQueue = await community._privateModQueue.queriesForRecord();
+    const newModQueue = privateModQueue ? undefined : await community._pageGenerator.generateModQueuePages();
 
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
@@ -239,7 +243,9 @@ async function calculateNextCommunityRecord(
             statsCid,
             updatedAt,
             postUpdates: newPostUpdates,
-            protocolVersion: env.PROTOCOL_VERSION
+            protocolVersion: env.PROTOCOL_VERSION,
+            // Derived on every build, like pubsubTopic above: undefined drops it from the record once the queue is public
+            queries: privateModQueue ? { modQueue: privateModQueue } : undefined
         })
     };
 
@@ -281,7 +287,22 @@ async function calculateNextCommunityRecord(
         community.modQueue.resetPages();
     }
 
-    return { log, latestPost, latestComment, newIpns, newPostsAllPageCids, newModQueue, editIdsToIncludeInNextUpdate };
+    // What requireCommunityUpdateIfModQueueChanged compares against. A private queue generates no pages here, so the
+    // cids of its pending comments are read as that check reads them
+    const combinedHashOfPendingCommentsCids = privateModQueue
+        ? community._dbHandler.queryCombinedHashOfPendingComments()
+        : newModQueue?.combinedHashOfCids || sha256("");
+
+    return {
+        log,
+        latestPost,
+        latestComment,
+        newIpns,
+        newPostsAllPageCids,
+        newModQueue,
+        combinedHashOfPendingCommentsCids,
+        editIdsToIncludeInNextUpdate
+    };
 }
 
 // Phase 2: sign and run schema/signature validation, returning the final record.
@@ -357,7 +378,7 @@ async function publishCommunityRecordToIpns(
     newCommunityRecord: CommunityIpfsType,
     cycleStartedAtMs: number
 ): Promise<void> {
-    const { log, newIpns, newModQueue, editIdsToIncludeInNextUpdate } = build;
+    const { log, newIpns, combinedHashOfPendingCommentsCids, editIdsToIncludeInNextUpdate } = build;
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
     const contentToPublish = deterministicStringify(newCommunityRecord);
@@ -502,7 +523,7 @@ async function publishCommunityRecordToIpns(
         );
     }
 
-    community._combinedHashOfPendingCommentsCids = newModQueue?.combinedHashOfCids || sha256("");
+    community._combinedHashOfPendingCommentsCids = combinedHashOfPendingCommentsCids;
 
     log.trace(
         "_resolveIpnsAndLogIfPotentialProblematicSequence: Updated combined hash of pending comments to",

@@ -172,6 +172,8 @@ function createTestCommunity(overrides: { address?: string } = {}): { community:
             generateModQueuePages: vi.fn().mockResolvedValue(undefined),
             generateCommunityPosts: vi.fn().mockResolvedValue(undefined)
         },
+        // a public mod queue: the record build asks, and gets nothing to publish under `queries` (issue #717)
+        _privateModQueue: { queriesForRecord: vi.fn().mockResolvedValue(undefined), reset: vi.fn() },
         signer: {
             ipnsKeyName: "test-key",
             address: "12D3KooStubAddress",

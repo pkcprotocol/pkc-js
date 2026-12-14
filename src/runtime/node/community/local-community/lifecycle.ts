@@ -784,6 +784,8 @@ async function stopCommunity(community: LocalCommunity, exchangeEndReason: Chall
                 // community that never starts again would otherwise leak its queued pins forever.
                 // The loop has ended, so a pin it made and never named in a stored row or record is left for good
                 community._dbHandler.queuePinsLeftUnreferenced();
+                // The pages of a private mod queue go with the rest below, so the key that opens them is dropped too
+                community._privateModQueue?.reset();
                 await unpinStaleCids(community, { bypassGracePeriod: true });
             } catch (e) {
                 log.error("stop: Failed to unpin stale cids and remove mfs paths before stopping", e);

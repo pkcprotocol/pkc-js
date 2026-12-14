@@ -18,6 +18,7 @@ const isPost = (request: DecryptedChallengeRequestMessageTypeWithCommunityAuthor
 const isCommentEdit = (request: DecryptedChallengeRequestMessageTypeWithCommunityAuthor) => Boolean(request.commentEdit);
 const isCommentModeration = (request: DecryptedChallengeRequestMessageTypeWithCommunityAuthor) => Boolean(request.commentModeration);
 const isCommunityEdit = (request: DecryptedChallengeRequestMessageTypeWithCommunityAuthor) => Boolean(request.communityEdit);
+const isCommunityQuery = (request: DecryptedChallengeRequestMessageTypeWithCommunityAuthor) => Boolean(request.communityQuery);
 
 const testPublicationType = (
     excludePublicationType: Exclude["publicationType"] | undefined,
@@ -44,6 +45,9 @@ const testPublicationType = (
     if (excludePublicationType.communityEdit && isCommunityEdit(request)) {
         return true;
     }
+    if (excludePublicationType.communityQuery && isCommunityQuery(request)) {
+        return true;
+    }
     return false;
 };
 
@@ -54,6 +58,7 @@ export {
     isCommentEdit,
     isCommentModeration,
     isCommunityEdit,
+    isCommunityQuery,
     testPublicationType,
     testScore,
     testFirstCommentTimestamp

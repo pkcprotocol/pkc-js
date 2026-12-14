@@ -53,7 +53,7 @@ All in `src/pubsub-messages/schema.ts`:
 | `ChallengeRequestMessage`      | `ChallengeRequestMessageSchema`      | `DecryptedChallengeRequestSchema`: contains the publication + challenge options         |
 | `ChallengeMessage`             | `ChallengeMessageSchema`             | `DecryptedChallengeSchema`: contains `challenges`, a record keyed by challenge index, to solve |
 | `ChallengeAnswerMessage`       | `ChallengeAnswerMessageSchema`       | `DecryptedChallengeAnswerSchema`: contains `challengeAnswers`, a record keyed by challenge index |
-| `ChallengeVerificationMessage` | `ChallengeVerificationMessageSchema` | `DecryptedChallengeVerificationSchema`: contains `comment` + `commentUpdate` on success |
+| `ChallengeVerificationMessage` | `ChallengeVerificationMessageSchema` | `DecryptedChallengeVerificationSchema`: contains `comment` + `commentUpdate` on success. For a `communityQuery`, `DecryptedCommunityQueryChallengeVerificationSchema`: contains `queryResults`, a second envelope encrypted to the signer of the query (see [community-queries.md](community-queries.md)) |
 
 ## Encryption
 

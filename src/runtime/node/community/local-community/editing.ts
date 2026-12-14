@@ -11,6 +11,7 @@ import { parseCommunityEditOptionsSchemaWithPKCErrorIfItFails } from "../../../.
 import { findStartedCommunity, trackStartedCommunity } from "../../../../pkc/tracked-instance-registry-util.js";
 import { getCommunityChallengeFromCommunityChallengeSettings } from "../challenges/index.js";
 import { buildChallengeValidationCommunity, throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
+import { throwIfPrivateModQueueHasNoChallengeExchange } from "./private-mod-queue.js";
 import { derivePublicPageSorts, lookupPageSortFactories, resolvePageSortsOrThrow, type ResolvedPageSorts } from "../page-sorts/index.js";
 import type {
     CommunityEditOptions,
@@ -133,6 +134,7 @@ export async function throwIfEditLeavesChallengesInvalid({
 }): Promise<void> {
     // settings is replaced wholesale by an edit that carries it
     const settingsAfterEdit = edit.settings ?? community.settings;
+    throwIfPrivateModQueueHasNoChallengeExchange(settingsAfterEdit); // issue #717
     const communityAfterEdit = buildChallengeValidationCommunity({
         ...community.toJSONInternalRpcBeforeFirstUpdate().localCommunity,
         ...edit,

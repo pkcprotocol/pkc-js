@@ -16,6 +16,10 @@ import type {
     CommunityEditPublicationPubsubMessageWithCommunityAuthor,
     CommunityEditPubsubMessagePublication
 } from "../publications/community-edit/types.js";
+import type {
+    CommunityQueryPublicationPubsubMessageWithCommunityAuthor,
+    CommunityQueryPubsubMessagePublication
+} from "../publications/community-query/types.js";
 import type { VotePubsubMessagePublication, VotePubsubMessageWithCommunityAuthor } from "../publications/vote/types.js";
 import type { PubsubSignature } from "../signer/types.js";
 import type { RuntimeAuthorWithCommentUpdateType } from "../types.js";
@@ -33,7 +37,9 @@ import {
     DecryptedChallengeRequestPublicationSchema,
     DecryptedChallengeRequestSchema,
     DecryptedChallengeSchema,
-    DecryptedChallengeVerificationSchema
+    DecryptedChallengeVerificationSchema,
+    DecryptedCommunityQueryChallengeVerificationSchema,
+    EncryptedEncodedSchema
 } from "./schema.js";
 
 import { z } from "zod";
@@ -48,12 +54,16 @@ export type DecryptedChallengeRequest = z.infer<typeof DecryptedChallengeRequest
 export type DecryptedChallengeRequestMessageType = DecryptedChallengeRequest & ChallengeRequestMessageType;
 
 export interface DecryptedChallengeRequestMessageTypeWithCommunityAuthor
-    extends Omit<DecryptedChallengeRequestMessageType, "comment" | "vote" | "commentEdit" | "commentModeration" | "communityEdit"> {
+    extends Omit<
+        DecryptedChallengeRequestMessageType,
+        "comment" | "vote" | "commentEdit" | "commentModeration" | "communityEdit" | "communityQuery"
+    > {
     vote?: VotePubsubMessageWithCommunityAuthor;
     comment?: CommentPubsubMessageWithCommunityAuthor;
     commentEdit?: CommentEditPubsubMessagePublicationWithCommunityAuthor;
     commentModeration?: CommentModerationPubsubMessagePublicationWithCommunityAuthor;
     communityEdit?: CommunityEditPublicationPubsubMessageWithCommunityAuthor;
+    communityQuery?: CommunityQueryPublicationPubsubMessageWithCommunityAuthor;
 }
 
 export type PublicationFromDecryptedChallengeRequest = NonNullable<
@@ -62,6 +72,7 @@ export type PublicationFromDecryptedChallengeRequest = NonNullable<
     | CommentEditPubsubMessagePublication
     | CommentModerationPubsubMessagePublication
     | CommunityEditPubsubMessagePublication
+    | CommunityQueryPubsubMessagePublication
 >;
 
 export type PublicationWithCommunityAuthorFromDecryptedChallengeRequest = PublicationFromDecryptedChallengeRequest & {
@@ -99,7 +110,12 @@ export type ChallengeVerificationMessageType = z.infer<typeof ChallengeVerificat
 
 export type DecryptedChallengeVerification = z.infer<typeof DecryptedChallengeVerificationSchema>;
 
-export type DecryptedChallengeVerificationMessageType = ChallengeVerificationMessageType & Partial<DecryptedChallengeVerification>;
+// The verification of a communityQuery decrypts to this, not to a comment (issue #717)
+export type DecryptedCommunityQueryChallengeVerification = z.infer<typeof DecryptedCommunityQueryChallengeVerificationSchema>;
+
+export type DecryptedChallengeVerificationMessageType = ChallengeVerificationMessageType &
+    Partial<DecryptedChallengeVerification> &
+    Partial<DecryptedCommunityQueryChallengeVerification>;
 
 // Challenge verification native types
 
@@ -113,12 +129,7 @@ export type PubsubMessage =
 
 // encoded for rpc here
 
-export type EncryptedEncoded = {
-    ciphertext: string; // base64
-    iv: string; // base64
-    tag: string; // base64
-    type: string; // ed25519-aes-gcm for now
-};
+export type EncryptedEncoded = z.infer<typeof EncryptedEncodedSchema>; // ciphertext, iv and tag are base64
 
 export interface EncodedPubsubSignature extends Omit<PubsubSignature, "signature" | "publicKey"> {
     signature: string; // base64
