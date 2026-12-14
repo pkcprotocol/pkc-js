@@ -51,17 +51,17 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         const query = await remotePKC.createCommunityQuery({
             communityAddress: community.address,
             signer: modSigner,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         const verification = new Promise((resolve) => query.once("challengeverification", resolve));
         await query.publish();
         await verification;
-        const answer = query.raw.queryResults?.modQueue;
+        const answer = query.raw.queryResult;
         if (!answer) throw Error("the query was not answered: " + JSON.stringify(query.publishingState));
         const commentCids: string[] = [];
-        let pageCid = query.results.modQueue!.pageCids.pendingApproval as string | undefined;
+        let pageCid = query.result!.pageCids.pendingApproval as string | undefined;
         while (pageCid) {
-            const page = await query.results.modQueue!.getPage({ cid: pageCid });
+            const page = await query.result!.getPage({ cid: pageCid });
             commentCids.push(...page.comments.map((comment) => comment.cid));
             pageCid = page.nextCid;
         }

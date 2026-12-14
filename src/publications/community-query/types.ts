@@ -3,7 +3,6 @@ import {
     CommunityQueryPublicationChallengeRequestToEncryptSchema,
     CommunityQueryPublicationSignedPropertyNames,
     CommunityQueryPubsubMessagePublicationSchema,
-    CommunityQueryResultsSchema,
     CreateCommunityQueryPublicationOptionsSchema,
     ModQueueQueryResultSchema
 } from "./schema.js";
@@ -34,5 +33,5 @@ export interface CommunityQueryPublicationPubsubMessageWithCommunityAuthor exten
 
 export type ModQueueQueryResult = z.infer<typeof ModQueueQueryResultSchema>;
 
-// The wire form of the answers, as the community encrypts them to the signer of the query
-export type CommunityQueryResultsWire = z.infer<typeof CommunityQueryResultsSchema>;
+// The wire form of the answer, as the community encrypts it to the signer of the query. One member per query name
+export type CommunityQueryResultWire = ModQueueQueryResult;

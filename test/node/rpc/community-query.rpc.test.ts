@@ -36,7 +36,7 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         const query = await clientPKC.createCommunityQuery({
             communityAddress: community.address,
             signer,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         const challengeVerificationPromise = new Promise<DecryptedChallengeVerificationMessageType>((resolve) =>
             query.once("challengeverification", resolve)
@@ -91,16 +91,16 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         expect(community.modQueue.pageCids).to.deep.equal({});
     });
 
-    it("a moderator reads the queue through the RPC server, which cannot read the answers", async () => {
+    it("a moderator reads the queue through the RPC server, which cannot read the answer", async () => {
         const { comment } = await publishCommentToModQueue({ community, pkc: clientPKC, commentProps: pendingApprovalCommentProps });
 
         const { query, challengeVerification } = await publishQuery(modSigner);
         expect(challengeVerification.challengeSuccess).to.be.true;
-        expect(challengeVerification.queryResults).to.have.keys(["ciphertext", "iv", "tag", "type"]);
+        expect(challengeVerification.queryResult).to.have.keys(["ciphertext", "iv", "tag", "type"]);
 
         // the client, which holds the signer, read the answers and decrypts the page it fetched through the server
-        const modQueue = query.results.modQueue!;
-        expect(query.raw.queryResults!.modQueue!.key).to.be.a("string");
+        const modQueue = query.result!;
+        expect(query.raw.queryResult!.key).to.be.a("string");
         const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
         expect(page.comments.map((pending) => pending.cid)).to.deep.equal([comment.cid]);
         expect(page.comments[0].pendingApproval).to.be.true;
@@ -109,8 +109,8 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         const serverSideQuery = serverSideQueries.at(-1)!;
         expect(serverSideQuery.signer).to.be.undefined;
         expect(serverSideQuery.publishingState).to.equal("succeeded");
-        expect(serverSideQuery.raw.queryResults).to.be.undefined;
-        expect(serverSideQuery.results.modQueue).to.be.undefined;
+        expect(serverSideQuery.raw.queryResult).to.be.undefined;
+        expect(serverSideQuery.result).to.be.undefined;
 
         // what the server can fetch for the client is the envelope, which does not show the comment
         const { content } = await clientPKC.fetchCid({ cid: modQueue.pageCids.pendingApproval });
@@ -123,6 +123,6 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         expect(challengeVerification.challengeSuccess).to.be.false;
         expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: modQueue`);
         expect(query.publishingState).to.equal("failed");
-        expect(query.results.modQueue).to.be.undefined;
+        expect(query.result).to.be.undefined;
     });
 });

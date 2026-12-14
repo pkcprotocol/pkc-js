@@ -667,9 +667,8 @@ export function modQueueQueryRoles(community: LocalCommunity): string[] | undefi
     return modQueueSettings.roles ?? [...defaultModQueueQueryRoles];
 }
 
-// A query is refused as a whole (issue #717): one name this community does not answer, or one its signer has no role
-// for, fails the request, and the reason names it. Nothing is answered in part, so a client never has to tell which of
-// its queries came back. It runs here, before any challenge, so a stranger costs the community one signature check
+// A query this community does not answer, or one its signer has no role for, is refused with a reason that names it
+// (issue #717). It runs here, before any challenge, so a stranger costs the community one signature check
 async function checkCommunityQueryPublication(
     community: LocalCommunity,
     request: DecryptedChallengeRequestMessageType,
@@ -680,18 +679,17 @@ async function checkCommunityQueryPublication(
     if (intersection(CommunityQueryPublicationPubsubReservedFields, keys(communityQuery)).length > 0)
         return messages.ERR_COMMUNITY_QUERY_HAS_RESERVED_FIELD;
 
-    for (const queryName of keys(communityQuery.queries)) {
-        const rolesAllowedToAsk = queryName === "modQueue" ? modQueueQueryRoles(community) : undefined;
-        if (!rolesAllowedToAsk) return `${messages.ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED}: ${queryName}`;
-        const roleMatch = await matchPublicationAuthorAgainstRoles({
-            community,
-            rolesToCheckAgainst: rolesAllowedToAsk,
-            authorIdentityMatcher
-        });
-        if (!roleMatch.matched) {
-            if (roleMatch.nameFailure) return roleMatch.nameFailure.reason;
-            return `${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: ${queryName}`;
-        }
+    const queryName = communityQuery.query.name;
+    const rolesAllowedToAsk = queryName === "modQueue" ? modQueueQueryRoles(community) : undefined;
+    if (!rolesAllowedToAsk) return `${messages.ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED}: ${queryName}`;
+    const roleMatch = await matchPublicationAuthorAgainstRoles({
+        community,
+        rolesToCheckAgainst: rolesAllowedToAsk,
+        authorIdentityMatcher
+    });
+    if (!roleMatch.matched) {
+        if (roleMatch.nameFailure) return roleMatch.nameFailure.reason;
+        return `${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: ${queryName}`;
     }
     return undefined;
 }

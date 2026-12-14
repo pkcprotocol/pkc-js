@@ -26,20 +26,20 @@ async function publishQuery({
     pkc,
     communityAddress,
     signer,
-    queries = { modQueue: true }
+    query = { name: "modQueue" }
 }: {
     pkc: PKCType;
     communityAddress: string;
     signer: SignerType;
-    queries?: Record<string, true>;
+    query?: { name: string; options?: Record<string, unknown> };
 }): Promise<{ query: CommunityQuery; challengeVerification: DecryptedChallengeVerificationMessageType }> {
-    const query = await pkc.createCommunityQuery({ communityAddress, signer, queries });
+    const communityQuery = await pkc.createCommunityQuery({ communityAddress, signer, query });
     const challengeVerificationPromise = new Promise<DecryptedChallengeVerificationMessageType>((resolve) =>
-        query.once("challengeverification", resolve)
+        communityQuery.once("challengeverification", resolve)
     );
-    await query.publish();
+    await communityQuery.publish();
     const challengeVerification = await challengeVerificationPromise;
-    return { query, challengeVerification };
+    return { query: communityQuery, challengeVerification };
 }
 
 // LocalCommunity-only: the tests read the community's private settings and its in-process state, which an RPC client
@@ -110,8 +110,8 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
             signer: modSigner
         });
         expect(challengeVerification.challengeSuccess).to.be.true;
-        expect(query.raw.queryResults?.modQueue).to.deep.equal({ stateId: community.queries?.modQueue?.stateId });
-        expect(query.results.modQueue?.pageCids).to.deep.equal({});
+        expect(query.raw.queryResult).to.deep.equal({ stateId: community.queries?.modQueue?.stateId });
+        expect(query.result?.pageCids).to.deep.equal({});
     });
 
     let pendingCommentCid: string;
@@ -139,11 +139,11 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         });
         expect(challengeVerification.challengeSuccess).to.be.true;
         // the answers are encrypted to the signer: the verification carries an envelope, not the answers
-        expect(challengeVerification.queryResults).to.have.keys(["ciphertext", "iv", "tag", "type"]);
-        expect(challengeVerification.queryResults!.type).to.equal("ed25519-aes-gcm");
+        expect(challengeVerification.queryResult).to.have.keys(["ciphertext", "iv", "tag", "type"]);
+        expect(challengeVerification.queryResult!.type).to.equal("ed25519-aes-gcm");
 
-        const modQueue = query.results.modQueue!;
-        expect(query.raw.queryResults!.modQueue!.stateId).to.equal(stateIdWithOnePending);
+        const modQueue = query.result!;
+        expect(query.raw.queryResult!.stateId).to.equal(stateIdWithOnePending);
         expect(modQueue.pageCids.pendingApproval).to.be.a("string");
         const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
         expect(page.comments.map((comment) => comment.cid)).to.deep.equal([pendingCommentCid]);
@@ -153,7 +153,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
 
     it("the page on IPFS is an aes-256-gcm envelope that does not show the comment", async () => {
         const { query } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
-        const pageCid = query.results.modQueue!.pageCids.pendingApproval;
+        const pageCid = query.result!.pageCids.pendingApproval;
         const { content } = await remotePKC.fetchCid({ cid: pageCid });
         const envelope = JSON.parse(content);
         expect(envelope).to.have.keys(["ciphertext", "iv", "tag", "type"]);
@@ -165,7 +165,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
     it("two queries while nothing changed get the same stateId, page and key", async () => {
         const first = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
         const second = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
-        expect(second.query.raw.queryResults!.modQueue).to.deep.equal(first.query.raw.queryResults!.modQueue);
+        expect(second.query.raw.queryResult).to.deep.equal(first.query.raw.queryResult);
     });
 
     it("refuses a signer without a role, naming the query", async () => {
@@ -176,8 +176,8 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         });
         expect(challengeVerification.challengeSuccess).to.be.false;
         expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: modQueue`);
-        expect(challengeVerification.queryResults).to.be.undefined;
-        expect(query.results.modQueue).to.be.undefined;
+        expect(challengeVerification.queryResult).to.be.undefined;
+        expect(query.result).to.be.undefined;
     });
 
     it("refuses a query signed with the community's own key while that key holds no role", async () => {
@@ -190,55 +190,68 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         });
         expect(challengeVerification.challengeSuccess).to.be.false;
         expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: modQueue`);
-        expect(challengeVerification.queryResults).to.be.undefined;
+        expect(challengeVerification.queryResult).to.be.undefined;
         expect(query.publishingState).to.equal("failed");
     });
 
-    it("refuses the whole request when one query is unknown", async () => {
+    it("refuses a query the community does not answer, with a reason that names it", async () => {
         const { query, challengeVerification } = await publishQuery({
             pkc: remotePKC,
             communityAddress: community.address,
             signer: modSigner,
-            queries: { modQueue: true, notAQuery: true }
+            query: { name: "notAQuery" }
         });
         expect(challengeVerification.challengeSuccess).to.be.false;
         expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED}: notAQuery`);
-        expect(query.results.modQueue).to.be.undefined;
+        expect(query.result).to.be.undefined;
     });
 
-    it("createCommunityQuery refuses an empty options object, which would be stripped before signing", async () => {
-        for (const queries of [{ modQueue: {} }, {}]) {
+    it("createCommunityQuery refuses a query without a name, a list of queries and an unknown field", async () => {
+        const invalidQueries: unknown[] = [{}, { options: {} }, { name: "" }, [{ name: "modQueue" }], { name: "modQueue", extra: true }];
+        for (const query of invalidQueries) {
             try {
                 await remotePKC.createCommunityQuery({
                     communityAddress: community.address,
                     signer: modSigner,
-                    queries: queries as Record<string, true>
+                    query: query as { name: string }
                 });
-                expect.fail("createCommunityQuery should have thrown for " + JSON.stringify(queries));
+                expect.fail("createCommunityQuery should have thrown for " + JSON.stringify(query));
             } catch (e) {
                 expect((e as { code?: string }).code).to.equal("ERR_INVALID_CREATE_COMMUNITY_QUERY_ARGS_SCHEMA");
             }
         }
     });
 
-    it("the signed query carries queries.modQueue as true and signs it", async () => {
+    it("a query with empty options is signed and answered as a query without options", async () => {
+        const { query, challengeVerification } = await publishQuery({
+            pkc: remotePKC,
+            communityAddress: community.address,
+            signer: modSigner,
+            query: { name: "modQueue", options: {} }
+        });
+        expect(query.raw.pubsubMessageToPublish!.query).to.deep.equal({ name: "modQueue" });
+        expect(challengeVerification.challengeSuccess).to.be.true;
+        expect(query.result).to.exist;
+    });
+
+    it("the signed query carries query.name and signs query", async () => {
         const query = await remotePKC.createCommunityQuery({
             communityPublicKey: community.publicKey,
             signer: modSigner,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         const signed = query.raw.pubsubMessageToPublish!;
-        expect(signed.queries).to.deep.equal({ modQueue: true });
-        expect(signed.signature.signedPropertyNames).to.include("queries");
+        expect(signed.query).to.deep.equal({ name: "modQueue" });
+        expect(signed.signature.signedPropertyNames).to.include("query");
         expect(query.getType()).to.equal("communityQuery");
     });
 
-    it("an instance without the signer's key cannot read the answers", async () => {
+    it("an instance without the signer's key cannot read the answer", async () => {
         // What an RPC server holds: the signed query, not the signer. It runs the exchange and forwards the envelope
         const signed = await remotePKC.createCommunityQuery({
             communityPublicKey: community.publicKey,
             signer: modSigner,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         expect(signed.raw.pubsubMessageToPublish).to.be.an("object"); // signed at creation: the community's key was known
         const withoutSigner = await remotePKC.createCommunityQuery(signed.raw.pubsubMessageToPublish!);
@@ -249,9 +262,9 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         await withoutSigner.publish();
         const challengeVerification = await verificationPromise;
         expect(challengeVerification.challengeSuccess).to.be.true;
-        expect(challengeVerification.queryResults).to.have.keys(["ciphertext", "iv", "tag", "type"]);
-        expect(withoutSigner.raw.queryResults).to.be.undefined;
-        expect(withoutSigner.results.modQueue).to.be.undefined;
+        expect(challengeVerification.queryResult).to.have.keys(["ciphertext", "iv", "tag", "type"]);
+        expect(withoutSigner.raw.queryResult).to.be.undefined;
+        expect(withoutSigner.result).to.be.undefined;
     });
 
     it("restricting settings.queries.modQueue.roles to admin refuses a moderator and changes the stateId", async () => {
@@ -271,7 +284,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
 
         const asAdmin = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
         expect(asAdmin.challengeVerification.challengeSuccess).to.be.true;
-        const page = await asAdmin.query.results.modQueue!.getPage({ cid: asAdmin.query.results.modQueue!.pageCids.pendingApproval });
+        const page = await asAdmin.query.result!.getPage({ cid: asAdmin.query.result!.pageCids.pendingApproval });
         expect(page.comments.map((comment) => comment.cid)).to.deep.equal([pendingCommentCid]);
     });
 
@@ -293,7 +306,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         const challenged = await remotePKC.createCommunityQuery({
             communityAddress: community.address,
             signer: adminSigner,
-            queries: { modQueue: true }
+            query: { name: "modQueue" }
         });
         const challengeReceived = new Promise<void>((resolve) =>
             challenged.once("challenge", () => {
@@ -307,7 +320,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         await challenged.publish();
         await challengeReceived;
         expect((await verification).challengeSuccess).to.be.true;
-        expect(challenged.results.modQueue!.pageCids.pendingApproval).to.be.a("string");
+        expect(challenged.result!.pageCids.pendingApproval).to.be.a("string");
 
         await community.edit({
             settings: {
@@ -332,8 +345,8 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
             predicate: async () => community.queries?.modQueue?.stateId !== stateIdBefore
         });
         const { query } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
-        expect(query.raw.queryResults!.modQueue).to.deep.equal({ stateId: community.queries!.modQueue!.stateId });
-        expect(query.results.modQueue!.pageCids).to.deep.equal({});
+        expect(query.raw.queryResult).to.deep.equal({ stateId: community.queries!.modQueue!.stateId });
+        expect(query.result!.pageCids).to.deep.equal({});
     });
 
     it("making the queue public again publishes modQueue, drops queries and refuses the query", async () => {
@@ -383,7 +396,7 @@ describeSkipIfRpc.sequential("Private mod queue on a community that has no roles
             const { query, challengeVerification } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer });
             expect(challengeVerification.challengeSuccess).to.be.false;
             expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: modQueue`);
-            expect(query.results.modQueue).to.be.undefined;
+            expect(query.result).to.be.undefined;
         }
     });
 

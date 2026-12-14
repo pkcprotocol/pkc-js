@@ -7,7 +7,7 @@ import {
     CreateCommunityQueryPublicationOptionsWithRefinementSchema,
     CommunityQueryPublicationChallengeRequestToEncryptSchema,
     CommunityQueryPubsubMessagePublicationSchema,
-    CommunityQueryResultsSchema
+    ModQueueQueryResultSchema
 } from "../publications/community-query/schema.js";
 import { DecryptedCommunityQueryChallengeVerificationSchema } from "../pubsub-messages/schema.js";
 import type { DecryptedCommunityQueryChallengeVerification } from "../pubsub-messages/types.js";
@@ -355,11 +355,11 @@ export function parseDecryptedCommunityQueryChallengeVerification(
     else return decryptedChallengeVerificationJson;
 }
 
-// `queryResults`, once decrypted with the signer of the query
-export function parseCommunityQueryResultsWithPKCErrorIfItFails(queryResults: z.infer<typeof CommunityQueryResultsSchema>) {
-    const parseRes = CommunityQueryResultsSchema.safeParse(queryResults);
-    if (!parseRes.success) throw new PKCError("ERR_INVALID_COMMUNITY_QUERY_RESULTS_SCHEMA", { zodError: parseRes.error, queryResults });
-    else return queryResults;
+// `queryResult`, once decrypted with the signer of the query. `modQueue` is the only query a community answers
+export function parseCommunityQueryResultWithPKCErrorIfItFails(queryResult: z.infer<typeof ModQueueQueryResultSchema>) {
+    const parseRes = ModQueueQueryResultSchema.safeParse(queryResult);
+    if (!parseRes.success) throw new PKCError("ERR_INVALID_COMMUNITY_QUERY_RESULT_SCHEMA", { zodError: parseRes.error, queryResult });
+    else return queryResult;
 }
 
 export function parseCreateCommunityEditPublicationOptionsSchemaWithPKCErrorIfItFails(args: CreateCommunityEditPublicationOptions) {
