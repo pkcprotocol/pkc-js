@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.186](https://github.com/pkcprotocol/pkc-js/compare/v0.0.185...v0.0.186) (2026-12-14)
+
+### Performance
+
+* **community:** keep pubsub subscriptions through the kubo client, drop the pubsub.ls() poll ([#644](https://github.com/pkcprotocol/pkc-js/issues/644)) ([#727](https://github.com/pkcprotocol/pkc-js/issues/727)) ([cff3ea8](https://github.com/pkcprotocol/pkc-js/commit/cff3ea8bc5af9b3217cfd8b7c445e005e4c21613)), references [#701](https://github.com/pkcprotocol/pkc-js/issues/701) [pkcprotocol/kubo-rpc-client#9](https://github.com/pkcprotocol/kubo-rpc-client/issues/9)
+
 ## [0.0.185](https://github.com/pkcprotocol/pkc-js/compare/v0.0.184...v0.0.185) (2026-12-13)
 
 ### Bug Fixes
