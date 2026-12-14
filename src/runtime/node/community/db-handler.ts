@@ -2780,16 +2780,68 @@ export class DbHandler {
         return rows;
     }
 
+    // Reuse just the timestamps needed for the sliding windows and the latest eligible comment per signer.
+    // This is connection-local. The checkpoint lives in SQLite too, so a rollback undoes invalidation,
+    // appends and even a stats read made inside the transaction. Votes and aliases are read live below.
+    private _refreshStatsComments(hidden: string) {
+        const db = this._db;
+        db.exec(`CREATE TEMP TABLE IF NOT EXISTS statsCheckpoint (address TEXT, version INTEGER, lastId INTEGER);
+            CREATE TEMP TABLE IF NOT EXISTS statsTimes (depth INTEGER, timestamp INTEGER);
+            CREATE TEMP TABLE IF NOT EXISTS statsAuthors (authorSignerAddress TEXT PRIMARY KEY, timestamp INTEGER) WITHOUT ROWID;`);
+        // Appends are cheap. A change to history, including an approval, purge, removal or edit, invalidates
+        // both summaries. Ordinary CommentUpdate re-signs and MFS acknowledgements leave them intact.
+        const invalidate = (name: string, event: string, condition: string) =>
+            db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS invalidateStats_${name} ${event}
+                WHEN ${condition} BEGIN DELETE FROM statsCheckpoint; END`);
+        invalidate("insert", "AFTER INSERT ON main.comments", "NEW.rowid <= (SELECT lastId FROM statsCheckpoint)");
+        invalidate("replace", "BEFORE INSERT ON main.comments", "EXISTS (SELECT 1 FROM comments WHERE cid = NEW.cid)");
+        invalidate("change", "AFTER UPDATE ON main.comments", "MIN(OLD.rowid, NEW.rowid) <= (SELECT lastId FROM statsCheckpoint)");
+        invalidate("delete", "AFTER DELETE ON main.comments", "OLD.rowid <= (SELECT lastId FROM statsCheckpoint)");
+        invalidate("hide", "AFTER INSERT ON main.commentUpdates", "NEW.removed IS TRUE OR NEW.edit IS NOT NULL");
+        invalidate("restore", "AFTER DELETE ON main.commentUpdates", "OLD.removed IS TRUE OR OLD.edit IS NOT NULL");
+        invalidate(
+            "replaceUpdate",
+            "BEFORE INSERT ON main.commentUpdates",
+            "EXISTS (SELECT 1 FROM commentUpdates WHERE cid = NEW.cid AND (removed IS TRUE OR edit IS NOT NULL))"
+        );
+        invalidate(
+            "visibility",
+            "AFTER UPDATE OF cid, removed, edit ON main.commentUpdates",
+            "OLD.cid IS NOT NEW.cid OR OLD.removed IS NOT NEW.removed OR OLD.edit IS NOT NEW.edit"
+        );
+
+        const version = db.pragma("main.data_version", { simple: true }) as number;
+        const address = this._community.address;
+        const checkpoint = db.prepare("SELECT lastId FROM statsCheckpoint WHERE address = ? AND version = ?").get(address, version) as
+            | { lastId: number | null }
+            | undefined;
+        if (!checkpoint) db.exec("DELETE FROM statsTimes; DELETE FROM statsAuthors");
+        const lastId = db.prepare("SELECT MAX(rowid) FROM comments").pluck().get() as number | null;
+        if (checkpoint && lastId === checkpoint.lastId) return;
+        const { clause, params } = this._communityIdentityClause("comments");
+        const after = checkpoint?.lastId;
+        const from = `FROM comments WHERE ${clause} AND ${this._pendingApprovalClause("comments")}
+            AND cid NOT IN (${hidden}) ${after == null ? "" : "AND rowid > ?"}`;
+        const bindings = after == null ? params : [...params, after];
+        db.prepare(`INSERT INTO statsTimes SELECT depth, timestamp ${from}`).run(...bindings);
+        db.prepare(
+            `INSERT INTO statsAuthors SELECT authorSignerAddress, MAX(timestamp) ${from} GROUP BY authorSignerAddress
+            ON CONFLICT(authorSignerAddress) DO UPDATE SET timestamp = MAX(timestamp, excluded.timestamp)`
+        ).run(...bindings);
+        db.exec("DELETE FROM statsCheckpoint");
+        db.prepare("INSERT INTO statsCheckpoint VALUES (?, ?, ?)").run(address, version, lastId);
+    }
+
     queryCommunityStats(): CommunityStats {
-        // if you change this logic, make sure to run stats.community.test.js
-        const now = timestamp(); // All timestamps are in seconds
-        const { clause: commentAddrClause, params: commentAddrParams } = this._communityIdentityClauseNamed("comments", "statsComments");
+        return this._db.transaction(() => this._queryCommunityStats())();
+    }
+
+    private _queryCommunityStats(): CommunityStats {
+        const now = timestamp();
         const { clause: votesAddrClause, params: votesAddrParams } = this._communityIdentityClauseNamed("comments_for_votes", "statsVotes");
-        // The hidden set is normally tiny. Scan only removed or edited updates instead of probing
-        // every comment's update twice. cid is NOT NULL, and a comment with no update stays visible.
         const hidden = `SELECT cid FROM ${TABLES.COMMENT_UPDATES}
             WHERE (removed IS TRUE OR edit IS NOT NULL) AND (removed IS TRUE OR json_extract(edit, '$.deleted') = 1)`;
-        const pendingCommentsClause = this._pendingApprovalClause("comments");
+        this._refreshStatsComments(hidden);
         type PostAndReplyCounts = Pick<
             CommunityStats,
             | "hourPostCount"
@@ -2819,12 +2871,9 @@ export class DbHandler {
                 COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH}) AS monthReplyCount,
                 COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR}) AS yearReplyCount,
                 COUNT(*) FILTER (WHERE comments.depth > 0) AS allReplyCount
-            FROM ${TABLES.COMMENTS} AS comments
-            WHERE ${commentAddrClause}
-              AND comments.cid NOT IN (${hidden})
-              AND ${pendingCommentsClause}
+            FROM temp.statsTimes AS comments
         `;
-        const postAndReplyCounts = this._db.prepare(postAndReplyCountsQuery).get(commentAddrParams) as PostAndReplyCounts;
+        const postAndReplyCounts = this._db.prepare(postAndReplyCountsQuery).get() as PostAndReplyCounts;
 
         type ActiveIdentityRow = {
             authorSignerAddress: string;
@@ -2844,27 +2893,20 @@ export class DbHandler {
                 MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} AS monthActive,
                 MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} AS yearActive
             FROM (
-                SELECT
-                    comments.authorSignerAddress,
-                    comments.timestamp
-                FROM ${TABLES.COMMENTS} AS comments
-                WHERE ${commentAddrClause}
-                  AND comments.cid NOT IN (${hidden})
-                  AND ${pendingCommentsClause}
+                SELECT authorSignerAddress, timestamp FROM temp.statsAuthors
                 UNION ALL
                 SELECT
                     votes.authorSignerAddress,
                     votes.timestamp
                 FROM ${TABLES.VOTES} AS votes
-                INNER JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
+                -- Begin with votes, even if SQLite estimates that walking the entire board is cheaper.
+                CROSS JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
                 WHERE ${votesAddrClause}
                   AND votes.commentCid NOT IN (${hidden})
             ) AS activity
             GROUP BY activity.authorSignerAddress
         `;
-        const activeIdentityRows = this._db
-            .prepare(activeIdentityRowsQuery)
-            .all({ ...commentAddrParams, ...votesAddrParams }) as ActiveIdentityRow[];
+        const activeIdentityRows = this._db.prepare(activeIdentityRowsQuery).all(votesAddrParams) as ActiveIdentityRow[];
 
         type CanonicalActivity = Omit<ActiveIdentityRow, "authorSignerAddress">;
         const canonicalAddressesByAlias = new Map<string, string>();

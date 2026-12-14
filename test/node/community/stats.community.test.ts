@@ -2,7 +2,7 @@ import assert from "assert";
 import Logger from "@pkcprotocol/pkc-logger";
 import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.js";
 import { TIMEFRAMES_TO_SECONDS } from "../../../dist/node/pages/util.js";
-import { describe, it, beforeEach, afterEach } from "vitest";
+import { describe, it, beforeEach, afterEach, vi } from "vitest";
 import type { CommunityStats } from "../../../dist/node/community/types.js";
 import type {
     CommentsTableRow,
@@ -284,6 +284,42 @@ describe(`community.statsCid`, function () {
         const expectedKeys = activeUserCountKeys.concat(...replyCountKeys).concat(...postCountKeys);
         expect(Object.keys(stats).sort()).to.deep.equal(expectedKeys.sort());
         expectedKeys.forEach((key) => expect(stats[key]).to.equal(0));
+    });
+
+    it("counts the exact time boundary again when no row changed and keeps the latest activity on backdated appends", () => {
+        const now = currentTimestamp();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+        try {
+            insertPost({ authorSignerAddress: "author", timestamp: now - TIMEFRAMES_TO_SECONDS.HOUR });
+            expect(queryStats()).toMatchObject({ hourPostCount: 1, hourActiveUserCount: 1 });
+            insertPost({ authorSignerAddress: "author", timestamp: now - TIMEFRAMES_TO_SECONDS.DAY });
+            expect(queryStats()).toMatchObject({ dayPostCount: 2, hourActiveUserCount: 1 });
+            clock.mockReturnValue((now + 1) * 1000);
+            expect(queryStats()).toMatchObject({ hourPostCount: 0, dayPostCount: 1, hourActiveUserCount: 0, dayActiveUserCount: 1 });
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it("rolls back stats reads with the caller and drops old activity after approval, removal and purge", () => {
+        const db = dbHandler!._db;
+        const post = insertPost();
+        const pending = insertPost({ overrides: { pendingApproval: true } });
+        const before = queryStats();
+        expect(before.allPostCount).toBe(1);
+        db.exec("SAVEPOINT tentative");
+        insertPost();
+        expect(queryStats().allPostCount).toBe(2);
+        insertCommentUpdate(post, { removed: true });
+        expect(queryStats().allPostCount).toBe(1);
+        db.exec("ROLLBACK TO tentative; RELEASE tentative");
+        expect(queryStats()).toEqual(before);
+        db.prepare("UPDATE comments SET pendingApproval = 0 WHERE cid = ?").run(pending.cid);
+        expect(queryStats()).toMatchObject({ allPostCount: 2, allActiveUserCount: 2 });
+        insertCommentUpdate(post, { removed: true });
+        expect(queryStats()).toMatchObject({ allPostCount: 1, allActiveUserCount: 1 });
+        db.prepare("DELETE FROM comments WHERE cid = ?").run(pending.cid);
+        expect(queryStats()).toMatchObject({ allPostCount: 0, allActiveUserCount: 0 });
     });
 
     describe(`community.stats.ActiveUserCount`, () => {

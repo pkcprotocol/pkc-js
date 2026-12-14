@@ -1558,12 +1558,14 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
             const post = insertComment();
             insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
             expect(commentCidsNeedingUpdate()).toEqual([]);
+            expect(dbHandler.queryCommunityStats().allPostCount).toBe(1);
             const writer = new Database(dbHandler._db.name, { fileMustExist: true });
             try {
-                writer.prepare("UPDATE commentUpdates SET publishedToPostUpdatesMFS = 0 WHERE cid = ?").run(post.cid);
+                writer.prepare("UPDATE commentUpdates SET publishedToPostUpdatesMFS = 0, removed = 1 WHERE cid = ?").run(post.cid);
             } finally {
                 writer.close();
             }
+            expect(dbHandler.queryCommunityStats().allPostCount).toBe(0);
             expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
         } finally {
             dbHandler?.destoryConnection();
