@@ -596,6 +596,11 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             const vote = await publishVote({ commentCid: post.cid!, communityAddress: community.address, vote: 1, pkc });
             await vote.stop();
             await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
+            // The cycle that retries the errored publish can rebuild the very same record: within the same second it
+            // has the same updatedAt and content, so the same cid (issue #702). A second vote makes the next record
+            // a newer one that supersedes the errored record, which is what this test is about
+            const secondVote = await publishVote({ commentCid: post.cid!, communityAddress: community.address, vote: 1, pkc });
+            await secondVote.stop();
             // the next cycle, which publishes a newer record. It can be done before the vote's stop() returns on a slow
             // runner, and nothing publishes after it, so it is compared with the record of before the error
             await resolveWhenConditionIsTrue({
