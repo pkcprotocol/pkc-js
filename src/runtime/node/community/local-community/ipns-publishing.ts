@@ -198,15 +198,41 @@ async function calculateNextCommunityRecord(
     // before this point leaves every comment flagged for the next one.
     if (cidsUpdatedInThisCycle.length > 0) community._dbHandler.markCommentsAsPublishedToPostUpdates(cidsUpdatedInThisCycle);
 
+    // Start the stats upload before the bucket stats. This sends the request while the event loop
+    // is free, before the synchronous post query and sorting. Wait for both even if a pin fails (#671).
+    const statsContent = deterministicStringify(stats);
+    const statsCid = await calculateIpfsCidV0(statsContent);
+    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
+    community._dbHandler.recordPinsAboutToBeMade([statsCid]);
+    const [statsAdd, built] = await Promise.allSettled([
+        retryKuboIpfsAddAndProvide({
+            ipfsClient: kuboRpcClient._client,
+            log,
+            content: statsContent,
+            addOptions: { pin: true },
+            provideOptions: { recursive: true },
+            provideInBackground: true
+        }),
+        buildRecordWithPages({ community, log, latestPost, latestComment, statsCid })
+    ]);
+    if (statsAdd.status === "rejected") throw statsAdd.reason;
+    if (built.status === "rejected") throw built.reason;
+    built.value.newIpns.statsCid = statsAdd.value.path;
+    return built.value;
+}
+
+async function buildRecordWithPages({
+    community,
+    log,
+    latestPost,
+    latestComment,
+    statsCid
+}: Pick<CommunityRecordBuild, "log" | "latestPost" | "latestComment"> & {
+    community: LocalCommunity;
+    statsCid: string;
+}): Promise<CommunityRecordBuild> {
     const newPostUpdates = await community._calculateNewPostUpdates();
     const newModQueue = await community._pageGenerator.generateModQueuePages();
-
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
-
-    const statsContent = deterministicStringify(stats);
-    // The local CID already gives us the size to reserve in the record. Page generation
-    // can start without waiting for the stats pin to make a round trip through Kubo.
-    const statsCid = await calculateIpfsCidV0(statsContent);
 
     const currentTimestamp = timestamp();
     const updatedAt =
@@ -244,27 +270,11 @@ async function calculateNextCommunityRecord(
     // Calculate remaining space for posts
     const availablePostsSize = MAX_FILE_SIZE_BYTES_FOR_COMMUNITY_IPFS - communityWithoutPostsSignatureSize - expectedSignatureSize - 1000;
 
-    // Wait for both even on failure. No outstanding add may land after pin cleanup (#671).
-    community._dbHandler.recordPinsAboutToBeMade([statsCid]);
-    const [statsAdd, posts] = await Promise.allSettled([
-        retryKuboIpfsAddAndProvide({
-            ipfsClient: kuboRpcClient._client,
-            log,
-            content: statsContent,
-            addOptions: { pin: true },
-            provideOptions: { recursive: true },
-            provideInBackground: true
-        }),
-        generatePagesReportingFailedSorts({
-            community,
-            log,
-            generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
-        })
-    ]);
-    if (statsAdd.status === "rejected") throw statsAdd.reason;
-    if (posts.status === "rejected") throw posts.reason;
-    newIpns.statsCid = statsAdd.value.path;
-    const generatedPosts = posts.value;
+    const generatedPosts = await generatePagesReportingFailedSorts({
+        community,
+        log,
+        generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
+    });
 
     // posts should not be cleaned up because we want to make sure not to modify authors' posts
 
@@ -292,12 +302,14 @@ async function calculateNextCommunityRecord(
 }
 
 // Phase 2: sign and run schema/signature validation, returning the final record.
-async function validateAndSignCommunityRecord(community: LocalCommunity, build: CommunityRecordBuild): Promise<CommunityIpfsType> {
+async function validateAndSignCommunityRecord(community: LocalCommunity, build: CommunityRecordBuild) {
     const signature = await signCommunity({ community: build.newIpns, signer: community.signer, log: community._log });
     const newCommunityRecord = <CommunityIpfsType>{ ...build.newIpns, signature };
 
-    await community._validateCommunitySizeSchemaAndSignatureBeforePublishing(newCommunityRecord);
-    return newCommunityRecord;
+    // Publish exactly the bytes that passed the size and round-trip signature checks.
+    const contentToPublish = deterministicStringify(newCommunityRecord);
+    await community._validateCommunitySizeSchemaAndSignatureBeforePublishing(newCommunityRecord, contentToPublish);
+    return { newCommunityRecord, contentToPublish };
 }
 
 // The sequence of the last IPNS record this community published, read from its DB rather than from kubo. The DB is
@@ -361,13 +373,12 @@ export async function publishIpnsRecordContinuingStoredSequence({
 async function publishCommunityRecordToIpns(
     community: LocalCommunity,
     build: CommunityRecordBuild,
-    newCommunityRecord: CommunityIpfsType,
+    { newCommunityRecord, contentToPublish }: Awaited<ReturnType<typeof validateAndSignCommunityRecord>>,
     cycleStartedAtMs: number
 ): Promise<void> {
     const { log, newIpns, newModQueue, editIdsToIncludeInNextUpdate } = build;
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
-    const contentToPublish = deterministicStringify(newCommunityRecord);
     community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(contentToPublish)]);
     const file = await retryKuboIpfsAddAndProvide({
         ipfsClient: kuboRpcClient._client,
@@ -572,8 +583,8 @@ export async function updateCommunityIpnsIfNeeded(community: LocalCommunity, cid
     const cycleStartedAtMs = Date.now();
     try {
         const build = await calculateNextCommunityRecord(community, cidsUpdatedInThisCycle, log);
-        const newCommunityRecord = await validateAndSignCommunityRecord(community, build);
-        await publishCommunityRecordToIpns(community, build, newCommunityRecord, cycleStartedAtMs);
+        const validated = await validateAndSignCommunityRecord(community, build);
+        await publishCommunityRecordToIpns(community, build, validated, cycleStartedAtMs);
     } catch (e) {
         community._communityUpdateTrigger = true;
         throw e;
