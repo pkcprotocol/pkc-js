@@ -184,9 +184,6 @@ describe(`large board publish e2e (issue #386): ${POSTS} posts, ${MIN_REPLIES}-$
         if (!existsSync(DATA_PATH)) mkdirSync(DATA_PATH, { recursive: true });
         pkc = await mockPKC({ dataPath: DATA_PATH });
         community = <LocalCommunity>await pkc.createCommunity(REUSED_ADDRESS ? { address: REUSED_ADDRESS } : {});
-        // createCommunity does not open the database until start(); the seeder writes to it before that.
-        await community._dbHandler.initDbIfNeeded();
-        await community._dbHandler.createOrMigrateTablesIfNeeded();
         if (PAGES_MODE === "single" && !REUSED_ADDRESS)
             await community.edit({
                 settings: {
@@ -194,6 +191,9 @@ describe(`large board publish e2e (issue #386): ${POSTS} posts, ${MIN_REPLIES}-$
                     pages: { posts: [{ name: "active", preloaded: true }], replies: [{ name: "old", preloaded: true }] }
                 }
             });
+        // Editing a stopped community closes its database. Open it after the edit so the seeder can write before start().
+        await community._dbHandler.initDbIfNeeded();
+        await community._dbHandler.createOrMigrateTablesIfNeeded();
         if (REUSED_ADDRESS) {
             comments = (<{ cnt: number }>community._dbHandler["_db"].prepare("SELECT COUNT(1) AS cnt FROM comments").get()).cnt;
             nextTimestamp = Math.floor(Date.now() / 1000);
