@@ -17,7 +17,7 @@ import {
     verifyChallengeRequest
 } from "../../../../signer/signatures.js";
 import { decryptEd25519AesGcmPublicKeyBuffer } from "../../../../signer/index.js";
-import { encryptEd25519AesGcmPublicKeyBuffer } from "../../../../signer/encryption.js";
+import { encodeEncrypted, encryptEd25519AesGcm, encryptEd25519AesGcmPublicKeyBuffer } from "../../../../signer/encryption.js";
 import { getPKCAddressFromPublicKey } from "../../../../signer/util.js";
 import { buildRuntimeAuthor, getAuthorNameFromWire } from "../../../../publications/publication-author.js";
 import {
@@ -46,6 +46,7 @@ import type {
     DecryptedChallengeRequestMessageTypeWithCommunityAuthor,
     DecryptedChallengeVerification,
     DecryptedChallengeVerificationMessageType,
+    DecryptedCommunityQueryChallengeVerification,
     PublicationFromDecryptedChallengeRequest,
     PublicationWithCommunityAuthorFromDecryptedChallengeRequest
 } from "../../../../pubsub-messages/types.js";
@@ -55,7 +56,8 @@ import { DUPLICATE_PUBLICATION_ERRORS } from "./defaults.js";
 import { challengeExchangePubsubTopic } from "./comment-updates.js";
 import { storePublication } from "./publication-store.js";
 import { checkPublicationValidity, respondWithErrorIfSignatureOfPublicationIsInvalid } from "./publication-validation.js";
-import { createAuthorIdentityMatcher } from "./author-identity.js";
+import { authorIdentityMatcherForRequest, createAuthorIdentityMatcher } from "./author-identity.js";
+import { answerCommunityQuery } from "./community-query.js";
 import type { AuthorIdentityMatcher } from "./author-identity.js";
 
 // What a publisher is told about a challenge the community cannot run. An unregistered one is named, so the owner can
@@ -295,7 +297,36 @@ export async function storePublicationAndEncryptForChallengeVerification({
     pendingApproval?: boolean;
     challengeAggregate?: ChallengeResultAggregate;
     authorIdentityMatcher?: AuthorIdentityMatcher;
-}): Promise<(DecryptedChallengeVerification & Required<Pick<DecryptedChallengeVerificationMessageType, "encrypted">>) | undefined> {
+}): Promise<
+    | ((DecryptedChallengeVerification | DecryptedCommunityQueryChallengeVerification) &
+          Required<Pick<DecryptedChallengeVerificationMessageType, "encrypted">>)
+    | undefined
+> {
+    if (request.communityQuery) {
+        // Nothing is stored for a query: it is answered. The answers are encrypted to the key that signed the query, so
+        // only its signer reads them, and then, like every verification, to the pubsub key of this exchange. A party
+        // that only runs the exchange (an RPC server publishing for a client) opens the outer layer and nothing more
+        const results = await answerCommunityQuery({
+            community,
+            communityQuery: request.communityQuery,
+            authorIdentityMatcher: authorIdentityMatcher ?? authorIdentityMatcherForRequest({ community, request })
+        });
+        const toEncrypt: DecryptedCommunityQueryChallengeVerification = {
+            queryResults: encodeEncrypted(
+                await encryptEd25519AesGcm(
+                    deterministicStringify(results),
+                    community.signer.privateKey,
+                    request.communityQuery.signature.publicKey
+                )
+            )
+        };
+        const encrypted = await encryptEd25519AesGcmPublicKeyBuffer(
+            deterministicStringify(toEncrypt),
+            community.signer.privateKey,
+            request.signature.publicKey
+        );
+        return { ...toEncrypt, encrypted };
+    }
     const commentAfterAddingToIpfs = await storePublication({
         community,
         request,
@@ -366,9 +397,7 @@ export async function publishChallengeVerification({
         // Challenge has passed, we store the publication (except if there's an issue with the publication)
         // call below could fail if the comment is duplicated
         let failureReason: string | undefined;
-        let toEncrypt:
-            | (DecryptedChallengeVerification & Required<Pick<DecryptedChallengeVerificationMessageType, "encrypted">>)
-            | undefined;
+        let toEncrypt: Awaited<ReturnType<typeof storePublicationAndEncryptForChallengeVerification>>;
 
         try {
             toEncrypt = await storePublicationAndEncryptForChallengeVerification({
@@ -517,6 +546,11 @@ export function buildRuntimeChallengeRequest({
             publication: request.communityEdit,
             authorCommunity
         }) as DecryptedChallengeRequestMessageTypeWithCommunityAuthor["communityEdit"];
+    if (request.communityQuery)
+        runtimeRequest.communityQuery = buildRuntimeChallengeRequestPublication({
+            publication: request.communityQuery,
+            authorCommunity
+        }) as DecryptedChallengeRequestMessageTypeWithCommunityAuthor["communityQuery"];
 
     return runtimeRequest;
 }

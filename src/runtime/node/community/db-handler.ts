@@ -1384,6 +1384,42 @@ export class DbHandler {
         });
     }
 
+    // Pins nothing stored will ever name: the encrypted pages of a private mod queue (issue #717), which only the answer
+    // to a communityQuery points at. They are kept on a lease. While the community still hands the pages out it moves
+    // the time forward, which is why this replaces the time where queueCidsForUnpin keeps the earlier one. Once it stops,
+    // because the queue changed or the process ended, the last lease runs out and the usual flush unpins them. A crash
+    // therefore leaves no pin behind, and no lease is ever shorter than the grace period readers are given.
+    holdPinsUntil(cids: Iterable<string>, unpinAfterMs: number): void {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return;
+        this._hasUnreferencedPinsTable({ create: true });
+        const statement = this._prepareCached(
+            `INSERT INTO ${UNREFERENCED_PINS_TABLE} (cid, unpinAfter) VALUES (?, ?)
+             ON CONFLICT(cid) DO UPDATE SET unpinAfter = excluded.unpinAfter`
+        );
+        this.runInWriteTransaction(() => {
+            for (const cid of unique) statement.run(cid, unpinAfterMs);
+        });
+    }
+
+    // Whether every one of these still has its lease (see holdPinsUntil). A flush that ignores the times, for a pending
+    // purge or on stop(), unpins a leased page and drops its row like any other, and whoever handed the page out has
+    // to notice before pointing another reader at it.
+    arePinsStillHeld(cids: string[]): boolean {
+        const unique = [...new Set(cids)];
+        if (unique.length === 0) return true;
+        if (!this._hasUnreferencedPinsTable({ create: false })) return false;
+        let held = 0;
+        for (let i = 0; i < unique.length; i += UNREFERENCED_PINS_WRITE_SLICE) {
+            const slice = unique.slice(i, i + UNREFERENCED_PINS_WRITE_SLICE);
+            const row = this._db
+                .prepare(`SELECT COUNT(*) AS count FROM ${UNREFERENCED_PINS_TABLE} WHERE cid IN (${slice.map(() => "?").join(",")})`)
+                .get(...slice) as { count: number };
+            held += row.count;
+        }
+        return held === unique.length;
+    }
+
     // Rows stopped naming these, and the record that drops them is not published yet: see UNPIN_AFTER_THE_NEXT_PUBLISH.
     // An earlier time already set on a cid is kept, as by queueCidsForUnpin.
     queueCidsSupersededBeforePublish(cids: Iterable<string>): void {

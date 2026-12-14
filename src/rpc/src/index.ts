@@ -67,6 +67,7 @@ import {
     parseDecryptedChallengeAnswerWithPKCErrorIfItFails,
     parseSetNewSettingsPKCWsServerSchemaWithPKCErrorIfItFails,
     parseCommunityEditChallengeRequestToEncryptSchemaWithPKCErrorIfItFails,
+    parseCommunityQueryChallengeRequestToEncryptSchemaWithPKCErrorIfItFails,
     parseCommunityEditOptionsSchemaWithPKCErrorIfItFails,
     parseVoteChallengeRequestToEncryptSchemaWithPKCErrorIfItFails,
     parseCommunityListSchemaWithPKCErrorIfItFails,
@@ -78,6 +79,7 @@ import type { CommentEditChallengeRequestToEncryptType } from "../../publication
 import type { CommentModerationChallengeRequestToEncrypt } from "../../publications/comment-moderation/types.js";
 import type { InputPKCOptions } from "../../types.js";
 import type { CommunityEditChallengeRequestToEncryptType } from "../../publications/community-edit/types.js";
+import type { CommunityQueryChallengeRequestToEncryptType } from "../../publications/community-query/types.js";
 import { PublicationRpcErrorToTransmit } from "../../publications/types.js";
 import { TypedEmitter } from "tiny-typed-emitter";
 import { sanitizeRpcNotificationResult } from "./json-rpc-util.js";
@@ -391,6 +393,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         this.rpcWebsocketsRegister("communityUpdateSubscribe", this.communityUpdateSubscribe.bind(this));
         this.rpcWebsocketsRegister("publishComment", this.publishComment.bind(this));
         this.rpcWebsocketsRegister("publishCommunityEdit", this.publishCommunityEdit.bind(this));
+        this.rpcWebsocketsRegister("publishCommunityQuery", this.publishCommunityQuery.bind(this));
         this.rpcWebsocketsRegister("publishVote", this.publishVote.bind(this));
         this.rpcWebsocketsRegister("publishCommentEdit", this.publishCommentEdit.bind(this));
         this.rpcWebsocketsRegister("publishCommentModeration", this.publishCommentModeration.bind(this));
@@ -2058,6 +2061,82 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         // if fail, cleanup
         try {
             await communityEdit.publish();
+        } catch (e) {
+            const error = e as PublicationRpcErrorToTransmit;
+            error.details = { ...error.details, publishThrowError: true };
+            errorListener(error);
+            const cleanup = this.subscriptionCleanups?.[connectionId]?.[subscriptionId];
+            if (cleanup) await cleanup();
+        }
+
+        return { subscriptionId };
+    }
+
+    private async _createCommunityQueryInstanceFromPublishCommunityQueryParams(params: CommunityQueryChallengeRequestToEncryptType) {
+        const pkc = await this._getPKCInstance();
+        const communityQuery = await pkc.createCommunityQuery(params.communityQuery);
+        communityQuery.challengeRequest = omit(params, ["communityQuery"]);
+        return communityQuery;
+    }
+
+    async publishCommunityQuery(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
+        const publishOptions = parseCommunityQueryChallengeRequestToEncryptSchemaWithPKCErrorIfItFails(params[0]);
+
+        const subscriptionId = generateSubscriptionId();
+
+        const sendEvent = (event: string, result: any) =>
+            this.jsonRpcSendNotification({
+                method: "publishCommunityQueryNotification",
+                subscription: subscriptionId,
+                event,
+                result,
+                connectionId
+            });
+
+        const communityQuery = await this._createCommunityQueryInstanceFromPublishCommunityQueryParams(publishOptions);
+        this._registerPublishing(subscriptionId, communityQuery, communityQuery._pkc, connectionId);
+        const challengeListener = (challenge: DecryptedChallengeMessageType) => sendEvent("challenge", encodeChallengeMessage(challenge));
+        communityQuery.on("challenge", challengeListener);
+        const challengeAnswerListener = (answer: DecryptedChallengeAnswerMessageType) =>
+            sendEvent("challengeanswer", encodeChallengeAnswerMessage(answer));
+        communityQuery.on("challengeanswer", challengeAnswerListener);
+        const challengeRequestListener = (request: DecryptedChallengeRequestMessageType) =>
+            sendEvent("challengerequest", encodeChallengeRequest(request));
+        communityQuery.on("challengerequest", challengeRequestListener);
+        const challengeVerificationListener = (challengeVerification: DecryptedChallengeVerificationMessageType) =>
+            sendEvent("challengeverification", {
+                challengeVerification: encodeChallengeVerificationMessage(challengeVerification)
+            });
+        communityQuery.on("challengeverification", challengeVerificationListener);
+        const publishingStateListener = () => sendEvent("publishingstatechange", { state: communityQuery.publishingState });
+        communityQuery.on("publishingstatechange", publishingStateListener);
+
+        const errorListener = (error: PKCError | Error) => {
+            const queryRpcError = error as PublicationRpcErrorToTransmit;
+            queryRpcError.details = {
+                ...queryRpcError.details,
+                newPublishingState: communityQuery.publishingState,
+                newState: communityQuery.state
+            };
+            sendEvent("error", queryRpcError);
+        };
+        communityQuery.on("error", errorListener);
+
+        // cleanup function
+        this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
+            this._clearPublishing(subscriptionId);
+            await communityQuery.stop();
+            communityQuery.removeListener("challenge", challengeListener);
+            communityQuery.removeListener("challengeanswer", challengeAnswerListener);
+            communityQuery.removeListener("challengerequest", challengeRequestListener);
+            communityQuery.removeListener("challengeverification", challengeVerificationListener);
+            communityQuery.removeListener("publishingstatechange", publishingStateListener);
+            communityQuery.removeListener("error", errorListener);
+        };
+
+        // if fail, cleanup
+        try {
+            await communityQuery.publish();
         } catch (e) {
             const error = e as PublicationRpcErrorToTransmit;
             error.details = { ...error.details, publishThrowError: true };

@@ -153,6 +153,7 @@ Each subscribe/publish method returns `{subscriptionId: number}` and streams JSO
 - `method: publishCommentEdit, params: [CommentEditChallengeRequestToEncrypt]`
 - `method: publishCommentModeration, params: [CommentModerationChallengeRequestToEncrypt]`
 - `method: publishCommunityEdit, params: [CommunityEditChallengeRequestToEncrypt]`
+- `method: publishCommunityQuery, params: [CommunityQueryChallengeRequestToEncrypt]`: a read of private community data (see `docs/protocol/community-queries.md`). The client signs the query; the server runs the exchange. The `challengeverification` event carries `queryResults` as the community sent it, an envelope encrypted to the signer of the query that the server cannot open
 - `method: publishChallengeAnswers, params: [{subscriptionId: number, challengeAnswers: {[challengeIndex: string]: string}}], result: {success: true}`: `challengeAnswers` is a non-empty object keyed by the index of the challenge each answer is for, e.g. `{"0": "1+1=2", "2": "6"}`. An array is rejected
 - [`method: communitiesSubscribe, params: []`](#communitiessubscribe)
 - [`method: settingsSubscribe, params: []`](#settingssubscribe)
@@ -480,7 +481,7 @@ The notification format is the same as seen in the pkc-js [Comment Events](https
 
 `publishingstatechange` and `statechange` events send `{ "state": "..." }`, like the state events above. Only `publishComment` sends `statechange`.
 
-Every publish method also sends `challengerequest` and `challengeanswer` (the encoded pubsub message) and `error`. The other four use the same events under their own notification names: `publishVoteNotification`, `publishCommentEditNotification`, `publishCommentModerationNotification` and `publishCommunityEditNotification`.
+Every publish method also sends `challengerequest` and `challengeanswer` (the encoded pubsub message) and `error`. The other four use the same events under their own notification names: `publishVoteNotification`, `publishCommentEditNotification`, `publishCommentModerationNotification`, `publishCommunityEditNotification` and `publishCommunityQueryNotification`.
 
 `error` events carry the error with its `stack` removed, and `details` name the state the instance moved to: `newPublishingState` and `newState` for the publish methods, `newUpdatingState` or `newPublishingState` for `commentUpdateSubscribe`, `newUpdatingState` or `newStartedState` for `communityUpdateSubscribe` and `startCommunity`. When `publish()` itself throws, the call still returns `{subscriptionId}` and the failure arrives as an `error` event whose `details.publishThrowError` is `true`.
 

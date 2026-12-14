@@ -1,0 +1,134 @@
+# Community Queries and the Private Mod Queue
+
+## Summary
+
+A `communityQuery` is a publication that reads private community data (issue #717). It travels through the normal challenge exchange, so the community knows who is asking from the signature and its roles, and it stores nothing. The community answers inside the `CHALLENGEVERIFICATION`, encrypted to the key that signed the query.
+
+The first and only query is `modQueue`. It lets a community keep its mod queue private: what is waiting for approval is not published in the record, and a role holder reads it by asking.
+
+Spec: [bitsocialnet/BSIPs#97](https://github.com/bitsocialnet/BSIPs/issues/97).
+
+## Why
+
+Comments held by a challenge with `pendingApproval: true` used to be published in `community.modQueue`, signed and in plaintext. Those are the comments most likely to break the rules, so the hold did not hold: any client could render the queue as an unmoderated feed. It also blocked user reports (issue #22), which are replies routed to the mod queue and must not be public.
+
+## The publication
+
+```ts
+const query = await pkc.createCommunityQuery({
+    communityAddress,
+    signer, // a key with a role at the community
+    queries: { modQueue: true }
+});
+await query.publish();
+// once "challengeverification" arrived with challengeSuccess: true
+const modQueue = query.results.modQueue; // a ModQueuePages, like community.modQueue
+const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
+```
+
+Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication fields:
+
+```json
+{ "communityQuery": { "queries": { "modQueue": true }, "communityPublicKey": "...", "timestamp": 0, "protocolVersion": "...", "signature": {} } }
+```
+
+| Rule | Detail |
+|---|---|
+| `queries` is keyed by query name | One request can carry several queries |
+| A query without options is `true`, never `{}` | Empty objects are stripped from every record before it is signed (`removeNullUndefinedEmptyObjectsValuesRecursively`), so `{ modQueue: {} }` would be signed and sent as no query at all. A query that has options is an object with at least one key |
+| Named queries only | There are no field paths. Each name is defined here and has a fixed meaning |
+| Strict | One unknown name, or one the signer has no role for, refuses the whole request. The `reason` ends with `: <queryName>` (`ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED`, `ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE`) |
+| Refused before challenges | The check is in `checkPublicationValidity`, so a stranger costs the community one decrypt and one signature check |
+| Checked again before answering | `answerCommunityQuery` repeats the role check: an interactive challenge can hold the exchange open for minutes, and a role removed meanwhile must not be answered |
+| Challenges apply | Like every publication. `exclude.publicationType.communityQuery` excuses queries from a challenge |
+| Nothing is stored | No table, no `DB_VERSION` bump. A query is single use like every publication, and pkc-js does not poll |
+
+## The answer
+
+`encrypted` of the verification decrypts, with the pubsub key of the exchange, to:
+
+```json
+{ "queryResults": { "ciphertext": "...", "iv": "...", "tag": "...", "type": "ed25519-aes-gcm" } }
+```
+
+`queryResults` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.signature.publicKey`, so only the signer of the query opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the signer (`createCommunityQuery(signedMessage)`, which is what the RPC server builds) leaves `results` empty and does not fail.
+
+The client decrypts it with the signer's private key and the public key that signed the verification, which is the community's. It decrypts to one entry per query:
+
+```json
+{ "modQueue": { "stateId": "p7Xq2mE4vT9sKc1LhR8dZw", "pageCids": { "pendingApproval": "Qm..." }, "key": "<32 bytes, base64>" } }
+```
+
+For an empty queue the entry is `{ "stateId": "..." }` only: no `pageCids` and no `key`, the way a record has no `modQueue` while a public queue is empty. `query.results.modQueue.pageCids` is `{}` then.
+
+## The private mod queue
+
+### Settings and record
+
+| Where | Field | Meaning |
+|---|---|---|
+| Owner, private | `settings.queries.modQueue` | Set: the mod queue is private and no longer published. Absent: public as before |
+| Owner, private | `settings.queries.modQueue.roles` | The roles that may ask. Every role (`owner`, `admin`, `moderator`) when omitted |
+| Record, public | `queries.modQueue.roles` | The same list, so a client knows whether its role may ask before sending anything |
+| Record, public | `queries.modQueue.stateId` | A random value replaced whenever the queue or its readers change, present also when the queue is empty |
+
+- A community is **either** private or public. `queries.modQueue` in the record means "ask"; its absence means "read `modQueue`".
+- **New communities are private by default.** `createNewLocalCommunityDb` sets `settings.queries = { modQueue: { roles: [...] } }` unless the creator passed `settings.queries` (pass `{}` for a public queue) or disabled the challenge exchange. Existing communities are untouched.
+- `settings` is replaced wholesale by `community.edit({ settings })`. An edit that does not spread the current settings drops `queries` and makes the queue public again.
+- A private queue and `settings.disablePubsubChallengeExchange` are refused together (`ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE`), at creation and on every edit.
+
+### `stateId`
+
+A moderator's client watches `queries.modQueue.stateId` in the record it already fetches, and publishes a query only when the value differs from the `stateId` of the last answer it got. Nothing else in the record changes with the queue.
+
+- It is random, not a hash: someone whose own comment is pending cannot confirm a guess about what else is queued.
+- It leaks that the queue changed between two record updates, and nothing else.
+- The answer carries the `stateId` of the state it describes, because the queue can move between the record a client read and the answer it gets. The client remembers the answer's value.
+- A state is identified by the set of pending comment cids, `community.roles` and the roles allowed to read. A change of any of them makes a new state.
+
+### Pages and key
+
+- Same content as a public mod queue page (`{ comments, nextCid? }`), stored on IPFS as an `encrypted` envelope with bytes as base64 and `type: "aes-256-gcm"`. `nextCid` is the cid of the next encrypted page.
+- The key is 32 random bytes per state. It is not derived from `community.encryption` or any stored secret, and is never written to the database.
+- Pages are built lazily, on the first query that asks for a state, and every moderator who asks while the state stands gets the same cid and key.
+- A page holds at most 700 KiB of the queue (`PRIVATE_MOD_QUEUE_PAGE_PLAINTEXT_BYTES`), every page alike. The client reads a page with `pkc.fetchCid()`, which refuses a file over 1 MiB, and base64 makes the envelope a third larger than its content.
+- The client (`PrivateModQueuePages`) fetches the envelope by cid, decrypts it and verifies the page itself, also through an RPC client: the server never has the key, so `getCommunityPage` is not used and did not change. An RPC client still resolves author names through the server, which therefore learns the domain names of queued authors.
+
+### Pins
+
+Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named by a row or the record) does not apply. They are kept on a lease in the `unreferencedPins` table (`DbHandler.holdPinsUntil`):
+
+| Moment | What happens |
+|---|---|
+| Before a page is pinned | Its row is written with `unpinAfter = now + UNPIN_GRACE_PERIOD_MS`. A crash between the row and the pin leaves a row the flush clears |
+| Every publish cycle and every answer | The lease of the current pages is moved forward |
+| The state changes, or the queue goes public | The lease is set once more and not renewed: the pages stay for the grace period a superseded page gets (issue #305), then `unpinStaleCids` unpins them |
+| `stop()` | The state is dropped and the flush unpins the pages with everything else queued |
+| A restart | The key is gone, so the queue gets a new state, key and pages. The old rows run out and are unpinned. No pin is left behind |
+| A flush that ignores times (pending purge, issue #336) | It unpins leased pages too. `arePinsStillHeld` notices, and the next query builds the pages again under a new key, with the same `stateId` |
+
+## What stays exposed
+
+- **Key delivery.** The key travels in the verification. Someone who recorded that message, kept the encrypted pages and later obtains the community private key can open that state. Every challenge exchange has this exposure today (issue #472).
+- **Size and churn.** The encrypted pages are announced like other content, so a network observer who learns a cid sees its size and how often it changes.
+- **The RPC server** learns that a query was made, the cid and size of the pages it fetched, and the domain names it resolved.
+- **Role holders.** Anyone allowed to read can leak the queue, and a removed moderator keeps what they already downloaded.
+
+## Key Files
+
+| File | Purpose |
+|---|---|
+| `src/publications/community-query/` | Schemas, types and the `CommunityQuery` class (decrypts `queryResults`) |
+| `src/pages/pages.ts` | `PrivateModQueuePages`: fetch, decrypt, verify |
+| `src/signer/encryption.ts` | `aes-256-gcm` helpers and envelope encoding |
+| `src/runtime/node/community/local-community/community-query.ts` | Answers a validated query |
+| `src/runtime/node/community/local-community/private-mod-queue.ts` | State, key, encrypted pages, leases |
+| `src/runtime/node/community/local-community/publication-validation.ts` | `checkCommunityQueryPublication`, `modQueueQueryRoles` |
+
+## Common Mistakes
+
+- Writing `queries: { modQueue: {} }`. It is stripped before signing; use `true`.
+- Reading `community.modQueue` on a community whose record has `queries.modQueue`. It is empty by design.
+- Editing `settings` without spreading the current ones, which silently makes the queue public.
+- Expecting the node owner to read the queue without a role. The query is authorized by `community.roles`, not by hosting the community.
+- Adding a query that returns a field path or anything from `settings.challenges`. Queries are named, each with its own rule for who may ask.

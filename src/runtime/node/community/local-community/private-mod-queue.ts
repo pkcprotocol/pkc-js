@@ -1,0 +1,218 @@
+import { randomBytes } from "crypto";
+import { sha256 } from "js-sha256";
+import { stringify as deterministicStringify } from "safe-stable-stringify";
+import { toString as uint8ArrayToString } from "uint8arrays/to-string";
+import type { Logger } from "@pkcprotocol/pkc-logger";
+import { calculateIpfsCidV0, hideClassPrivateProps, retryKuboIpfsAddAndProvide } from "../../../../util.js";
+import { encodeEncrypted, encryptStringAes256Gcm, generateAes256GcmKey } from "../../../../signer/encryption.js";
+import type { ModQueueCommentInPage, ModQueuePageIpfs } from "../../../../pages/types.js";
+import type { ModQueueQueryResult } from "../../../../publications/community-query/types.js";
+import type { CommunityIpfsType } from "../../../../community/types.js";
+import type { LocalCommunity } from "../local-community.js";
+import { UNPIN_GRACE_PERIOD_MS } from "./cleanup.js";
+import { modQueueQueryRoles } from "./publication-validation.js";
+import { PKCError } from "../../../../pkc-error.js";
+import type { CommunitySettings } from "../../../../community/types.js";
+
+// A private mod queue is read through a communityQuery, which is a challenge exchange. Refused at creation and on
+// every edit, so a community never ends up with a mod queue nobody can reach
+export function throwIfPrivateModQueueHasNoChallengeExchange(settings: CommunitySettings | undefined): void {
+    if (settings?.queries?.modQueue && settings.disablePubsubChallengeExchange)
+        throw new PKCError("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE", {
+            queries: settings.queries,
+            disablePubsubChallengeExchange: settings.disablePubsubChallengeExchange
+        });
+}
+
+// A page of a private mod queue is read with pkc.fetchCid(), which refuses a file over 1 MiB, and the page is stored as
+// base64 inside its envelope, which makes it a third larger. So every page holds at most this much of the queue, where a
+// public mod queue lets its later pages grow
+export const PRIVATE_MOD_QUEUE_PAGE_PLAINTEXT_BYTES = 700 * 1024;
+
+// The pages are handed out again while the lease has at least this long to run; past that they are built anew, so a
+// moderator is never pointed at a page the flush is about to unpin
+const LEASE_SAFETY_MARGIN_MS = 60 * 1000;
+
+type MaterializedPages = {
+    key: Uint8Array; // never written to the database
+    firstPageCid: string;
+    allCids: string[];
+    leaseUntilMs: number;
+};
+
+type QueueState = {
+    stateId: string;
+    // What the state was made for: the pending comments and who may read them. A change of either makes a new state
+    signature: string;
+    pages?: MaterializedPages; // built on the first query that asks for this state
+};
+
+// The mod queue of a community that keeps it private (settings.queries.modQueue, issue #717). Nothing about it is in
+// the public record but `queries.modQueue.stateId`, a random value replaced whenever the queue or its readers change.
+// The pages are encrypted with a key made for that state and handed, with their cid, to a moderator who asks through a
+// communityQuery. The key lives in memory only: after a restart the queue gets a new state, a new key and new pages.
+export class PrivateModQueue {
+    private _community: LocalCommunity;
+    private _log: Logger;
+    private _state: QueueState | undefined = undefined;
+    // answer() and stateIdForRecord() both read the queue and may replace the state. One at a time, so two moderators
+    // asking together are given the same pages and the same key
+    private _pending: Promise<unknown> = Promise.resolve();
+
+    constructor(community: LocalCommunity) {
+        this._community = community;
+        this._log = community._log.child({ namespace: "private-mod-queue" });
+        hideClassPrivateProps(this);
+    }
+
+    isEnabled(): boolean {
+        return modQueueQueryRoles(this._community) !== undefined;
+    }
+
+    // What the community record publishes as `queries.modQueue`, undefined while the mod queue is public
+    async queriesForRecord(): Promise<NonNullable<CommunityIpfsType["queries"]>["modQueue"]> {
+        const roles = modQueueQueryRoles(this._community);
+        if (!roles) {
+            this.reset(); // the mod queue is public: nothing to hand out, and no key to keep
+            return undefined;
+        }
+        return this._oneAtATime(async () => {
+            const state = this._currentState();
+            this._renewLease(state);
+            return { roles, stateId: state.stateId };
+        });
+    }
+
+    // The answer to a `modQueue` query. Builds the pages of the current state if no query asked for it yet
+    async answer(): Promise<ModQueueQueryResult> {
+        return this._oneAtATime(async (): Promise<ModQueueQueryResult> => {
+            const state = this._currentState();
+            // The queue changed since the record was built: the record still names another state, so publish this one
+            if (this._community.queries?.modQueue?.stateId !== state.stateId) this._community._communityUpdateTrigger = true;
+
+            // Pages whose lease is about to end, or whose pins a flush already took (a pending purge and stop() unpin
+            // everything queued, whatever its time), are not handed out again: they are built anew under a new key
+            if (
+                state.pages &&
+                (state.pages.leaseUntilMs - Date.now() < LEASE_SAFETY_MARGIN_MS ||
+                    !this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
+            )
+                this._release(state);
+            if (!state.pages) state.pages = await this._buildPages();
+            if (!state.pages) return { stateId: state.stateId }; // an empty queue has no page and no key
+            this._renewLease(state);
+            return {
+                stateId: state.stateId,
+                pageCids: { pendingApproval: state.pages.firstPageCid },
+                key: uint8ArrayToString(state.pages.key, "base64")
+            };
+        });
+    }
+
+    // The mod queue went public, or the community is stopping. The pages stay for the grace period every superseded
+    // page gets, then the flush unpins them; the key is gone now
+    reset(): void {
+        if (this._state) this._release(this._state);
+        this._state = undefined;
+    }
+
+    private _oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+        const result = this._pending.then(work, work);
+        this._pending = result.catch(() => {});
+        return result;
+    }
+
+    private _currentState(): QueueState {
+        const signature = sha256(
+            JSON.stringify([
+                this._community._dbHandler.queryCombinedHashOfPendingComments(),
+                deterministicStringify(this._community.roles ?? {}),
+                modQueueQueryRoles(this._community) ?? []
+            ])
+        );
+        if (this._state?.signature === signature) return this._state;
+        if (this._state) this._release(this._state);
+        const newState: QueueState = { stateId: uint8ArrayToString(randomBytes(16), "base64url"), signature };
+        this._state = newState;
+        this._log("The private mod queue or its readers changed, new state", newState.stateId);
+        return newState;
+    }
+
+    // Moves the time the flush unpins this state's pages to a grace period from now
+    private _renewLease(state: QueueState): void {
+        if (!state.pages) return;
+        if (!this._community._dbHandler.arePinsStillHeld(state.pages.allCids)) {
+            state.pages = undefined; // a flush took them; the next query builds them again
+            return;
+        }
+        state.pages.leaseUntilMs = Date.now() + UNPIN_GRACE_PERIOD_MS;
+        this._community._dbHandler.holdPinsUntil(state.pages.allCids, state.pages.leaseUntilMs);
+    }
+
+    // The state is not handed out anymore. A moderator who was given it may still be paging, so its pages keep the same
+    // grace a superseded public page gets
+    private _release(state: QueueState): void {
+        if (!state.pages) return;
+        // Only the pages that still have a lease: one a flush already unpinned must not be queued again
+        if (this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
+            this._community._dbHandler.holdPinsUntil(state.pages.allCids, Date.now() + UNPIN_GRACE_PERIOD_MS);
+        state.pages = undefined;
+    }
+
+    private async _buildPages(): Promise<MaterializedPages | undefined> {
+        const pendingComments = this._community._dbHandler.queryCommentsPendingApproval();
+        if (pendingComments.length === 0) return undefined;
+        const queuedComments = await Promise.all(
+            pendingComments.map((comment) => this._community._pageGenerator._bundleLatestCommentUpdateWithQueuedComments(comment))
+        );
+        const chunks = chunkQueuedComments(queuedComments);
+
+        const key = generateAes256GcmKey();
+        const kuboRpcClient = this._community._clientsManager.getDefaultKuboRpcClient();
+        const cids: string[] = new Array(chunks.length);
+        const leaseUntilMs = Date.now() + UNPIN_GRACE_PERIOD_MS;
+        // Last page first, so each page knows the cid of the encrypted page after it
+        for (let i = chunks.length - 1; i >= 0; i--) {
+            const page: ModQueuePageIpfs = { comments: chunks[i] };
+            if (cids[i + 1]) page.nextCid = cids[i + 1];
+            const content = deterministicStringify(encodeEncrypted(await encryptStringAes256Gcm(deterministicStringify(page), key)));
+            // Leased before it is pinned: if the process dies in between, the flush finds the row and unpins the page
+            this._community._dbHandler.holdPinsUntil([await calculateIpfsCidV0(content)], leaseUntilMs);
+            const addRes = await retryKuboIpfsAddAndProvide({
+                ipfsClient: kuboRpcClient._client,
+                log: this._log,
+                content,
+                addOptions: { pin: true },
+                provideOptions: { recursive: true },
+                provideInBackground: true
+            });
+            cids[i] = addRes.path;
+        }
+        this._log(`Encrypted the private mod queue into ${cids.length} pages for ${queuedComments.length} pending comments`);
+        return { key, firstPageCid: cids[0], allCids: cids, leaseUntilMs };
+    }
+}
+
+// Every page is filled up to the same size, see PRIVATE_MOD_QUEUE_PAGE_PLAINTEXT_BYTES. A comment is at most 40kb, so
+// one always fits
+export function chunkQueuedComments(
+    queuedComments: ModQueueCommentInPage[],
+    maxPageBytes = PRIVATE_MOD_QUEUE_PAGE_PLAINTEXT_BYTES
+): ModQueueCommentInPage[][] {
+    const wrapperBytes = Buffer.byteLength(JSON.stringify({ comments: [], nextCid: "Qm".padEnd(46, "a") }));
+    const chunks: ModQueueCommentInPage[][] = [];
+    let current: ModQueueCommentInPage[] = [];
+    let currentBytes = wrapperBytes;
+    for (const queuedComment of queuedComments) {
+        const commentBytes = Buffer.byteLength(JSON.stringify(queuedComment)) + 1; // and its comma
+        if (current.length > 0 && currentBytes + commentBytes > maxPageBytes) {
+            chunks.push(current);
+            current = [];
+            currentBytes = wrapperBytes;
+        }
+        current.push(queuedComment);
+        currentBytes += commentBytes;
+    }
+    if (current.length > 0) chunks.push(current);
+    return chunks;
+}

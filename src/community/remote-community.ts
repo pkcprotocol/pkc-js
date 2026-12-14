@@ -78,6 +78,9 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     rules?: CommunityIpfsType["rules"];
     challenges?: CommunityIpfsType["challenges"];
     pageSorts?: CommunityIpfsType["pageSorts"]; // what the community publishes about its configured page sorts (issue #73)
+    // The queries the community answers to a communityQuery (issue #717). `queries.modQueue` means its mod queue is
+    // private: `modQueue` stays empty, and a role in `queries.modQueue.roles` reads it with pkc.createCommunityQuery()
+    queries?: CommunityIpfsType["queries"];
     postUpdates?: CommunityIpfsType["postUpdates"];
 
     // to be overridden by local community classes
@@ -421,6 +424,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         this.postUpdates = newProps.postUpdates;
         this.challenges = newProps.challenges;
         this.pageSorts = newProps.pageSorts;
+        this.queries = newProps.queries;
         this.statsCid = newProps.statsCid;
         this.createdAt = newProps.createdAt;
         this.updatedAt = newProps.updatedAt;
