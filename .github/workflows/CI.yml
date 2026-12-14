@@ -267,6 +267,21 @@ jobs:
               id: run_browser_tests
               run: DEBUG="pkc*" node test/run-test-config.js --parallel --pkc-config ${{ matrix.config }} --environment ${{ matrix.environment }} --per-test-logs /tmp/per-test-logs test/browser test/node-and-browser
 
+            # Same as the node local job: goroutine dumps while the daemons are still alive. A browser test that hangs
+            # in a Kubo call (issue #713: a `pin ls` that never returns) shows only a client-side timeout otherwise.
+            - name: Dump Kubo daemon goroutines (browser ${{ matrix.environment }}-${{ matrix.config }})
+              if: ${{ always() && job.status != 'success' }}
+              shell: bash
+              run: |
+                  mkdir -p kubo-debug
+                  for port in 15001 15002 15003 15004 15005 15006 15007; do
+                      if curl -sS --max-time 20 "http://127.0.0.1:$port/debug/pprof/goroutine?debug=2" -o "kubo-debug/goroutine-$port.txt"; then
+                          echo "saved kubo-debug/goroutine-$port.txt ($(wc -l < kubo-debug/goroutine-$port.txt) lines)"
+                      else
+                          echo "kubo api port $port not reachable"
+                      fi
+                  done
+
             - name: Print failed browser tests
               if: ${{ !success() && (steps.run_browser_tests.outcome == 'failure' || steps.run_browser_tests.outcome == 'cancelled') }}
               run: node .github/workflows/print-vitest-failures.cjs
@@ -294,6 +309,19 @@ jobs:
               with:
                   name: test-server-log-browser-${{ matrix.environment }}-${{ matrix.config }}
                   path: test_server.log
+                  if-no-files-found: ignore
+
+            # The test server's Kubo daemons' own logs (stdout/stderr + GOLOG debug-level) and the goroutine dumps above
+            - name: Upload Kubo daemon logs (browser ${{ matrix.environment }}-${{ matrix.config }})
+              if: ${{ always() && job.status != 'success' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: kubo-logs-browser-${{ matrix.environment }}-${{ matrix.config }}
+                  path: |
+                      .test-ipfs-*/kubo_*.log
+                      kubo-debug
+                  # .test-ipfs-* are dot-prefixed (hidden); upload-artifact skips hidden paths without this.
+                  include-hidden-files: true
                   if-no-files-found: ignore
 
             - run: cat test_server.log
