@@ -6,7 +6,7 @@ import fs from "fs";
 import { v4 as uuidv4 } from "uuid";
 import { path as getKuboBinaryPath } from "@pkcprotocol/kubo";
 
-import { mockPKC, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
+import { mockPKC, createSubWithNoChallenge, publishRandomPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
@@ -183,6 +183,9 @@ describeSkipIfRpc("pubsub subscriptions and the Kubo node they are held on (#644
             },
             { timeout: 10_000, interval: 250 }
         );
+
+        // and the community, whose subscription came back, receives a publication and answers it
+        await publishRandomPost({ communityAddress: community.address, pkc });
 
         // a subscription that is being brought back has not failed: nothing is reported as an error of the pkc
         const pubsubErrors = errors.filter((error) => "code" in error && typeof error.code === "string" && error.code.includes("PUBSUB"));

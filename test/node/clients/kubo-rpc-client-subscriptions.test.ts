@@ -8,8 +8,8 @@ import { createKuboRpcClient } from "../../../dist/node/runtime/node/util.js";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 
 // pkc-js talks to Kubo through @pkcprotocol/kubo-rpc-client (issue #700): every client has a dispatcher of its own,
-// talks HTTP/2 (h2c) to a node that does, and reports to a subscription's onError whether the subscription was lost
-// (fatal) or one message failed to parse (not fatal, issue #679).
+// talks HTTP/2 (h2c) to a node that does, keeps a subscription that is lost and asks the node for it again (issue
+// #644), and reports a message that failed to parse to the subscription's onError as not fatal (issue #679).
 
 type PubsubMessageHandler = (message: { data: Uint8Array; topic: string }) => void;
 type ClientsManager = {
@@ -120,44 +120,68 @@ describe("Kubo pubsub subscriptions through @pkcprotocol/kubo-rpc-client", () =>
         await expect.poll(() => received).to.deep.equal(["on the new subscription"]);
     });
 
-    // A subscription the node ended is recovered by unsubscribing and subscribing again. destroy() can start while that
-    // unsubscribe is still waiting: the client is closed by then, so subscribing again would fail and report an error
-    // on a destroyed PKC
-    it("does not subscribe again when destroy() starts while a lost subscription is being recovered", async () => {
-        const topic = "topic-recovering";
+    // A lost subscription is kept by the kubo client, which asks the node for it again (`resubscribe`, issue #644). Nothing
+    // has failed while it does: no error of the pkc, and the loss counts once against the provider
+    it("reports a lost subscription as no error of the pkc, and counts it once against the provider", async () => {
+        const topic = "topic-lost-once";
         const kubo = await startKubo((response, index) => {
             if (index === 0) setTimeout(() => response.end(), 100);
         });
         const pkc = await pkcWithPubsubProvider(kubo.url);
         const errors: Error[] = [];
         pkc.on("error", (error) => errors.push(error));
-        const unsubscribeBefore = pkc._clientsManager.pubsubUnsubscribeOnProvider.bind(pkc._clientsManager);
-        let unsubscribing!: () => void;
-        const unsubscribeStarted = new Promise<void>((resolve) => (unsubscribing = resolve));
-        let releaseUnsubscribe!: () => void;
-        const unsubscribeReleased = new Promise<void>((resolve) => (releaseUnsubscribe = resolve));
-        pkc._clientsManager.pubsubUnsubscribeOnProvider = async (...args) => {
-            unsubscribing();
-            await unsubscribeReleased;
-            return unsubscribeBefore(...args);
-        };
+        const recordFailure = vi.spyOn(pkc._stats, "recordGatewayFailure");
 
         await pkc._clientsManager.pubsubSubscribeOnProvider(topic, () => {}, kubo.url);
-        await unsubscribeStarted;
-        const resubscribe = vi.spyOn(pkc._clientsManager, "pubsubSubscribeOnProvider");
-        const destroying = pkc.destroy();
-        releaseUnsubscribe();
-        await destroying;
-        // give a re-subscribe, if one was made, the time to fail
+        await expect.poll(() => kubo.subscribes()).to.equal(2);
         await new Promise((resolve) => setTimeout(resolve, 300));
 
-        expect(resubscribe, "the topic was subscribed again").not.toHaveBeenCalled();
+        expect(errors).to.deep.equal([]);
+        expect(recordFailure.mock.calls).to.deep.equal([[kubo.url, "pubsub-subscribe"]]);
+        expect(kubo.subscribes()).to.equal(2);
+    });
+
+    it("does not subscribe again to a lost subscription that was unsubscribed", async () => {
+        const topic = "topic-unsubscribed";
+        // a node that ends every subscription 100 ms after it gave it: the subscription is lost again and again
+        const kubo = await startKubo((response) => {
+            setTimeout(() => response.end(), 100);
+        });
+        const pkc = await pkcWithPubsubProvider(kubo.url);
+        const handler: PubsubMessageHandler = () => {};
+
+        await pkc._clientsManager.pubsubSubscribeOnProvider(topic, handler, kubo.url);
+        await expect.poll(() => kubo.subscribes()).to.be.greaterThanOrEqual(2);
+        await pkc._clientsManager.pubsubUnsubscribeOnProvider(topic, kubo.url, handler);
+        const subscribesThen = kubo.subscribes();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+
+        expect(kubo.subscribes()).to.equal(subscribesThen);
+    });
+
+    // destroy() closes the client, which stops it asking for the subscriptions it was bringing back
+    it("does not subscribe again once destroy() ran while a lost subscription was being recovered", async () => {
+        const topic = "topic-recovering";
+        const kubo = await startKubo((response) => {
+            setTimeout(() => response.end(), 100);
+        });
+        const pkc = await pkcWithPubsubProvider(kubo.url);
+        const errors: Error[] = [];
+        pkc.on("error", (error) => errors.push(error));
+
+        await pkc._clientsManager.pubsubSubscribeOnProvider(topic, () => {}, kubo.url);
+        await expect.poll(() => kubo.subscribes()).to.be.greaterThanOrEqual(2);
+        await pkc.destroy();
+        const subscribesThen = kubo.subscribes();
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+
+        expect(kubo.subscribes(), "the topic was subscribed again").to.equal(subscribesThen);
         expect(errors, "an error was reported on the destroyed PKC").to.deep.equal([]);
     });
 
-    // destroy() closes the client, which ends its subscriptions as lost. Unsubscribing first depends on pubsub/ls
-    // answering, and when it does not, the subscriptions are still open when the client closes: teardown must not
-    // count that as a failure of the provider, nor subscribe again
+    // destroy() closes the client, which ends its subscriptions. Unsubscribing first depends on pubsub/ls answering,
+    // and when it does not, the subscriptions are still open when the client closes: teardown must not count that as a
+    // failure of the provider, nor subscribe again
     it("does not subscribe again, nor record a provider failure, for a subscription destroy() ends", async () => {
         const topic = "topic-destroyed";
         const kubo = await startKubo(() => {});
@@ -167,15 +191,14 @@ describe("Kubo pubsub subscriptions through @pkcprotocol/kubo-rpc-client", () =>
             throw Error("pubsub/ls failed");
         };
         await pkc._clientsManager.pubsubSubscribeOnProvider(topic, () => {}, kubo.url);
-        const resubscribe = vi.spyOn(pkc._clientsManager, "pubsubSubscribeOnProvider");
         const recordFailure = vi.spyOn(pkc._stats, "recordGatewayFailure");
 
         await pkc.destroy();
-        // give the subscription's onError, if it runs, the time to act
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        // give the client, if it asks again, the time to reach the node
+        await new Promise((resolve) => setTimeout(resolve, 1000));
 
         expect(recordFailure, "a provider failure was recorded").not.toHaveBeenCalled();
-        expect(resubscribe, "the topic was subscribed again").not.toHaveBeenCalled();
+        expect(kubo.subscribes(), "the topic was subscribed again").to.equal(1);
     });
 
     it("talks HTTP/2 to a node that does, subscriptions included", async () => {
