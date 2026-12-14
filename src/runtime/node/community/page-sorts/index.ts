@@ -74,6 +74,10 @@ const resolvePageSortFactoryByName = ({
 // is an identity check against this snapshot, not a lookup in the registry.
 const shippedBuiltInPageSorts: Readonly<Record<string, PageSortFileFactoryInput>> = Object.freeze({ ...pkcJsPageSorts });
 
+// Only scorers created by the shipped factories can share private DB rows across page generations.
+const builtInScorers = new WeakSet<PageSortFile["score"]>();
+export const isBuiltInScorer = (score: PageSortFile["score"]) => builtInScorers.has(score);
+
 const entriesOfEveryScope = (
     pagesSettings: CommunityPagesSettings | undefined
 ): { scope: PageSortScope; entries: readonly CommunityPageSortSetting[] }[] => [
@@ -207,6 +211,7 @@ export async function loadPageSortFile({
     let file: PageSortFile;
     try {
         file = validatePageSortFile(factory({ pageSortSettings, log: pageSortLog({ log, pageSortSettings }) }));
+        if (pageSortSettings.name && factory === shippedBuiltInPageSorts[pageSortSettings.name]) builtInScorers.add(file.score);
     } catch (e) {
         throw new PKCError("ERR_PAGE_SORT_FILE_INVALID", { pageSortSettings, error: e });
     }

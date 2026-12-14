@@ -611,6 +611,7 @@ export class DbHandler {
                 ON ${TABLES.COMMENTS}(number) WHERE number IS NOT NULL AND ${notPending};
             CREATE INDEX IF NOT EXISTS idx_comments_postNumber
                 ON ${TABLES.COMMENTS}(postNumber) WHERE postNumber IS NOT NULL AND depth = 0 AND ${notPending};
+            CREATE INDEX IF NOT EXISTS idx_comments_postKey ON ${TABLES.COMMENTS}(communityPublicKey) WHERE depth = 0;
             CREATE INDEX IF NOT EXISTS idx_comments_pendingApproval
                 ON ${TABLES.COMMENTS}(pendingApproval) WHERE pendingApproval = 1;
             CREATE INDEX IF NOT EXISTS idx_commentModerations_targetAuthorSignerAddress
@@ -4512,7 +4513,8 @@ export class DbHandler {
     // Every post (depth 0) that survives the exclusion options, with its DB-format replies (CID refs) still attached;
     // callers resolve those with resolveRepliesCidRefsForEntries. Scoring is the page sort's job (issue #73).
     queryPosts(
-        pageOptions: Omit<PageOptions, "pageSize" | "preloadedPage" | "baseTimestamp" | "firstPageSizeBytes">
+        pageOptions: Omit<PageOptions, "pageSize" | "preloadedPage" | "baseTimestamp" | "firstPageSizeBytes">,
+        cachedPost?: (cid: string, updatedAt: number) => PageIpfs["comments"][number] | undefined
     ): PageIpfs["comments"] {
         const mapper = this._pageEntryMapper(pageOptions.commentUpdateFieldsToExclude);
 
@@ -4526,14 +4528,28 @@ export class DbHandler {
         if (pageOptions.excludeCommentPendingApproval) postsWhereClauses.push(this._pendingApprovalClause("c"));
         if (pageOptions.excludeCommentWithApprovedFalse) postsWhereClauses.push(this._approvedClause("cu"));
 
+        const from = `
+            FROM ${TABLES.COMMENTS} c INNER JOIN ${TABLES.COMMENT_UPDATES} cu ON c.cid = cu.cid
+            WHERE ${postsWhereClauses.join(" AND ")}
+            ORDER BY c.rowid
+        `;
+        // Still apply the SQL exclusions to every post, in the same order. Only decode rows that have
+        // changed since the last generation. A mostly cold cache is cheaper to load in a single scan.
+        if (cachedPost && !pageOptions.commentUpdateFieldsToExclude) {
+            const refs = this._prepareCached(`SELECT c.cid, cu.updatedAt ${from}`).raw(true).all(params) as [string, number][];
+            const entries = refs.map(([cid, updatedAt]) => cachedPost(cid, updatedAt));
+            const missing = refs.filter((_, i) => !entries[i]).map(([cid]) => cid);
+            if (missing.length <= refs.length / 2) {
+                const fetched = new Map(this.queryCommentAndCommentUpdateByCids(missing).map((entry) => [entry.commentUpdate.cid, entry]));
+                // A concurrent purge between reads must never leave a hole in a page.
+                if (fetched.size === missing.length) return entries.map((entry, i) => entry ?? fetched.get(refs[i][0])!);
+            }
+        }
         const postsQueryStr = `
             SELECT ${mapper.selectList(
                 (col) => `c.${col}`,
                 (col) => `cu.${col}`
-            )}
-            FROM ${TABLES.COMMENTS} c INNER JOIN ${TABLES.COMMENT_UPDATES} cu ON c.cid = cu.cid
-            WHERE ${postsWhereClauses.join(" AND ")}
-        `;
+            )} ${from}`;
         const rows = this._prepareCached(postsQueryStr).raw(true).all(params) as unknown[][];
         return rows.map(mapper.map);
     }

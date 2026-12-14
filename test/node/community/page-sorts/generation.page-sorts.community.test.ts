@@ -57,6 +57,36 @@ function commentCidsOfPage(page: PageIpfs | undefined): string[] {
 
 // These tests drive the page generator and the DB directly, which only exists on a LocalCommunity in this process.
 describeSkipIfRpc.concurrent("settings.pages: page generation", () => {
+    it("refreshes only changed post rows and keeps public page objects separate from later generations", async () => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            await editPages(context, { posts: [{ name: "new", preloaded: true }], replies: [] });
+            await seedComments(community, manyPosts(5));
+            await regenerateAllCommentUpdates(community);
+            const db = community._dbHandler;
+            const generate = async () => {
+                const result = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: LARGE_PRELOAD_BUDGET });
+                if (!result || !("singlePreloadedPage" in result)) throw Error("expected the posts to fit");
+                return result.singlePreloadedPage.new.comments;
+            };
+            const first = await generate();
+            const expected = structuredClone(first);
+            first[0].comment.content = "mutated";
+            first[0].commentUpdate.author.community!.postScore = 123;
+            expect(await generate()).toEqual(expected);
+            const changed = expected[2].commentUpdate.cid;
+            const fetch = vi.spyOn(db, "queryCommentAndCommentUpdateByCids");
+            db._db.prepare("UPDATE commentUpdates SET updatedAt = updatedAt + 1, upvoteCount = 7 WHERE cid = ?").run(changed);
+            const refreshed = await generate();
+            expect(fetch).toHaveBeenCalledWith([changed]);
+            expect(refreshed[2].commentUpdate.upvoteCount).toBe(7);
+            expect(refreshed[0]).toEqual(expected[0]);
+        } finally {
+            await context.cleanup();
+        }
+    });
+
     it("absorbs a shift of the embedded page without rewriting the rest of the post chain", async () => {
         const context = await createCommunityWithDefaultDb();
         try {

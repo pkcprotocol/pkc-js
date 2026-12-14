@@ -23,7 +23,7 @@ import type { CommentsTableRow, CommentUpdateType } from "../../../publications/
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import env from "../../../version.js";
 import { PKCError } from "../../../pkc-error.js";
-import type { ResolvedPageSort } from "./page-sorts/index.js";
+import { isBuiltInScorer, type ResolvedPageSort } from "./page-sorts/index.js";
 import {
     createDescendantsLookup,
     filterRepliesForPageSort,
@@ -289,6 +289,7 @@ class SerializedEntries {
 export class PageGenerator {
     private _community: LocalCommunity;
     private _postEntryCache: EntryJsonCache | undefined; // post page entries across generations, see EntryJsonCache
+    private _postRows = new Map<string, { entry: PageComment; bytes: number }>();
     private readonly _postPages = new QuickLRU<string, { key: string; firstPostCid: string }>({ maxSize: 512 });
     private _log: Logger;
 
@@ -848,24 +849,50 @@ export class PageGenerator {
     }): Promise<PageGenerationResult<PostsPagesTypeIpfs>> {
         const baseTimestamp = timestamp();
         const sorts = await this._pageSortsFor("posts");
-        // Posts are loaded lean, their reply pages still as CID refs; the page entry source resolves them per batch
-        // (issue #351)
+        // The shipped scorers only read their input. Never pass a retained row to a plugin, or
+        // let one escape through a public page. The wire strings below have the same (cid, updatedAt)
+        // lifetime. A generation that can't use this cache just does the regular joined query.
+        const reuseRows = sorts.every((sort) => isBuiltInScorer(sort.file.score));
+        const cachedPost = (cid: string, updatedAt: number) => {
+            const entry = this._postRows.get(cid)?.entry;
+            return entry?.commentUpdate.updatedAt === updatedAt ? entry : undefined;
+        };
         const loadComments = this._createCommentLoader((exclusions) =>
-            this._community._dbHandler.queryPosts({ ...exclusions, parentCid: null })
+            this._community._dbHandler.queryPosts(
+                { ...exclusions, parentCid: null },
+                reuseRows && this._postRows.size ? cachedPost : undefined
+            )
         );
         this._postEntryCache ??= new EntryJsonCache(serializedEntryCacheBudgetBytes());
+        const source = this._dbPageEntrySource();
         const generated = await this._generatePagesForSorts<PostsPagesTypeIpfs>({
             scope: "posts",
             sorts,
             loadComments,
             streamReplies: () => this._createStreamingRepliesProvider(), // a requireReplies post sort streams each post's subtree
-            source: this._dbPageEntrySource(),
+            source: reuseRows ? { ...source, resolve: (entries) => source.resolve(structuredClone(entries)) } : source,
             entryCache: this._postEntryCache,
             preloadedPageSizeBytes,
             baseTimestamp,
             parentCid: null
         });
-        this._postEntryCache.retainOnly(new Set(loadComments.loaded().map((entry) => entry.commentUpdate.cid)));
+        const loaded = loadComments.loaded();
+        this._postEntryCache.retainOnly(new Set(loaded.map((entry) => entry.commentUpdate.cid)));
+        // Bound retained row data independently of the much larger wire strings with inline replies.
+        const next: typeof this._postRows = new Map();
+        if (reuseRows) {
+            let remaining = 32 * MB;
+            for (const entry of loaded) {
+                const cid = entry.commentUpdate.cid;
+                if (next.has(cid)) continue;
+                const previous = this._postRows.get(cid);
+                const row = previous?.entry === entry ? previous : { entry, bytes: Buffer.byteLength(JSON.stringify(entry)) };
+                remaining -= row.bytes;
+                if (remaining < 0) break;
+                next.set(cid, row);
+            }
+        }
+        this._postRows = next;
         return generated;
     }
 
