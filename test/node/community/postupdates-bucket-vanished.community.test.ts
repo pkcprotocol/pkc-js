@@ -27,6 +27,13 @@ import type { Comment } from "../../../dist/node/publications/comment/comment.js
 //
 // RPC skipped: the test calls the low-level postUpdates sync on a LocalCommunity and reaches into its kubo
 // client, neither of which exists on the RPC community wrapper.
+// Kubo can lose an acknowledged files mv under concurrent MFS load (pkcprotocol/kubo#4), so a mock that changes the
+// bucket right after the real mv can find no bucket there. The swap is lost either way, which is what the writer's
+// read-back must report; any other error of the mock stays visible
+const ignoreMissingMfsPath = (error: unknown): void => {
+    if (!(error instanceof Error && error.message.includes("file does not exist"))) throw error;
+};
+
 describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that Kubo reported as done", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
@@ -375,12 +382,8 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
         const originalMv = kubo().files.mv.bind(kubo().files);
         vi.spyOn(kubo().files, "mv").mockImplementationOnce(async (...args: Parameters<typeof originalMv>) => {
             await originalMv(...args);
-            // Kubo can lose this mv itself under concurrent MFS load (pkcprotocol/kubo#4), leaving no bucket to drop post A
-            // from. The swap is lost either way, which is what the read-back must report
             if (args[1] === bucketPath)
-                await kubo()
-                    .files.rm(`${bucketPath}/${postA.cid}`, { recursive: true })
-                    .catch(() => {});
+                await kubo().files.rm(`${bucketPath}/${postA.cid}`, { recursive: true }).catch(ignoreMissingMfsPath);
         });
         const error = await writePostUpdatesToMfs(community, [rowB]).then(
             (): undefined => undefined,
@@ -411,7 +414,7 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
         const originalMv = kubo().files.mv.bind(kubo().files);
         vi.spyOn(kubo().files, "mv").mockImplementationOnce(async (...args: Parameters<typeof originalMv>) => {
             await originalMv(...args);
-            if (args[1] === bucketPath) await kubo().files.rm(bucketPath, { recursive: true });
+            if (args[1] === bucketPath) await kubo().files.rm(bucketPath, { recursive: true }).catch(ignoreMissingMfsPath);
         });
         const error = await writePostUpdatesToMfs(community, [rowB]).then(
             (): undefined => undefined,
