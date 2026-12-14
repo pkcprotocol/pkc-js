@@ -204,17 +204,9 @@ async function calculateNextCommunityRecord(
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
 
     const statsContent = deterministicStringify(stats);
-    community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCidV0(statsContent)]);
-    const statsCid = (
-        await retryKuboIpfsAddAndProvide({
-            ipfsClient: kuboRpcClient._client,
-            log,
-            content: statsContent,
-            addOptions: { pin: true },
-            provideOptions: { recursive: true },
-            provideInBackground: true
-        })
-    ).path;
+    // The local CID already gives us the size to reserve in the record. Page generation
+    // can start without waiting for the stats pin to make a round trip through Kubo.
+    const statsCid = await calculateIpfsCidV0(statsContent);
 
     const currentTimestamp = timestamp();
     const updatedAt =
@@ -252,12 +244,27 @@ async function calculateNextCommunityRecord(
     // Calculate remaining space for posts
     const availablePostsSize = MAX_FILE_SIZE_BYTES_FOR_COMMUNITY_IPFS - communityWithoutPostsSignatureSize - expectedSignatureSize - 1000;
 
-    // Which sorts are generated and which embed is settings.pages' call (issue #73); the preloaded ones share availablePostsSize
-    const generatedPosts = await generatePagesReportingFailedSorts({
-        community,
-        log,
-        generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
-    });
+    // Wait for both even on failure. No outstanding add may land after pin cleanup (#671).
+    community._dbHandler.recordPinsAboutToBeMade([statsCid]);
+    const [statsAdd, posts] = await Promise.allSettled([
+        retryKuboIpfsAddAndProvide({
+            ipfsClient: kuboRpcClient._client,
+            log,
+            content: statsContent,
+            addOptions: { pin: true },
+            provideOptions: { recursive: true },
+            provideInBackground: true
+        }),
+        generatePagesReportingFailedSorts({
+            community,
+            log,
+            generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
+        })
+    ]);
+    if (statsAdd.status === "rejected") throw statsAdd.reason;
+    if (posts.status === "rejected") throw posts.reason;
+    newIpns.statsCid = statsAdd.value.path;
+    const generatedPosts = posts.value;
 
     // posts should not be cleaned up because we want to make sure not to modify authors' posts
 

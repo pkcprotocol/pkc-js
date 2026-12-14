@@ -289,7 +289,7 @@ class SerializedEntries {
 export class PageGenerator {
     private _community: LocalCommunity;
     private _postEntryCache: EntryJsonCache | undefined; // post page entries across generations, see EntryJsonCache
-    private readonly _postPages = new QuickLRU<string, string>({ maxSize: 512 });
+    private readonly _postPages = new QuickLRU<string, { key: string; firstPostCid: string }>({ maxSize: 512 });
     private _log: Logger;
 
     constructor(community: PageGenerator["_community"]) {
@@ -375,7 +375,16 @@ export class PageGenerator {
             // the entries' strings plus their join are both held until the add returns
             const release = await budget.acquire(2 * pageBytes(entrySizes, nextCid !== undefined));
             try {
-                cids[pageNum] = await this._buildAndAddPage({ entries, nextCid, serialized, maximumPageSize, sortName, pageNum });
+                const previousCid = this._community._postsAllPageCids?.[sortName]?.[embedFirst ? pageNum - 1 : pageNum];
+                cids[pageNum] = await this._buildAndAddPage({
+                    entries,
+                    nextCid,
+                    serialized,
+                    maximumPageSize,
+                    sortName,
+                    pageNum,
+                    previousCid
+                });
             } finally {
                 release();
             }
@@ -395,7 +404,8 @@ export class PageGenerator {
         serialized,
         maximumPageSize,
         sortName,
-        pageNum
+        pageNum,
+        previousCid
     }: {
         entries: PageComment[];
         nextCid: string | undefined;
@@ -403,13 +413,13 @@ export class PageGenerator {
         maximumPageSize: number;
         sortName: PostSortName | ReplySortName;
         pageNum: number;
+        previousCid: string | undefined;
     }): Promise<string> {
         const ipfsClient = this._community._clientsManager.getDefaultKuboRpcClient()._client;
-        const key = serialized.postPageKey(entries, nextCid, this._postEntryCache);
-        const previousCid = key && this._postPages.get(key);
+        const key = this._postEntryCache && serialized.postPageKey(entries, nextCid, this._postEntryCache);
         // Reuse only a page still referenced by the published record. Confirm Kubo's recursive
         // pin too, since a host can lose a pin or switch repositories between cycles.
-        if (previousCid && this._community._postsAllPageCids?.[sortName]?.includes(previousCid)) {
+        if (key && previousCid && this._postPages.get(previousCid)?.key === key) {
             try {
                 for await (const pin of ipfsClient.pin.ls({ paths: previousCid, type: "recursive" })) {
                     if (pin.type === "recursive" && pin.cid.toString() === previousCid) return previousCid;
@@ -440,23 +450,57 @@ export class PageGenerator {
             provideOptions: { recursive: true },
             provideInBackground: true
         });
-        if (key) this._postPages.set(key, addRes.path);
+        if (key) this._postPages.set(addRes.path, { key, firstPostCid: entries[0].commentUpdate.cid });
         return addRes.path;
     }
 
     // Split comments into pages: the first under firstPageSizeBytes, then 1, 2, 4... MiB up to MAX_PAGE_SIZE_BYTES, each 1 KiB
     // under its limit.
+    // The page is full and end is the first entry that did not fit. Keep the next page's
+    // first post in place if doing so leaves this one at least half full. Otherwise aim for
+    // 7/8 full so a later insertion near the front does not displace an entry from every page.
+    // Only the cut moves. The entry cache and nextCid still decide whether bytes can be reused.
+    private _postPageCut({
+        comments,
+        entryBytes,
+        start,
+        end,
+        bytes,
+        budget,
+        nextPage
+    }: {
+        comments: PageComment[] | ModQueueCommentInPage[];
+        entryBytes: number[];
+        start: number;
+        end: number;
+        bytes: number;
+        budget: number;
+        nextPage?: string;
+    }): number {
+        const anchor = nextPage && this._postPages.get(nextPage)?.firstPostCid;
+        let cut = end;
+        for (let index = end; index > start && bytes >= budget / 2; index--) {
+            if (comments[index].commentUpdate.cid === anchor) return index;
+            if (bytes >= (budget * 7) / 8) cut = index;
+            else if (!anchor) break;
+            bytes -= entryBytes[index - 1] + 1;
+        }
+        return cut;
+    }
+
     // A page is measured as a reader counts it: its UTF-8 bytes (wrapper, entries, commas) against its limit. `sizeOf` gives an
     // entry's UTF-8 JSON size when the caller already serialized it (the page generator does, once per entry for
     // every sort), else each comment is stringified here.
     _chunkComments<T extends PageIpfs["comments"] | ModQueuePageIpfs["comments"]>({
         comments,
         firstPageSizeBytes,
-        sizeOf
+        sizeOf,
+        postContinuations
     }: {
         comments: T;
         firstPageSizeBytes: number;
         sizeOf?: (entry: T[number]) => number;
+        postContinuations?: string[]; // previous post chain after its first (embedded or linked) page
     }): T[] {
         const FIRST_PAGE_SIZE = firstPageSizeBytes; // dynamic page size for preloaded sorts, 1MB for others
         const bytesOf = sizeOf ?? ((entry: T[number]) => Buffer.byteLength(JSON.stringify(entry)));
@@ -471,44 +515,32 @@ export class PageGenerator {
         const WRAPPER_WITHOUT_CID_BYTES = pageBytes([], false);
 
         const chunks: T[] = [];
-        let currentChunk = [] as unknown as T;
-        let chunkIndex = 0;
-        let accumulatedBytes = WRAPPER_WITH_CID_BYTES;
-
-        // The first page is dynamic; the pages after it 1MB, 2MB, 4MB... up to MAX_PAGE_SIZE_BYTES
-        const getCurrentMaxSize = (index: number): number =>
-            index === 0 ? FIRST_PAGE_SIZE : Math.min(MB * Math.pow(2, index - 1), MAX_PAGE_SIZE_BYTES);
-
-        for (let i = 0; i < comments.length; i++) {
-            const commentBytes = entryBytes[i];
-            const maxSize = getCurrentMaxSize(chunkIndex);
-            const byteBudget = maxSize - SAFETY_MARGIN;
-            const isLastItem = i === comments.length - 1;
-
-            // Add comma if needed
-            const commaSize = currentChunk.length > 0 ? 1 : 0;
-
-            // Check if adding this comment would take the page past the limit minus the safety margin
-            if (accumulatedBytes + commaSize + commentBytes > byteBudget) {
-                if (currentChunk.length > 0) {
-                    chunks.push(currentChunk);
-                    currentChunk = [] as unknown as T;
-                    chunkIndex++;
-                    accumulatedBytes = isLastItem ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
-                } else if (commentBytes > byteBudget) {
-                    const log = this._log;
-                    log.trace(
-                        `_chunkComments: Single comment at index ${i} (${commentBytes} bytes) is large relative to page size limit (${maxSize}) for page ${chunkIndex}`
-                    );
-                    accumulatedBytes = isLastItem ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
-                }
+        let start = 0;
+        while (start < comments.length) {
+            const index = chunks.length;
+            const maxSize = index === 0 ? FIRST_PAGE_SIZE : Math.min(MB * 2 ** (index - 1), MAX_PAGE_SIZE_BYTES);
+            const budget = maxSize - SAFETY_MARGIN;
+            let bytes = start === comments.length - 1 ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
+            let end = start;
+            while (end < comments.length) {
+                const extra = entryBytes[end] + (end === start ? 0 : 1);
+                if (bytes + extra > budget) break;
+                bytes += extra;
+                end++;
             }
-
-            (currentChunk as unknown[]).push(comments[i]);
-            accumulatedBytes += commaSize + commentBytes;
+            if (end === start) {
+                // Keep oversized entries intact. The caller can move an oversized preload to pageCids.
+                this._log.trace(
+                    `_chunkComments: Single comment at index ${start} (${entryBytes[start]} bytes) is large relative to page size limit (${maxSize}) for page ${index}`
+                );
+                end++;
+            } else if (postContinuations && index > 0 && end < comments.length) {
+                // Keep the first page full. Only post continuations use flexible boundaries.
+                end = this._postPageCut({ comments, entryBytes, start, end, bytes, budget, nextPage: postContinuations[index] });
+            }
+            chunks.push(comments.slice(start, end) as T);
+            start = end;
         }
-
-        if (currentChunk.length > 0) chunks.push(currentChunk);
 
         return chunks;
     }
@@ -558,7 +590,13 @@ export class PageGenerator {
             options.streamReplies
         );
         if (commentsSorted.length === 0) return [];
-        return this._chunkComments({ comments: commentsSorted, firstPageSizeBytes: options.firstPageSizeBytes, sizeOf: options.sizeOf });
+        const previous = this._community._postsAllPageCids?.[sort.sortName] ?? [];
+        return this._chunkComments({
+            comments: commentsSorted,
+            firstPageSizeBytes: options.firstPageSizeBytes,
+            sizeOf: options.sizeOf,
+            postContinuations: options.parentCid === null ? (sort.preloaded ? previous : previous.slice(1)) : undefined
+        });
     }
 
     // The reply set requireReplies sorts score over: one query per generation, shared by every such sort, with only
@@ -721,7 +759,8 @@ export class PageGenerator {
                 const rechunked = this._chunkComments({
                     comments: chunks.flat(),
                     firstPageSizeBytes: NON_PRELOADED_FIRST_PAGE_SIZE,
-                    sizeOf: serialized.sizeOf
+                    sizeOf: serialized.sizeOf,
+                    postContinuations: scope === "posts" ? this._community._postsAllPageCids?.[sort.sortName]?.slice(1) ?? [] : undefined
                 });
                 nonPreloaded.push({ sort, chunks: rechunked });
             } else
