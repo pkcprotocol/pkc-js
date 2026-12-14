@@ -1,6 +1,62 @@
 import { peerIdFromString } from "@libp2p/peer-id";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import type { KuboRpcClient } from "../types.js";
+import type { IpnsRecordArrivalListener } from "../helia/types.js";
+import { ipnsNameToIpnsOverPubsubTopic, MAX_IPNS_RECORD_SIZE, sleepUntilTimeoutOrAbort } from "../util.js";
+
+// A push is only a hint to repeat the ordinary Kubo resolve. Never take a CID or a delegation
+// from the message itself. Validate the topic key and ignore replays before waking the loop.
+export function watchKuboIpnsRecord({
+    client,
+    name,
+    onArrival,
+    log
+}: {
+    client: KuboRpcClient;
+    name: string;
+    onArrival: IpnsRecordArrivalListener;
+    log: Logger;
+}): AbortController {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const pubsubTopic = ipnsNameToIpnsOverPubsubTopic(name);
+    const key = peerIdFromString(name).toMultihash();
+    let latest: bigint | undefined;
+    void client._client.pubsub
+        .subscribe(
+            pubsubTopic,
+            async ({ data }) => {
+                if (signal.aborted || data.byteLength > MAX_IPNS_RECORD_SIZE) return;
+                try {
+                    const { multihashToIPNSRoutingKey, unmarshalIPNSRecord } = await import("ipns");
+                    const { ipnsValidator } = await import("ipns/validator");
+                    await ipnsValidator(multihashToIPNSRoutingKey(key), data);
+                    const record = unmarshalIPNSRecord(data);
+                    if (signal.aborted || (latest !== undefined && record.sequence <= latest)) return;
+                    latest = record.sequence;
+                    // Kubo delivers the pubsub message before namesys has stored it. On loopback an
+                    // immediate resolve still returns the old CID. Coalesce a burst while namesys catches up.
+                    await sleepUntilTimeoutOrAbort(25, signal);
+                    if (signal.aborted || latest !== record.sequence) return;
+                    onArrival({ pubsubTopic, record });
+                } catch (error) {
+                    log.trace("Ignoring invalid Kubo IPNS announcement", name, error);
+                }
+            },
+            {
+                signal,
+                onError: (_err, fatal) => {
+                    if (fatal) controller.abort(); // the next poll reopens a lost stream
+                }
+            }
+        )
+        .catch((error) => {
+            // A daemon with pubsub disabled refuses the initial subscription. Keep polling without
+            // trying the refused endpoint again every second.
+            if (!signal.aborted) log.trace("Kubo IPNS announcements unavailable", name, error);
+        });
+    return controller;
+}
 
 // Kubo answers these from memory; the bound is for a daemon that is down or wedged, so a stop() never hangs on it.
 const KUBO_NAME_PUBSUB_TIMEOUT_MS = 10_000;
