@@ -1,5 +1,6 @@
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, expect, vi } from "vitest";
+import { CID } from "multiformats/cid";
 import { updateCommentsThatNeedToBeUpdated } from "../../../../dist/node/runtime/node/community/local-community/comment-updates.js";
 import { timestamp } from "../../../../dist/node/util.js";
 import {
@@ -56,6 +57,45 @@ function commentCidsOfPage(page: PageIpfs | undefined): string[] {
 
 // These tests drive the page generator and the DB directly, which only exists on a LocalCommunity in this process.
 describeSkipIfRpc.concurrent("settings.pages: page generation", () => {
+    it("reuses an unchanged pinned continuation and rebuilds it after pin loss or a changed entry", async () => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            await editPages(context, { posts: [{ name: "active", preloaded: true }], replies: [{ name: "old", preloaded: true }] });
+            await seedComments(community, manyPosts(20));
+            await updateCommentsThatNeedToBeUpdated(community);
+            const generate = async () => {
+                const posts = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: SMALL_PRELOAD_BUDGET });
+                if (!posts || "singlePreloadedPage" in posts) throw new Error("expected a continuation");
+                community._postsAllPageCids = posts.allPageCids;
+                return posts.pages.active.nextCid!;
+            };
+            const client = community._clientsManager.getDefaultKuboRpcClient()._client;
+            const add = vi.spyOn(client, "add");
+            const original = await generate();
+            let pinned = true;
+            Object.assign(client.pin, {
+                async *ls({ paths }: { paths: string }) {
+                    if (!pinned) throw Error("not pinned");
+                    yield { type: "recursive", cid: CID.parse(paths) };
+                }
+            });
+            add.mockClear();
+            expect(await generate()).toBe(original);
+            expect(add).not.toHaveBeenCalled();
+            pinned = false;
+            await generate();
+            expect(add).toHaveBeenCalledOnce();
+            pinned = true;
+            add.mockClear();
+            community._dbHandler._db.exec("UPDATE commentUpdates SET updatedAt = updatedAt + 1");
+            await generate();
+            expect(add).toHaveBeenCalledOnce();
+        } finally {
+            await context.cleanup();
+        }
+    });
+
     it("unset settings.pages generates all nine post sorts with hot preloaded and all five reply sorts with best preloaded", async () => {
         const context = await createCommunityWithDefaultDb();
         try {

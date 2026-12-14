@@ -2,6 +2,8 @@ import { hideClassPrivateProps, retryKuboIpfsAddAndProvide, timestamp } from "..
 import { calculateIpfsCid } from "../../../ipfs-cid.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import v8 from "node:v8";
+import { createHash } from "node:crypto";
+import QuickLRU from "quick-lru";
 import { Buffer } from "buffer";
 import { LocalCommunity } from "./local-community.js";
 import assert from "assert";
@@ -136,8 +138,9 @@ export type PageEntrySource = {
 // dropped after it, so a steady board costs a serialization per changed post and the budget's worth of memory
 // (issue #351).
 class EntryJsonCache {
-    private _byKey = new Map<string, { cid: string; updatedAt: number; json: string; bytes: number }>();
+    private _byKey = new Map<string, { cid: string; updatedAt: number; json: string; bytes: number; id: number }>();
     private _bytes = 0;
+    private _nextId = 0;
 
     constructor(private readonly _budgetBytes: number) {}
 
@@ -145,7 +148,7 @@ class EntryJsonCache {
         return entry.commentUpdate.replies === undefined ? entry.commentUpdate.cid : `${entry.commentUpdate.cid}+replies`;
     }
 
-    get(entry: PageComment): { json: string; bytes: number } | undefined {
+    get(entry: PageComment): { json: string; bytes: number; id: number } | undefined {
         const cached = this._byKey.get(EntryJsonCache._key(entry));
         return cached && cached.updatedAt === entry.commentUpdate.updatedAt ? cached : undefined;
     }
@@ -158,7 +161,7 @@ class EntryJsonCache {
             if (previous) this._drop(key);
             return;
         }
-        this._byKey.set(key, { cid: entry.commentUpdate.cid, updatedAt: entry.commentUpdate.updatedAt, json, bytes });
+        this._byKey.set(key, { cid: entry.commentUpdate.cid, updatedAt: entry.commentUpdate.updatedAt, json, bytes, id: ++this._nextId });
         this._bytes = budgetAfter;
     }
 
@@ -250,6 +253,21 @@ class SerializedEntries {
         return size;
     };
 
+    // Each retained string has an id that this cache never reuses. A page is the ordered strings
+    // and the link to the next page. Replacing or evicting even one entry forces a rebuild.
+    postPageKey(entries: PageComment[], nextCid: string | undefined, posts: EntryJsonCache | undefined): string | undefined {
+        if (this._cache !== posts) return;
+        const ids = [];
+        for (const entry of entries) {
+            const cached = posts.get(entry);
+            if (!cached) return;
+            ids.push(cached.id);
+        }
+        return createHash("sha256")
+            .update(JSON.stringify([nextCid, ids]))
+            .digest("hex");
+    }
+
     // The JSON of each entry, in the given order
     stringsOf(entries: PageComment[]): string[] {
         const strings: string[] = new Array(entries.length);
@@ -271,6 +289,7 @@ class SerializedEntries {
 export class PageGenerator {
     private _community: LocalCommunity;
     private _postEntryCache: EntryJsonCache | undefined; // post page entries across generations, see EntryJsonCache
+    private readonly _postPages = new QuickLRU<string, string>({ maxSize: 512 });
     private _log: Logger;
 
     constructor(community: PageGenerator["_community"]) {
@@ -385,6 +404,20 @@ export class PageGenerator {
         sortName: PostSortName | ReplySortName;
         pageNum: number;
     }): Promise<string> {
+        const ipfsClient = this._community._clientsManager.getDefaultKuboRpcClient()._client;
+        const key = serialized.postPageKey(entries, nextCid, this._postEntryCache);
+        const previousCid = key && this._postPages.get(key);
+        // Reuse only a page still referenced by the published record. Confirm Kubo's recursive
+        // pin too, since a host can lose a pin or switch repositories between cycles.
+        if (previousCid && this._community._postsAllPageCids?.[sortName]?.includes(previousCid)) {
+            try {
+                for await (const pin of ipfsClient.pin.ls({ paths: previousCid, type: "recursive" })) {
+                    if (pin.type === "recursive" && pin.cid.toString() === previousCid) return previousCid;
+                }
+            } catch (error) {
+                this._log.trace("Could not confirm the previous page pin, adding the page again", previousCid, error);
+            }
+        }
         const content = PAGE_OPEN + serialized.stringsOf(entries).join(",") + (nextCid ? pageCloseWithNextCid(nextCid) : PAGE_CLOSE);
         // The size that was budgeted is the entries' summed UTF-8 sizes; this is the page as actually serialized
         const pageSizeBytes = Buffer.byteLength(content);
@@ -400,13 +433,14 @@ export class PageGenerator {
         // behind, and the next cycle unpins it (issue #671)
         this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
         const addRes = await retryKuboIpfsAddAndProvide({
-            ipfsClient: this._community._clientsManager.getDefaultKuboRpcClient()._client,
+            ipfsClient,
             log: this._log,
             content,
             addOptions: { pin: true },
             provideOptions: { recursive: true },
             provideInBackground: true
         });
+        if (key) this._postPages.set(key, addRes.path);
         return addRes.path;
     }
 
