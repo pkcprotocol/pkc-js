@@ -19,9 +19,10 @@ import type { LocalCommunity } from "../../../dist/node/runtime/node/community/l
 // tests run against a Kubo daemon of their own, which they kill and start again, with the real pubsub client: the
 // in-process mock client has no stream to lose.
 
-const KUBO_API_PORT = 25190;
-const KUBO_GATEWAY_PORT = 25191;
-const KUBO_SWARM_PORT = 25192;
+// ports no other test file uses, so that this daemon can run next to theirs when test files run in parallel
+const KUBO_API_PORT = 25290;
+const KUBO_GATEWAY_PORT = 25291;
+const KUBO_SWARM_PORT = 25292;
 const KUBO_API_URL = `http://127.0.0.1:${KUBO_API_PORT}/api/v0`;
 
 // longer than any test here: no publish cycle runs after the one start() makes, so nothing a cycle does can be what
@@ -46,19 +47,32 @@ async function startKuboDaemon(repoDir: string): Promise<ChildProcess> {
         env: { ...process.env, IPFS_PATH: repoDir },
         stdio: ["ignore", "pipe", "pipe"]
     });
-    await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Kubo daemon failed to become ready within 30s")), 30_000);
-        const onStdout = (data: Buffer) => {
-            if (data.toString().includes("Daemon is ready")) {
-                proc.stdout?.off("data", onStdout);
-                clearTimeout(timer);
-                resolve();
-            }
-        };
-        proc.stdout?.on("data", onStdout);
-        proc.once("error", reject);
-        proc.once("exit", (code) => reject(new Error(`Kubo daemon exited early with code ${code}`)));
-    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onStdout: ((data: Buffer) => void) | undefined;
+    let onError: ((err: Error) => void) | undefined;
+    let onExit: ((code: number | null) => void) | undefined;
+    try {
+        await new Promise<void>((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("Kubo daemon failed to become ready within 30s")), 30_000);
+            onStdout = (data: Buffer) => {
+                if (data.toString().includes("Daemon is ready")) resolve();
+            };
+            onError = reject;
+            onExit = (code) => reject(new Error(`Kubo daemon exited early with code ${code}`));
+            proc.stdout?.on("data", onStdout);
+            proc.once("error", onError);
+            proc.once("exit", onExit);
+        });
+    } catch (e) {
+        // the caller never gets the handle of a daemon that did not start, so it is ended here
+        await killKuboDaemon(proc);
+        throw e;
+    } finally {
+        clearTimeout(timer);
+        if (onStdout) proc.stdout?.off("data", onStdout);
+        if (onError) proc.off("error", onError);
+        if (onExit) proc.off("exit", onExit);
+    }
     return proc;
 }
 
@@ -161,6 +175,10 @@ describeSkipIfRpc("pubsub subscriptions and the Kubo node they are held on (#644
             received.push(new TextDecoder().decode(message.data));
         });
         expect(await topicsOnNode()).to.include.members([communityTopic, ownTopic, handledTopic]);
+
+        // the first publish cycle has to finish before the node goes away: a cycle the kill interrupts is not run again
+        // within this test, and without a community record the post below could not find the community
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community!.updatedAt === "number" });
 
         // away for longer than a few quick attempts last: a crash and a restart take seconds
         await killKuboDaemon(kuboProcess);
