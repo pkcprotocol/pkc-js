@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.189](https://github.com/pkcprotocol/pkc-js/compare/v0.0.188...v0.0.189) (2026-12-15)
+
+### Features
+
+* **logger:** tag lines with community name, author key, community and target cid ([#539](https://github.com/pkcprotocol/pkc-js/issues/539)) ([#730](https://github.com/pkcprotocol/pkc-js/issues/730)) ([5fd7a16](https://github.com/pkcprotocol/pkc-js/commit/5fd7a1687b7e17e12140a36051653700cf98fccf))
+
 ## [0.0.188](https://github.com/pkcprotocol/pkc-js/compare/v0.0.187...v0.0.188) (2026-12-15)
 
 ### Performance
