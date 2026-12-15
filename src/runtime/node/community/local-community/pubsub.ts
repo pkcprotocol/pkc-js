@@ -19,10 +19,14 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     // Only a community that actually runs the exchange requires a pubsub provider; a node hosting
     // read-only communities alone may have none configured (issue #229), and then there is nothing
     // subscribed to drop either. An enabled community with no provider still throws, as it must.
-    const kuboPubsubClient = community._clientsManager.getDefaultKuboPubsubClientIfAny();
     // A community hosted on the PKC's libp2p-js node uses that node's gossipsub (issue #708)
-    const libp2pJsClient = kuboPubsubClient ? undefined : Object.values(community._pkc.clients.libp2pJsClients)[0];
-    if (topic && !kuboPubsubClient && !libp2pJsClient) community._clientsManager.getDefaultKuboPubsubClient(); // throws: no provider
+    const libp2pJsClient =
+        getCommunityIpfsBackend(community).kind === "helia" ? Object.values(community._pkc.clients.libp2pJsClients)[0] : undefined;
+    const kuboPubsubClient = libp2pJsClient
+        ? undefined
+        : topic
+          ? community._clientsManager.getDefaultKuboPubsubClient()
+          : community._clientsManager.getDefaultKuboPubsubClientIfAny();
     if (!kuboPubsubClient && !libp2pJsClient) return;
 
     if (subscribedTopic) {
