@@ -491,8 +491,14 @@ describe.concurrent(`community.clients (Local)`, async () => {
             });
 
             await publishWithExpectedResult({ publication: mockPost, expectedChallengeSuccess: true });
-            await new Promise((resolve) => community.once("update", resolve));
-            await new Promise((resolve) => community.once("startedstatechange", resolve)); // wait for the last stopped state to be emitted
+            // Wait for the states of the cycle that publishes the post, down to its last stopped state. Not for its update
+            // and then its next startedstatechange: over RPC both can arrive together, before a listener attached after
+            // the update, and no cycle runs after it to send another (issue #643)
+            await resolveWhenConditionIsTrue({
+                toUpdate: community.clients.pkcRpcClients[rpcUrl],
+                eventName: "statechange",
+                predicate: async () => splitRpcClientStates(recordedStates).ipns.length >= expectedIpnsStates.length
+            });
             const { ipns, challengeExchange } = splitRpcClientStates(recordedStates);
             expect(ipns.slice(0, expectedIpnsStates.length)).to.deep.equal(expectedIpnsStates);
             expect(challengeExchange.slice(0, expectedChallengeExchangeStates.length)).to.deep.equal(expectedChallengeExchangeStates);
