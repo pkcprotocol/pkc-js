@@ -88,6 +88,9 @@ describeSkipIfRpc("PKC RPC server stress publish", function () {
         configureServerPubsubClients();
 
         pkc = await PKC({ pkcRpcClientsOptions: [`ws://127.0.0.1:${port}`], dataPath: undefined, httpRoutersOptions: [] });
+        // Without a listener, an "error" the community bubbles up to the pkc (e.g. a sync that fails on Kubo) throws
+        // inside the RPC client's websocket message handler, which wedges the socket so no later response arrives
+        pkc.on("error", (error) => console.error("stress test pkc error", error));
         community = (await pkc.createCommunity({})) as RpcLocalCommunity;
         community.setMaxListeners(100);
         moderatorSigner = await pkc.createSigner();
@@ -129,6 +132,7 @@ describeSkipIfRpc("PKC RPC server stress publish", function () {
             dataPath: undefined,
             httpRoutersOptions: []
         });
+        client.on("error", (error) => console.error("stress test client pkc error", error));
         stressClients.push(client);
         return client;
     };
