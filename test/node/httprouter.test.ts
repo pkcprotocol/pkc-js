@@ -5,6 +5,8 @@ import { create as createKuboRpcClient } from "@pkcprotocol/kubo-rpc-client";
 import { createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../helpers/conditional-tests.js";
 import { MockHttpRouter } from "../../dist/node/runtime/node/test/mock-http-router.js";
+import { createAnchorIpnsRecord } from "../../dist/node/signer/index.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../dist/node/util.js";
 import type { PKC as PKCType } from "../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 
@@ -153,6 +155,48 @@ describeSkipIfRpc(`Testing HTTP router settings`, async () => {
         expect(hasPutRequest).to.be.true;
 
         await community.delete();
+    });
+
+    // Replays an outage seen in production (PR #697). Kubo advertises a pubsub topic to the routers once,
+    // when it joins it, and again 3 hours later. It would retry a failed advertise after 2 minutes, but
+    // pkc-js sets IgnoreErrors on its http routers, so kubo is told the provide succeeded. Readers look up
+    // the providers of the anchor's topic first, so a delegated community whose first advertise was lost
+    // could not be found for 3 hours, unless pkc-js announces that topic itself.
+    // Needs the node to run with --enable-namesys-pubsub (test-server.js): without it kubo never joins the
+    // anchor's topic and has no advertise to lose.
+    it(`A delegated community is announced for its anchor's topic at start(), after the router lost kubo's own advertise of it`, async () => {
+        const anchorSigner = await pkc.createSigner();
+        const community = (await createSubWithNoChallenge({ anchor: { publicKey: anchorSigner.address } }, pkc)) as LocalCommunity;
+        const anchorTopicRoutingCid = pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(anchorSigner.address));
+        const pollUntil = async (condition: () => boolean, timeoutMs: number) => {
+            const deadline = Date.now() + timeoutMs;
+            while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 200));
+            return condition();
+        };
+
+        try {
+            // Publishing the anchor record subscribes kubo to the anchor's topic, and joining it is what makes
+            // kubo advertise it. The router refuses that advertise
+            mockHttpRouter.rejectProviderPublishes = true;
+            await community.publishAnchorRecord(
+                await createAnchorIpnsRecord({ anchorSigner, minterIpnsName: community.signer.address, sequence: 0 })
+            );
+            expect(
+                await pollUntil(() => mockHttpRouter.wasProviderPublishRejectedFor(anchorTopicRoutingCid), 60_000),
+                "kubo did not advertise the anchor's topic when it joined it, so this test replays nothing"
+            ).to.be.true;
+            mockHttpRouter.rejectProviderPublishes = false;
+            expect(mockHttpRouter.hasProvidersFor(anchorTopicRoutingCid)).to.be.false;
+
+            await community.start();
+            expect(
+                await pollUntil(() => mockHttpRouter.hasProvidersFor(anchorTopicRoutingCid), 30_000),
+                "the router has no provider for the anchor's topic after start()"
+            ).to.be.true;
+        } finally {
+            mockHttpRouter.rejectProviderPublishes = false;
+            await community.delete();
+        }
     });
 
     it(`pkc.destroy() does not wait out the router-setup backoff when the kubo node is unreachable`, async () => {

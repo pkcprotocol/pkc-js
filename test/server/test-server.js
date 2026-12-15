@@ -123,7 +123,9 @@ const httpRouterNodeArgs = {
     apiPort: 15006,
     gatewayPort: 18085,
     swarmPort: 24006,
-    daemonArgs: "--enable-pubsub-experiment",
+    // namesys pubsub as in production: kubo then joins the IPNS-over-pubsub topic of a record it is handed and
+    // advertises that topic to the routers, which test/node/httprouter.test.ts replays for a delegated community
+    daemonArgs: "--enable-pubsub-experiment --enable-namesys-pubsub",
     extraCommands: ["bootstrap rm --all", "config --json Discovery.MDNS.Enabled false"]
 };
 
