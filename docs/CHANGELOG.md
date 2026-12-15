@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.187](https://github.com/pkcprotocol/pkc-js/compare/v0.0.186...v0.0.187) (2026-12-15)
+
+### Bug Fixes
+
+* **community:** stop() waits for an accepted publication to be stored before closing the DB ([#724](https://github.com/pkcprotocol/pkc-js/issues/724)) ([414051b](https://github.com/pkcprotocol/pkc-js/commit/414051b5880f6308ae6fa01982a327c89801f3b4)), closes [#721](https://github.com/pkcprotocol/pkc-js/issues/721)
+
 ## [0.0.186](https://github.com/pkcprotocol/pkc-js/compare/v0.0.185...v0.0.186) (2026-12-14)
 
 ### Performance
