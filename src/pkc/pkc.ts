@@ -799,6 +799,7 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         if (options.communityAddress) commentInstance.setCommunityAddress(options.communityAddress);
         if (options.communityPublicKey) commentInstance.communityPublicKey = options.communityPublicKey;
         if (options.communityName) commentInstance.communityName = options.communityName;
+        commentInstance._refreshLogTags();
         // Derive communityAddress from communityName/communityPublicKey when not explicitly provided
         if (!commentInstance.communityAddress) {
             const derived = options.communityName || options.communityPublicKey;

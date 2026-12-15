@@ -21,6 +21,10 @@ class Vote extends Publication implements VotePubsubMessagePublication {
         return "pkc-js:vote";
     }
 
+    protected override _logTags(): Record<string, string | undefined> {
+        return { ...super._logTags(), commentCid: this.commentCid };
+    }
+
     constructor(pkc: PKC) {
         super(pkc);
 
@@ -42,6 +46,7 @@ class Vote extends Publication implements VotePubsubMessagePublication {
         super._initUnsignedLocalProps(opts);
         const o = opts.unsignedOptions as unknown as VoteOptionsToSign;
         this.commentCid = o.commentCid;
+        this._refreshLogTags();
         this.vote = o.vote;
     }
 
@@ -53,6 +58,7 @@ class Vote extends Publication implements VotePubsubMessagePublication {
         this._initRemoteProps(props.vote);
         this.challengeRequest = props.challengeRequest;
         this.signer = props.signer;
+        this._refreshLogTags();
     }
 
     protected override async _signPublicationOptionsToPublish(
@@ -64,6 +70,7 @@ class Vote extends Publication implements VotePubsubMessagePublication {
     _initRemoteProps(props: VotePubsubMessagePublication): void {
         super._initBaseRemoteProps(props);
         this.commentCid = props.commentCid;
+        this._refreshLogTags();
         this.vote = props.vote;
         this.raw.pubsubMessageToPublish = props;
     }

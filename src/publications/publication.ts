@@ -1,5 +1,6 @@
 import assert from "assert";
 import type { Logger } from "@pkcprotocol/pkc-logger";
+import { omitEmptyLogTags } from "../log-tags.js";
 import { Signer, decryptEd25519AesGcm, encryptEd25519AesGcm } from "../signer/index.js";
 import type {
     ChallengeAnswerMessageType,
@@ -220,16 +221,30 @@ class Publication extends TypedEmitter<PublicationEvents> {
         return "pkc-js:publication";
     }
 
-    // Rebuilds this logger's own tags from the instance's fields: the signature once signed or received, and (for a
-    // comment) the cid once assigned, so both keys stay queryable for the whole lifetime. setTags dedupes an unchanged
-    // record. Never spread this._log.tags into it.
+    // The tags of this publication's logger, read from the instance's fields (issues #493, #539): the signature once
+    // signed or received, the author's key (the local signer's when this instance holds one, otherwise the key that
+    // signed the record), and the community it belongs to. Subclasses add their own keys (a comment its cid; a vote,
+    // edit or moderation the commentCid it targets). An undefined value leaves the key off the line.
+    protected _logTags(): Record<string, string | undefined> {
+        return {
+            signature: this.signature?.signature,
+            authorPublicKey: this.signer?.publicKey ?? this.signature?.publicKey,
+            communityPublicKey: this.communityPublicKey,
+            communityName: this.communityName
+        };
+    }
+
+    // Rebuilds this logger's own tags from the instance's fields. Called after every assignment of a field _logTags()
+    // reads, so each key stays queryable for the whole lifetime. setTags dedupes an unchanged record. Never spread
+    // this._log.tags into it.
     _refreshLogTags() {
-        this._log.setTags({ signature: this.signature?.signature });
+        this._log.setTags(omitEmptyLogTags(this._logTags()));
     }
 
     setCommunityAddress(communityAddress: string) {
         this.communityAddress = communityAddress;
         this.shortCommunityAddress = shortifyAddress(communityAddress);
+        this._refreshLogTags();
     }
 
     _initBaseRemoteProps(props: CommentIpfsType | PublicationFromDecryptedChallengeRequest) {
@@ -286,6 +301,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
             signaturePublicKey: opts.unsignedOptions.signer.publicKey!
         });
         this.author = { ...runtimeAuthor, shortAddress: shortifyAddress(runtimeAuthor.address) };
+        this._refreshLogTags();
     }
 
     protected async _signPublicationOptionsToPublish(

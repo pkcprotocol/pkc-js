@@ -26,6 +26,10 @@ export class CommentEdit extends Publication implements CommentEditPubsubMessage
         return "pkc-js:comment-edit";
     }
 
+    protected override _logTags(): Record<string, string | undefined> {
+        return { ...super._logTags(), commentCid: this.commentCid };
+    }
+
     constructor(pkc: PKC) {
         super(pkc);
 
@@ -47,6 +51,7 @@ export class CommentEdit extends Publication implements CommentEditPubsubMessage
         super._initUnsignedLocalProps(opts);
         const o = opts.unsignedOptions as unknown as CommentEditOptionsToSign;
         this.commentCid = o.commentCid;
+        this._refreshLogTags();
         this.content = o.content;
         this.reason = o.reason;
         this.deleted = o.deleted;
@@ -63,6 +68,7 @@ export class CommentEdit extends Publication implements CommentEditPubsubMessage
         this._initPubsubPublicationProps(props.commentEdit);
         this.challengeRequest = props.challengeRequest;
         this.signer = props.signer;
+        this._refreshLogTags();
     }
 
     protected override async _signPublicationOptionsToPublish(
@@ -75,6 +81,7 @@ export class CommentEdit extends Publication implements CommentEditPubsubMessage
         this.raw.pubsubMessageToPublish = props;
         super._initBaseRemoteProps(props);
         this.commentCid = props.commentCid;
+        this._refreshLogTags();
         this.content = props.content;
         this.reason = props.reason;
         this.deleted = props.deleted;

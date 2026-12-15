@@ -1368,7 +1368,7 @@ for (const { address, publicKey, started } of pkc.communities) {
 
 | Name | Type | Description |
 | -------- | -------- | -------- |
-| `query.tags` | `Record<string, string>` (optional) | Every listed key must be present on the line with exactly that value (AND). Keys are matched exactly, so one cid takes two queries: `{tags: {cid}}` for the comment's own lines and `{tags: {parentCid: cid}}` for its replies' lines that concern it |
+| `query.tags` | `Record<string, string>` (optional) | Every listed key must be present on the line with exactly that value (AND). Keys are matched exactly, so one cid takes up to three queries: `{tags: {cid}}` for the comment's own lines, `{tags: {parentCid: cid}}` for its replies' lines that concern it and `{tags: {commentCid: cid}}` for the votes, edits and moderations that target it |
 | `query.regex` | `{source: string, flags?: string}` (optional) | Tested against `namespace + " " + msg`. Compiled before anything is read, locally and on the server, so an invalid pattern throws `ERR_INVALID_LOG_QUERY`. Trusted input: a backtracking pattern runs synchronously, so never forward one from an untrusted source |
 | `query.since`, `query.until` | `number` (optional) | Inclusive bounds on the line's epoch milliseconds |
 | `query.limit` | `number` (optional) | Max lines returned, default 1000, cap 10000 |
@@ -1380,10 +1380,13 @@ The tag keys pkc-js sets:
 | Key | On |
 | -------- | -------- |
 | `challengeIndex` | The `log` argument of a challenge file's factory, `getChallenge()` and `validateChallengeSettings()`: the entry's position in `settings.challenges`, as a string |
-| `name` | The `log` argument of a name resolver's `resolve()`: the name being resolved |
-| `publicKey` | A community's lines: start, the update loop, each challenge exchange, edit, delete and settings calls, the community's db handler, page generator, pages and clients, and the challenge and page sort files it loads (their `log` argument) |
+| `publicKey` | A community's lines: start, the update loop, each challenge exchange, edit, delete and settings calls, the community's db handler, page generator, pages and clients, and the challenge and page sort files it loads (their `log` argument). Also an RPC server's lines about that community, except its auto-start lines for a community with a name, which carry `name` only (the key is not known yet there) |
+| `name` | The same lines as `publicKey`, when the community has a name: the name the instance is addressed by, set before a resolver has confirmed it (see `nameResolved`), and replaced on a rename. Also the `log` argument of a name resolver's `resolve()`, where it is the name being resolved, a community's or an author's |
 | `signature` | A publication's lines, from signing or receipt on: `publish()` on the client side, and each exchange on the community side (`challenge-exchange` namespace), including `getChallenge()`'s `log` |
-| `cid` | A comment's lines once its cid is known: after the challenge verification on publish, and around its update loop |
+| `authorPublicKey` | The same lines as `signature`: the key that signed the publication (`signature.publicKey`), or the local `signer.publicKey` on the instance that holds the signer |
+| `communityPublicKey`, `communityName` | A publication's lines on the publishing or loading side, once each field is known: the community the comment, vote, edit or moderation belongs to. The community's own lines carry `publicKey` and `name` instead, so one community takes two queries, `{tags: {publicKey}}` and `{tags: {communityPublicKey}}`, and two more for a community with a name, which return the lines logged before its key was known: `{tags: {name}}` (an RPC server's auto-start lines, a community created by name before its first record) and `{tags: {communityName}}` (a publication created with the name only) |
+| `cid` | A comment's lines once its cid is known: after the challenge verification on publish, and around its update loop. On the community side, the rest of the comment's exchange once it is stored. Also an RPC server's lines about a comment-update subscription |
+| `commentCid` | A vote's, comment edit's or comment moderation's lines, on both sides of the exchange: the comment it targets |
 | `parentCid` | A reply's lines that also concern its parent: fetching the update from the parent's pages, the post's update event |
 
 #### Returns

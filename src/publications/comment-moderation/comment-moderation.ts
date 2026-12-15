@@ -20,6 +20,10 @@ export class CommentModeration extends Publication implements CommentModerationP
         return "pkc-js:comment-moderation";
     }
 
+    protected override _logTags(): Record<string, string | undefined> {
+        return { ...super._logTags(), commentCid: this.commentCid };
+    }
+
     constructor(pkc: PKC) {
         super(pkc);
 
@@ -41,6 +45,7 @@ export class CommentModeration extends Publication implements CommentModerationP
         super._initUnsignedLocalProps(opts);
         const o = opts.unsignedOptions as unknown as CommentModerationOptionsToSign;
         this.commentCid = o.commentCid;
+        this._refreshLogTags();
         this.commentModeration = o.commentModeration;
     }
 
@@ -52,6 +57,7 @@ export class CommentModeration extends Publication implements CommentModerationP
         this._initPubsubPublication(props.commentModeration);
         this.challengeRequest = props.challengeRequest;
         this.signer = props.signer;
+        this._refreshLogTags();
     }
 
     protected override async _signPublicationOptionsToPublish(
@@ -63,6 +69,7 @@ export class CommentModeration extends Publication implements CommentModerationP
     _initPubsubPublication(pubsubMsgPub: CommentModerationPubsubMessagePublication) {
         super._initBaseRemoteProps(pubsubMsgPub);
         this.commentCid = pubsubMsgPub.commentCid;
+        this._refreshLogTags();
         this.commentModeration = pubsubMsgPub.commentModeration;
         this.raw.pubsubMessageToPublish = pubsubMsgPub;
     }
