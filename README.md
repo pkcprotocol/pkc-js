@@ -1380,7 +1380,7 @@ The tag keys pkc-js sets:
 | Key | On |
 | -------- | -------- |
 | `challengeIndex` | The `log` argument of a challenge file's factory, `getChallenge()` and `validateChallengeSettings()`: the entry's position in `settings.challenges`, as a string |
-| `publicKey` | A community's lines: start, the update loop, each challenge exchange, edit, delete and settings calls, the community's db handler, page generator, pages and clients, and the challenge and page sort files it loads (their `log` argument). Also an RPC server's lines about that community |
+| `publicKey` | A community's lines: start, the update loop, each challenge exchange, edit, delete and settings calls, the community's db handler, page generator, pages and clients, and the challenge and page sort files it loads (their `log` argument). Also an RPC server's lines about that community, except its auto-start lines for a community with a name, which carry `name` only (the key is not known yet there) |
 | `name` | The same lines as `publicKey`, when the community has a name: the name the instance is addressed by, set before a resolver has confirmed it (see `nameResolved`), and replaced on a rename. Also the `log` argument of a name resolver's `resolve()`, where it is the name being resolved, a community's or an author's |
 | `signature` | A publication's lines, from signing or receipt on: `publish()` on the client side, and each exchange on the community side (`challenge-exchange` namespace), including `getChallenge()`'s `log` |
 | `authorPublicKey` | The same lines as `signature`: the key that signed the publication (`signature.publicKey`), or the local `signer.publicKey` on the instance that holds the signer |

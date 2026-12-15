@@ -41,6 +41,7 @@ import { PKCError } from "../../pkc-error.js";
 import { LocalCommunity } from "../../runtime/node/community/local-community.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
 import { isStringDomain } from "../../domain-util.js";
+import { omitEmptyLogTags } from "../../log-tags.js";
 import { utf8ByteLength, hideClassPrivateProps, replaceXWithY, retryKuboIpfsAddAndProvide } from "../../util.js";
 import { MAX_COMMUNITY_LIST_SIZE_BYTES } from "../../community-list/schema.js";
 import { verifyCommunityList } from "../../signer/signatures.js";
@@ -158,14 +159,12 @@ const _isTransientKuboError = (error: unknown): boolean => {
 
 // The tags of a server line about one community (issues #493, #539): the same two keys the community's own logger
 // carries, so one query by publicKey or by name returns both sides.
-const communityLogTags = (community: Pick<RemoteCommunity, "publicKey" | "name">) => ({
-    publicKey: community.publicKey,
-    name: community.name
-});
+const communityLogTags = (community: Pick<RemoteCommunity, "publicKey" | "name">) =>
+    omitEmptyLogTags({ publicKey: community.publicKey, name: community.name });
 
 // The same, when only the address is at hand (auto-start reads addresses from its state db before any instance
 // exists): an address is either the name or the publicKey.
-const communityAddressLogTags = (address: string) => (isStringDomain(address) ? { name: address } : { publicKey: address });
+const communityAddressLogTags = (address: string) => omitEmptyLogTags(isStringDomain(address) ? { name: address } : { publicKey: address });
 
 const REDACTED_PRIVATE_KEY = "[redacted]";
 const MAX_REDACTION_DEPTH = 10;
@@ -751,7 +750,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const record = this.publishing[subscriptionId];
         if (!record) return;
         const cleanup = await this.subscriptionCleanups?.[record.connectionId]?.[subscriptionId];
-        this._log.child({ tags: { signature: record.publication.signature?.signature } })(
+        this._log.child({ tags: omitEmptyLogTags({ signature: record.publication.signature?.signature }) })(
             `Force-cleaning publication ${subscriptionId} after ${reason}`
         );
         if (cleanup) {
@@ -1578,7 +1577,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const comment = await pkc.createComment(parsedCommentUpdateArgs);
         // One child per subscription, tagged with the comment's cid (issue #539), so the server's lines about a comment
         // are returned by the same query as the comment's own
-        const logUpdate = this._log.child({ tags: { cid: comment.cid } });
+        const logUpdate = this._log.child({ tags: omitEmptyLogTags({ cid: comment.cid }) });
         const sendUpdate = () => {
             if (!sentCommentIpfsUpdateEvent && comment.raw.comment) {
                 // The embedded crosspost author too: an RPC client resolves nothing itself, so a

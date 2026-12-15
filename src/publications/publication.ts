@@ -1,5 +1,6 @@
 import assert from "assert";
 import type { Logger } from "@pkcprotocol/pkc-logger";
+import { omitEmptyLogTags } from "../log-tags.js";
 import { Signer, decryptEd25519AesGcm, encryptEd25519AesGcm } from "../signer/index.js";
 import type {
     ChallengeAnswerMessageType,
@@ -237,7 +238,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
     // reads, so each key stays queryable for the whole lifetime. setTags dedupes an unchanged record. Never spread
     // this._log.tags into it.
     _refreshLogTags() {
-        this._log.setTags(this._logTags());
+        this._log.setTags(omitEmptyLogTags(this._logTags()));
     }
 
     setCommunityAddress(communityAddress: string) {

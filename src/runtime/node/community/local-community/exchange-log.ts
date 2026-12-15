@@ -1,4 +1,5 @@
 import type { Logger } from "@pkcprotocol/pkc-logger";
+import { omitEmptyLogTags } from "../../../../log-tags.js";
 import type { LocalCommunity } from "../local-community.js";
 import type { PublicationFromDecryptedChallengeRequest } from "../../../../pubsub-messages/types.js";
 
@@ -24,12 +25,13 @@ export function challengeExchangeLogTags({
     publication: PublicationFromDecryptedChallengeRequest;
     cid?: string;
 }): Record<string, string | undefined> {
-    return {
+    // Read from a request that is not validated yet, where any of these can be an empty string: see omitEmptyLogTags
+    return omitEmptyLogTags({
         signature: publication.signature.signature,
         authorPublicKey: publication.signature.publicKey,
         commentCid: "commentCid" in publication && typeof publication.commentCid === "string" ? publication.commentCid : undefined,
         cid
-    };
+    });
 }
 
 // Adds the cid to an exchange's tags once its comment is stored (or found stored, for an idempotent duplicate), so the

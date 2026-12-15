@@ -1,3 +1,4 @@
+import { omitEmptyLogTags } from "../log-tags.js";
 import {
     createAbortError,
     hideClassPrivateProps,
@@ -180,7 +181,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     // setTags dedupes an unchanged record, so calling it liberally costs nothing. Never spread this._log.tags into it.
     // The name is the one this instance is addressed by, set before a resolver has confirmed it (see nameResolved).
     _refreshLogTags() {
-        this._log.setTags({ publicKey: this.publicKey, name: this.name });
+        this._log.setTags(omitEmptyLogTags({ publicKey: this.publicKey, name: this.name }));
     }
 
     _createStopAbortController() {
