@@ -305,10 +305,12 @@ export async function storePublicationAndEncryptForChallengeVerification({
         authorIdentityMatcher
     });
     if (!commentAfterAddingToIpfs) return undefined;
+    // The request's publication, not the stored comment: a pseudonymous community stores the comment re-signed with an
+    // alias key, and the exchange must stay reachable by the signature and author key the author sent.
     tagChallengeExchangeLogWithCid({
         community,
         challengeRequestId: request.challengeRequestId,
-        publication: commentAfterAddingToIpfs.comment,
+        publication: derivePublicationFromChallengeRequest(request),
         cid: commentAfterAddingToIpfs.cid
     });
     const authorSignerAddress = await getPKCAddressFromPublicKey(commentAfterAddingToIpfs.comment.signature.publicKey);

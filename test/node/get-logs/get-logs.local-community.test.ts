@@ -4,6 +4,8 @@ import {
     mockPKC,
     createSubWithNoChallenge,
     publishRandomPost,
+    generateMockPost,
+    publishWithExpectedResult,
     publishVote,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
@@ -56,6 +58,34 @@ describeSkipIfRpc("log tags of a local community and its challenge exchanges (#5
         // Every line by cid is also a line by signature: the cid is added to the exchange's tags, it replaces nothing
         const signatureSeqs = new Set(bySignature.map((entry) => entry.seq));
         expect(byCid.every((entry) => signatureSeqs.has(entry.seq))).to.equal(true);
+    });
+
+    it("a pseudonymous community's exchange keeps the request's signature and author key once the cid is added", async () => {
+        // With features.pseudonymityMode the community stores the comment re-signed with an alias key. The exchange is
+        // the author's request, so its lines must stay under the signature and key the author sent.
+        const pseudonymousCommunity = <LocalCommunity>await createSubWithNoChallenge({}, pkc);
+        try {
+            await pseudonymousCommunity.edit({ features: { pseudonymityMode: "per-author" } });
+            await pseudonymousCommunity.start();
+            await resolveWhenConditionIsTrue({
+                toUpdate: pseudonymousCommunity,
+                predicate: async () => typeof pseudonymousCommunity.updatedAt === "number"
+            });
+            const pseudonymousPost = await generateMockPost({ communityAddress: pseudonymousCommunity.address, pkc });
+            // read before publishing: the verification replaces the instance's signature with the stored comment's
+            const requestSignature = pseudonymousPost.raw.pubsubMessageToPublish?.signature.signature;
+            await publishWithExpectedResult({ publication: pseudonymousPost, expectedChallengeSuccess: true });
+            expect(requestSignature).to.be.a("string");
+
+            const byCid = exchangeLines({ publicKey: pseudonymousCommunity.publicKey!, cid: pseudonymousPost.cid! });
+            expect(byCid.length).to.be.greaterThan(0);
+            for (const entry of byCid) {
+                expect(entry.tags.signature).to.equal(requestSignature);
+                expect(entry.tags.authorPublicKey).to.equal(pseudonymousPost.signer.publicKey);
+            }
+        } finally {
+            await pseudonymousCommunity.delete();
+        }
     });
 
     it("a stored comment's cid never lands on the community's own logger", async () => {
