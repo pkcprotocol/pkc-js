@@ -1,5 +1,6 @@
 import net, { type AddressInfo } from "node:net";
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { setTimeout as wait } from "node:timers/promises";
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import type { PinnedFetchOptions } from "linkpeek/node";
@@ -314,7 +315,7 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
                     socket.write(`HTTP/1.1 200 OK\r\n${headers}Transfer-Encoding: chunked\r\n\r\n`);
                     const content = body.replace("PORT", String(rawPort));
                     let sent = 0;
-                    const pump = () => {
+                    const pump = (): void => {
                         while (sent < content.length) {
                             const piece = content.slice(sent, sent + 10_000);
                             sent += piece.length;
@@ -335,17 +336,22 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
         });
 
         const measure = async <T>(run: () => Promise<T>) => {
-            const delay = monitorEventLoopDelay({ resolution: 10 });
+            const resolution = 10;
+            const delay = monitorEventLoopDelay({ resolution });
             delay.enable();
+            // Let the histogram tick before and after run() so it records a stall even at the very end.
+            await wait(resolution * 2);
             const rssBefore = process.memoryUsage.rss();
             let peakRss = rssBefore;
             const sampler = setInterval(() => (peakRss = Math.max(peakRss, process.memoryUsage.rss())), 5);
             const started = performance.now();
             try {
                 const result = await run();
+                const elapsedMs = performance.now() - started;
+                await wait(resolution * 2);
                 return {
                     result,
-                    elapsedMs: performance.now() - started,
+                    elapsedMs,
                     longestStallMs: delay.max / 1e6,
                     rssGrowthMb: (peakRss - rssBefore) / 1e6
                 };
