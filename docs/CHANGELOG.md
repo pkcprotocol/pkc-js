@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.190](https://github.com/pkcprotocol/pkc-js/compare/v0.0.189...v0.0.190) (2026-12-15)
+
+### Bug Fixes
+
+* **community:** announce a delegated community's anchor topic to the HTTP routers ([#697](https://github.com/pkcprotocol/pkc-js/issues/697)) ([0d9621a](https://github.com/pkcprotocol/pkc-js/commit/0d9621ac43153ed962967c02332f0317b043d0f1)), references [bitsocialnet/BSIPs#20](https://github.com/bitsocialnet/BSIPs/issues/20)
+
 ## [0.0.189](https://github.com/pkcprotocol/pkc-js/compare/v0.0.188...v0.0.189) (2026-12-15)
 
 ### Features
