@@ -2,7 +2,12 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import Logger, { createLogger } from "@pkcprotocol/pkc-logger";
 import PKC from "../../../dist/node/index.js";
 import signers from "../../fixtures/signers.js";
-import { getAvailablePKCConfigsToTestAgainst, publishRandomPost } from "../../../dist/node/test/test-util.js";
+import {
+    getAvailablePKCConfigsToTestAgainst,
+    publishRandomPost,
+    publishVote,
+    resolveWhenConditionIsTrue
+} from "../../../dist/node/test/test-util.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 
@@ -13,6 +18,7 @@ const previousDebugSelection = typeof process !== "undefined" && process.env ? p
 const restoreDebugSelection = () => (previousDebugSelection ? Logger.enable(previousDebugSelection) : Logger.disable());
 
 const communityAddress = signers[0].address;
+const namedCommunityAddress = "plebbit.bso";
 
 async function rejectionOf(promise: Promise<unknown>): Promise<PKCError> {
     try {
@@ -62,6 +68,58 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             // A value under another key does not match: `cid` is not `parentCid`
             const cidUnderWrongKey = await pkc.getLogs({ tags: { parentCid: post.cid } });
             expect(cidUnderWrongKey.entries).to.deep.equal([]);
+        });
+
+        it("tags a publication's lines with its community, its author's key and, for a vote, the commentCid it targets (#539)", async () => {
+            const post = await publishRandomPost({ communityAddress, pkc });
+            const ofPost = await pkc.getLogs({ tags: { cid: post.cid } });
+            expect(ofPost.entries.length).to.be.greaterThan(0);
+            for (const entry of ofPost.entries) {
+                expect(entry.tags.communityPublicKey).to.equal(communityAddress);
+                expect(entry.tags.authorPublicKey).to.equal(post.signer.publicKey);
+            }
+
+            const vote = await publishVote({ commentCid: post.cid, communityAddress, vote: 1, pkc });
+            // The logger's live tags are asserted too: under RPC the vote is published by the server, and the client's
+            // own vote instance logs nothing of its own for the query below to return
+            expect(vote._log.tags).to.deep.equal({
+                signature: vote.signature.signature,
+                authorPublicKey: vote.signer.publicKey,
+                communityPublicKey: communityAddress,
+                commentCid: post.cid
+            });
+            const ofVote = await pkc.getLogs({ tags: { commentCid: post.cid } });
+            if (config.testConfigCode !== "remote-pkc-rpc") expect(ofVote.entries.length).to.be.greaterThan(0);
+            for (const entry of ofVote.entries) {
+                expect(entry.namespace.startsWith("pkc-js:vote")).to.equal(true);
+                expect(entry.tags.signature).to.equal(vote.signature.signature);
+                expect(entry.tags.communityPublicKey).to.equal(communityAddress);
+                expect(entry.tags.authorPublicKey).to.equal(vote.signer.publicKey);
+            }
+            // the comment's own lines are under `cid`, never under `commentCid`
+            expect(ofVote.entries.some((entry) => entry.tags.cid !== undefined)).to.equal(false);
+        });
+
+        it("tags a community's lines with the name it is addressed by, next to its publicKey (#539)", async () => {
+            const community = await pkc.createCommunity({ address: namedCommunityAddress });
+            await community.update();
+            try {
+                await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+                // the resolver's own lines carry the same key (the name being resolved), so they are excluded here
+                const byName = (await pkc.getLogs({ tags: { name: namedCommunityAddress } })).entries.filter(
+                    (entry) => !entry.namespace.includes("name-resolver")
+                );
+                expect(byName.length).to.be.greaterThan(0);
+                // Both keys are live on the logger once the record gave the key. Under RPC the client's mirror logs its
+                // next line only at stop(), so the lines carrying both keys are asserted for the other configs only.
+                expect(community._log.tags).to.deep.equal({ publicKey: community.publicKey, name: namedCommunityAddress });
+                if (config.testConfigCode !== "remote-pkc-rpc") {
+                    const byBoth = await pkc.getLogs({ tags: { publicKey: community.publicKey!, name: namedCommunityAddress } });
+                    expect(byBoth.entries.length).to.be.greaterThan(0);
+                }
+            } finally {
+                await community.stop();
+            }
         });
 
         it("supports regex, order, limit and cursor on the same buffer", async () => {

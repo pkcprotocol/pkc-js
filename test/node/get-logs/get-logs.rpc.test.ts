@@ -81,6 +81,17 @@ describeIfRpc("pkc.getLogs({ rpcUrl }) and the getLogs RPC method (#493)", () =>
         }
     });
 
+    it("tags the server's lines about a comment-update subscription with the comment's cid (#539)", async () => {
+        // Any valid cid: the subscription's own lines are the server's, whether or not the comment ever loads
+        const cid = "QmYHzA8euDgUpNy3fh7JRwpPwt6jCgF35YTutYkyGGyr8f";
+        const comment = await clientPKC.createComment({ cid });
+        await comment.update();
+        await comment.stop();
+        const serverLines = () =>
+            serverRoot.getLogs({ tags: { cid }, regex: { source: "^pkc-js-rpc:pkc-ws-server commentUpdateSubscribe" } }).entries;
+        await expect.poll(() => serverLines().length, { timeout: 10000 }).toBeGreaterThan(0);
+    });
+
     it("throws ERR_INVALID_LOG_QUERY over RPC for an invalid regex", async () => {
         const error = await rejectionOf(clientPKC.getLogs({ regex: { source: "(" }, rpcUrl }));
         expect(error.code).to.equal("ERR_INVALID_LOG_QUERY");
