@@ -182,8 +182,8 @@ export class Comment
         return "pkc-js:comment";
     }
 
-    override _refreshLogTags() {
-        this._log.setTags({ signature: this.signature?.signature, cid: this.cid });
+    protected override _logTags(): Record<string, string | undefined> {
+        return { ...super._logTags(), cid: this.cid };
     }
 
     override _initClients() {
@@ -247,6 +247,7 @@ export class Comment
         this._initPubsubMessageProps(props.comment);
         this.challengeRequest = props.challengeRequest;
         this.signer = props.signer;
+        this._refreshLogTags();
     }
 
     protected override async _signPublicationOptionsToPublish(
@@ -1197,6 +1198,7 @@ export class Comment
                     // so that setCommunityAddress can propagate them to replies._community
                     if (!this.communityPublicKey) this.communityPublicKey = getCommunityPublicKeyFromWire(record);
                     if (!this.communityName) this.communityName = getCommunityNameFromWire(record);
+                    this._refreshLogTags();
                     const addr = getCommunityAddressFromRecord(record);
                     if (addr) this.setCommunityAddress(addr);
                     break;

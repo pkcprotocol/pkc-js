@@ -40,6 +40,7 @@ import Publication from "../../publications/publication.js";
 import { PKCError } from "../../pkc-error.js";
 import { LocalCommunity } from "../../runtime/node/community/local-community.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
+import { isStringDomain } from "../../domain-util.js";
 import { utf8ByteLength, hideClassPrivateProps, replaceXWithY, retryKuboIpfsAddAndProvide } from "../../util.js";
 import { MAX_COMMUNITY_LIST_SIZE_BYTES } from "../../community-list/schema.js";
 import { verifyCommunityList } from "../../signer/signatures.js";
@@ -154,6 +155,17 @@ const _isTransientKuboError = (error: unknown): boolean => {
 };
 
 // TODO need to think how to update PKC instance of publication after setSettings?
+
+// The tags of a server line about one community (issues #493, #539): the same two keys the community's own logger
+// carries, so one query by publicKey or by name returns both sides.
+const communityLogTags = (community: Pick<RemoteCommunity, "publicKey" | "name">) => ({
+    publicKey: community.publicKey,
+    name: community.name
+});
+
+// The same, when only the address is at hand (auto-start reads addresses from its state db before any instance
+// exists): an address is either the name or the publicKey.
+const communityAddressLogTags = (address: string) => (isStringDomain(address) ? { name: address } : { publicKey: address });
 
 const REDACTED_PRIVATE_KEY = "[redacted]";
 const MAX_REDACTION_DEPTH = 10;
@@ -562,13 +574,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         for (const row of rows) {
             // community_states stores the filename of the community's DB
             if (!isLocalCommunityAddress(pkc, row.address)) {
-                autoStartLog(`auto-start: Skipping auto-start for ${row.address} - community no longer exists`);
+                autoStartLog.child({ tags: communityAddressLogTags(row.address) })(
+                    `auto-start: Skipping auto-start for ${row.address} - community no longer exists`
+                );
                 this._removeCommunityState(row.address);
                 continue;
             }
 
             if (row.address in this._startedCommunities) {
-                autoStartLog(`auto-start: Skipping auto-start for ${row.address} - already started`);
+                autoStartLog.child({ tags: communityAddressLogTags(row.address) })(
+                    `auto-start: Skipping auto-start for ${row.address} - already started`
+                );
                 continue;
             }
 
@@ -589,6 +605,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         await Promise.allSettled(
             communitiesToStart.map((address) =>
                 limit(async () => {
+                    // Shadows the server's untagged logger for this community's lines
+                    const autoStartLog = this._log.child({ tags: communityAddressLogTags(address) });
                     autoStartLog(`auto-start: Auto-starting community: ${address}`);
                     try {
                         // Bug 2 (issue #158): a community whose start hits a transient Kubo blip
@@ -733,7 +751,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const record = this.publishing[subscriptionId];
         if (!record) return;
         const cleanup = await this.subscriptionCleanups?.[record.connectionId]?.[subscriptionId];
-        this._log(`Force-cleaning publication ${subscriptionId} after ${reason}`);
+        this._log.child({ tags: { signature: record.publication.signature?.signature } })(
+            `Force-cleaning publication ${subscriptionId} after ${reason}`
+        );
         if (cleanup) {
             await cleanup();
             if (this.subscriptionCleanups?.[record.connectionId]) delete this.subscriptionCleanups[record.connectionId][subscriptionId];
@@ -888,7 +908,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             const rpcError = error as CommunityRpcErrorToTransmit;
             if (community.state === "started") rpcError.details = { ...rpcError.details, newStartedState: community.startedState };
             else if (community.state === "updating") rpcError.details = { ...rpcError.details, newUpdatingState: community.updatingState };
-            this._log("community rpc error", rpcError);
+            this._log.child({ tags: communityLogTags(community) })("community rpc error", rpcError);
             sendEvent("error", rpcError);
         };
         community.on("error", errorListener);
@@ -1134,7 +1154,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             community = <LocalCommunity>await pkc.createCommunity({ address });
             community.once("error", (error: PKCError | Error) => {
                 this._log
-                    .child({ namespace: "community", tags: { publicKey: community.publicKey } })
+                    .child({ namespace: "community", tags: communityLogTags(community) })
                     .error("RPC server Received an error on community", community.address, "edit", error);
             });
         }
@@ -1543,8 +1563,6 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         subscriptionId: number,
         pkcOfSettingsChange?: PKC
     ) {
-        const logUpdate = this._log;
-
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
                 method: "commentUpdateNotification",
@@ -1558,6 +1576,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         let lastSentNameResolved: boolean | undefined = undefined;
         const pkc = pkcOfSettingsChange ?? (await this._getPKCInstance());
         const comment = await pkc.createComment(parsedCommentUpdateArgs);
+        // One child per subscription, tagged with the comment's cid (issue #539), so the server's lines about a comment
+        // are returned by the same query as the comment's own
+        const logUpdate = this._log.child({ tags: { cid: comment.cid } });
         const sendUpdate = () => {
             if (!sentCommentIpfsUpdateEvent && comment.raw.comment) {
                 // The embedded crosspost author too: an RPC client resolves nothing itself, so a
@@ -1691,12 +1712,12 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const startedCommunity = findStartedCommunity(pkc, parsedArgs);
         const isStartedCommunity = Boolean(startedCommunity);
         const community = startedCommunity || <LocalCommunity | RemoteCommunity>await pkc.createCommunity(parsedArgs);
-        // One child per subscription, tagged with the community's publicKey (issue #493). The tags are refreshed on
-        // every update: a community subscribed by name has no key before its first record, and a key migration
-        // changes it. Nothing is cached across subscriptions, so remote communities cannot grow a map for the
+        // One child per subscription, tagged with the community's publicKey and name (issues #493, #539). The tags are
+        // refreshed on every update: a community subscribed by name has no key before its first record, and a key
+        // migration changes it. Nothing is cached across subscriptions, so remote communities cannot grow a map for the
         // server's lifetime.
         const log = this._log.child({ namespace: "community" });
-        const refreshLogTags = () => log.setTags({ publicKey: community.publicKey });
+        const refreshLogTags = () => log.setTags(communityLogTags(community));
         refreshLogTags();
 
         const sendCommunityJson = () => {

@@ -30,7 +30,7 @@ import {
 } from "../../../../pubsub-messages/schema.js";
 import { parseDecryptedChallengeAnswerWithPKCErrorIfItFails, parseJsonWithPKCErrorIfFails } from "../../../../schema/schema-util.js";
 import { GetChallengeAnswers, getChallengeVerification, type ChallengeResultAggregate } from "../challenges/index.js";
-import { challengeExchangeLog } from "./exchange-log.js";
+import { challengeExchangeLog, challengeExchangeLogTags, tagChallengeExchangeLogWithCid } from "./exchange-log.js";
 import type { ChallengeExchangeBeingDecided, ChallengeRequestBeingHandled } from "./exchange-end.js";
 import type { Challenge } from "../../../../community/types.js";
 import type {
@@ -212,6 +212,7 @@ export async function publishIdempotentDuplicateVerification(
         if (!existingComment) {
             return publishFailedChallengeVerification(community, { reason: duplicateReason }, challengeRequestId);
         }
+        tagChallengeExchangeLogWithCid({ community, challengeRequestId, publication: request.comment, cid: existingComment.cid });
         log("_publishIdempotentDuplicateVerification: Returning idempotent success for duplicate comment", existingComment.cid);
 
         const authorSignerAddress = await getPKCAddressFromPublicKey(existingComment.signature.publicKey);
@@ -304,6 +305,12 @@ export async function storePublicationAndEncryptForChallengeVerification({
         authorIdentityMatcher
     });
     if (!commentAfterAddingToIpfs) return undefined;
+    tagChallengeExchangeLogWithCid({
+        community,
+        challengeRequestId: request.challengeRequestId,
+        publication: commentAfterAddingToIpfs.comment,
+        cid: commentAfterAddingToIpfs.cid
+    });
     const authorSignerAddress = await getPKCAddressFromPublicKey(commentAfterAddingToIpfs.comment.signature.publicKey);
     const authorDomain = getAuthorNameFromWire(commentAfterAddingToIpfs.comment.author);
 
@@ -908,9 +915,12 @@ async function handleChallengeRequestThatIsNotADuplicate(
     // while this request was still being validated; that would count the request as a replay of a
     // stored row and spend the author's single post-storage idempotent retry.
     const publicationSignature = decrypted.publication.signature.signature;
-    // From here on this exchange logs with the publication's signature (issue #493); the answer and verification
-    // handlers find the same child by challengeRequestId. See exchange-log.ts.
-    log = community._log.child({ namespace: "challenge-exchange", tags: { signature: publicationSignature } });
+    // From here on this exchange logs with the publication's signature, author key and target commentCid (issues #493,
+    // #539); the answer and verification handlers find the same child by challengeRequestId. See exchange-log.ts.
+    log = community._log.child({
+        namespace: "challenge-exchange",
+        tags: challengeExchangeLogTags({ publication: decrypted.publication })
+    });
     community._challengeExchangeLogs.set(request.challengeRequestId.toString(), log);
     let waitedForInFlightExchange = false;
     while (community._inFlightPublicationExchanges.has(publicationSignature)) {

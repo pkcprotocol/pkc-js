@@ -176,10 +176,11 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         return "pkc-js:remote-community";
     }
 
-    // Rebuilds this logger's own tags from the instance's fields. Called after every assignment of publicKey; setTags
-    // dedupes an unchanged record, so calling it liberally costs nothing. Never spread this._log.tags into it.
+    // Rebuilds this logger's own tags from the instance's fields. Called after every assignment of publicKey or name;
+    // setTags dedupes an unchanged record, so calling it liberally costs nothing. Never spread this._log.tags into it.
+    // The name is the one this instance is addressed by, set before a resolver has confirmed it (see nameResolved).
     _refreshLogTags() {
-        this._log.setTags({ publicKey: this.publicKey });
+        this._log.setTags({ publicKey: this.publicKey, name: this.name });
     }
 
     _createStopAbortController() {

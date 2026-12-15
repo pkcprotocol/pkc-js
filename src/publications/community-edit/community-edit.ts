@@ -55,6 +55,7 @@ class CommunityEdit extends Publication implements CommunityEditPubsubMessagePub
         this._initRemoteProps(props.communityEdit);
         this.challengeRequest = props.challengeRequest;
         this.signer = props.signer;
+        this._refreshLogTags();
     }
 
     protected override async _signPublicationOptionsToPublish(
