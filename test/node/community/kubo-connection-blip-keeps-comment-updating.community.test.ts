@@ -105,6 +105,8 @@ describeSkipIfRpc("a Kubo RPC connection failure in a local community's cycle", 
         comment.on("updatingstatechange", (state) => commentUpdatingStates.push(state));
         await proxy.down();
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+        // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+        community._communityUpdateTrigger = true;
         await expect.poll(() => communityErrors.length, { timeout: 60_000, interval: 100 }).to.be.greaterThan(0);
         community.off("error", onCommunityError);
         expect((communityErrors[0] as PKCError).code).to.equal("ERR_KUBO_RPC_CONNECTION_FAILED");
@@ -116,6 +118,8 @@ describeSkipIfRpc("a Kubo RPC connection failure in a local community's cycle", 
         const updatedAtBefore = comment.updatedAt!;
         await new Promise((resolve) => setTimeout(resolve, 1100)); // updatedAt is in seconds
         community._dbHandler.forceUpdateOnAllCommentsWithCid([post.cid!]);
+        // The row is flagged past the write path, so nothing has asked for a cycle: ask as a write does (issue #643)
+        community._communityUpdateTrigger = true;
         await expect
             .poll(() => ({ updatingState: comment.updatingState, newer: (comment.updatedAt ?? 0) > updatedAtBefore }), {
                 timeout: 60_000,

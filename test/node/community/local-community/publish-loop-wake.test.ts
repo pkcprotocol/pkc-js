@@ -82,6 +82,9 @@ async function endLoop(community: LocalCommunity, loop: Promise<void>) {
 describe("publish loop: sleeping between cycles", () => {
     beforeEach(() => {
         vi.useFakeTimers();
+        // On a whole second. The record is due half a second after a second (msUntilLastPublishIsTooOld), and a test that
+        // started late in a second found it due within the loop's minimum pause of its last wake, so a cycle came late
+        vi.setSystemTime(Math.floor(Date.now() / 1000) * 1000);
         syncIpnsWithDbMock.mockReset();
         // a successful cycle publishes the record that was asked for
         syncIpnsWithDbMock.mockImplementation(async (community) => {
