@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { create as createKuboRpcClient } from "kubo-rpc-client";
+import { create as createKuboRpcClient } from "@pkcprotocol/kubo-rpc-client";
 import { generateContent, procCpuMs, procRssMb, procThreads, median, percentile } from "./common.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -41,7 +41,10 @@ const outPath = env("BENCH_OUT", ".tmp/bench/helia-vs-kubo/serve.json");
 const kubo = createKuboRpcClient({ url: kuboUrl });
 
 function spawnChild(script, childEnv, nodeArgs = []) {
-    const child = spawn(process.execPath, [...nodeArgs, path.join(here, script)], { env: { ...process.env, ...childEnv }, stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawn(process.execPath, [...nodeArgs, path.join(here, script)], {
+        env: { ...process.env, ...childEnv },
+        stdio: ["pipe", "pipe", "inherit"]
+    });
     const waiters = [];
     let buffer = "";
     child.stdout.setEncoding("utf8");
@@ -118,11 +121,15 @@ async function startServer(backend, { topics = 0 } = {}) {
             }
         };
     }
-    const server = spawnChild("serve-helia.mjs", {
-        BENCH_LISTEN_PORT: String(heliaPort),
-        BENCH_TOPICS: String(topics),
-        BENCH_BLOCK_DIR: path.resolve(".tmp/bench/helia-vs-kubo/serve-helia-blocks")
-    }, ["--expose-gc"]);
+    const server = spawnChild(
+        "serve-helia.mjs",
+        {
+            BENCH_LISTEN_PORT: String(heliaPort),
+            BENCH_TOPICS: String(topics),
+            BENCH_BLOCK_DIR: path.resolve(".tmp/bench/helia-vs-kubo/serve-helia-blocks")
+        },
+        ["--expose-gc"]
+    );
     const ready = await server.next();
     let lastReceived = 0;
     return {
@@ -157,7 +164,8 @@ for await (const { cid, bytes } of generateContent()) {
     if (backends.includes("kubo")) await kubo.block.put(bytes, { format: "raw", pin: false });
 }
 const totalBytesPerClient = (await import("./common.mjs")).contentSpec;
-const mbPerClient = (totalBytesPerClient.pages * totalBytesPerClient.pageBytes + totalBytesPerClient.small * totalBytesPerClient.smallBytes) / 1e6;
+const mbPerClient =
+    (totalBytesPerClient.pages * totalBytesPerClient.pageBytes + totalBytesPerClient.small * totalBytesPerClient.smallBytes) / 1e6;
 
 for (const backend of backends) {
     if (tests.includes("fetch") || tests.includes("idle")) {
@@ -241,7 +249,10 @@ for (const backend of backends) {
                 });
                 const counts = await Promise.all(replies);
                 await new Promise((r) => setTimeout(r, 3000)); // delivery to the server
-                return { published: counts.reduce((sum, c) => sum + c.published, 0), recipients: counts.reduce((sum, c) => sum + c.recipients, 0) };
+                return {
+                    published: counts.reduce((sum, c) => sum + c.published, 0),
+                    recipients: counts.reduce((sum, c) => sum + c.recipients, 0)
+                };
             });
             const received = (await server.received()) - received0;
             await stopClients(workers);

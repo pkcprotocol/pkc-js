@@ -21,13 +21,15 @@
 //
 // Env: BENCH_COMMUNITIES (5), BENCH_READERS (4), BENCH_POSTS_PER_READER (25), BENCH_SERVE_READERS (4),
 // BENCH_SERVE_ROUNDS (3), BENCH_SERVE_POSTS (20), BENCH_API_PORT (5311), BENCH_SWARM_PORT (4311), BENCH_GATEWAY_PORT
-// (8391), BENCH_OUT (.tmp/708-bench/latency-<host>.json)
+// (8391), BENCH_OUT (.tmp/708-bench/latency-<host>.json). For debugging: BENCH_PUBLISH_WITH_UPDATE=1 makes the
+// concurrent publish phase wait for updates too (the case that found #712), BENCH_READER_DEBUG sets the readers' DEBUG,
+// and BENCH_READER_LOG_DIR writes each reader's stderr to a file of its own
 
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { path as kuboBinaryPath } from "kubo";
+import { path as kuboBinaryPath } from "@pkcprotocol/kubo";
 import PKC from "../../../dist/node/index.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 import { procCpuMs, procRssMb, median, percentile } from "./common.mjs";
@@ -158,9 +160,17 @@ async function measured(fn) {
 
 // ---- Readers ----
 function spawnReader() {
+    // BENCH_READER_LOG_DIR: each reader's stderr (its DEBUG output) in a file of its own
+    const readerIndex = (spawnReader.count = (spawnReader.count ?? 0) + 1);
+    const readerLogDir = process.env.BENCH_READER_LOG_DIR;
+    if (readerLogDir) fs.mkdirSync(readerLogDir, { recursive: true });
     const child = spawn(process.execPath, [path.join(here, "host-latency-reader.mjs")], {
-        env: { ...process.env, BENCH_ROUTER: router.url },
-        stdio: ["pipe", "pipe", "inherit"]
+        env: {
+            ...process.env,
+            BENCH_ROUTER: router.url,
+            ...(process.env.BENCH_READER_DEBUG ? { DEBUG: process.env.BENCH_READER_DEBUG } : {})
+        },
+        stdio: ["pipe", "pipe", readerLogDir ? fs.openSync(path.join(readerLogDir, `reader-${readerIndex}.log`), "w") : "inherit"]
     });
     const waiters = [];
     let buffer = "";
@@ -246,7 +256,14 @@ try {
     await Promise.all(readers.map((reader) => reader.ready));
     const publish = await measured(() =>
         Promise.all(
-            readers.map((reader) => reader.request({ cmd: "publish", communities: addresses, count: postsPerReader, withUpdate: false }))
+            readers.map((reader) =>
+                reader.request({
+                    cmd: "publish",
+                    communities: addresses,
+                    count: postsPerReader,
+                    withUpdate: process.env.BENCH_PUBLISH_WITH_UPDATE === "1"
+                })
+            )
         )
     );
     await Promise.all(readers.map((reader) => reader.stop()));

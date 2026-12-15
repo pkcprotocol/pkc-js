@@ -13,7 +13,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { create as createKuboRpcClient } from "kubo-rpc-client";
+import { create as createKuboRpcClient } from "@pkcprotocol/kubo-rpc-client";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import * as raw from "multiformats/codecs/raw";
@@ -230,7 +230,7 @@ if (sections.includes("mfs")) {
             if (chunks.length === 1) return chunks[0];
             const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
             let offset = 0;
-            for (const c of chunks) (out.set(c, offset), (offset += c.length));
+            for (const c of chunks) out.set(c, offset), (offset += c.length);
             return out;
         }
         return await result;
@@ -242,14 +242,36 @@ if (sections.includes("mfs")) {
         for await (const entry of importer(
             posts.map((post) => ({ path: `${post.postCid}/update`, content: post.updateFileBytes })),
             helia.blockstore,
-            { profile: "unixfs-v0-2015", cidVersion: 0, rawLeaves: false, reduceSingleLeafToSelf: true, shardSplitThresholdBytes: 256 * 1024, wrapWithDirectory: false }
+            {
+                profile: "unixfs-v0-2015",
+                cidVersion: 0,
+                rawLeaves: false,
+                reduceSingleLeafToSelf: true,
+                shardSplitThresholdBytes: 256 * 1024,
+                wrapWithDirectory: false
+            }
         ))
             if (entry.path && !entry.path.includes("/")) entries.push({ name: entry.path, cid: entry.cid, size: Number(entry.size) });
-        const bucket = await patchUnixFsDirectory({ directoryCid: state.bucket, entriesToPut: entries, getBlock: getBytes, shardSplitThresholdBytes: 256 * 1024 });
+        const bucket = await patchUnixFsDirectory({
+            directoryCid: state.bucket,
+            entriesToPut: entries,
+            getBlock: getBytes,
+            shardSplitThresholdBytes: 256 * 1024
+        });
         await putAll(bucket.newBlocks);
-        const postUpdates = await patchUnixFsDirectory({ directoryCid: undefined, entriesToPut: [{ name: "86400", cid: bucket.cid, size: 0 }], getBlock: getBytes, shardSplitThresholdBytes: 256 * 1024 });
+        const postUpdates = await patchUnixFsDirectory({
+            directoryCid: undefined,
+            entriesToPut: [{ name: "86400", cid: bucket.cid, size: 0 }],
+            getBlock: getBytes,
+            shardSplitThresholdBytes: 256 * 1024
+        });
         await putAll(postUpdates.newBlocks);
-        const root = await patchUnixFsDirectory({ directoryCid: state.root, entriesToPut: [{ name: "postUpdates", cid: postUpdates.cid, size: 0 }], getBlock: getBytes, shardSplitThresholdBytes: 256 * 1024 });
+        const root = await patchUnixFsDirectory({
+            directoryCid: state.root,
+            entriesToPut: [{ name: "postUpdates", cid: postUpdates.cid, size: 0 }],
+            getBlock: getBytes,
+            shardSplitThresholdBytes: 256 * 1024
+        });
         await putAll(root.newBlocks);
         await datastore.put(rootKey, root.cid.bytes);
         heliaState[`patch${bucketSize}`] = { bucket: bucket.cid, root: root.cid };
@@ -273,7 +295,13 @@ if (sections.includes("mfs")) {
                         const cid = cids[(round * 7919 + index * Math.max(1, Math.floor(bucketSize / changed))) % bucketSize];
                         return { postCid: cid, updateFileBytes: updateFile(cid) };
                     });
-                await run({ section: "mfs", op, backend: "kubo", setup, fn: (posts) => writePostUpdatesToBucket({ community, bucketPath, posts }) });
+                await run({
+                    section: "mfs",
+                    op,
+                    backend: "kubo",
+                    setup,
+                    fn: (posts) => writePostUpdatesToBucket({ community, bucketPath, posts })
+                });
                 await run({ section: "mfs", op, backend: "helia-patch", setup, fn: (posts) => heliaPatchWrite(bucketSize, posts) });
                 await run({ section: "mfs", op, backend: "helia-cp", setup, fn: (posts) => heliaCpWrite(bucketSize, posts) });
             }

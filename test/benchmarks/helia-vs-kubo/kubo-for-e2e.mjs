@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { path as kuboBinaryPath } from "kubo";
+import { path as kuboBinaryPath } from "@pkcprotocol/kubo";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 
 const repo = path.resolve(".tmp/708-bench/kubo-for-e2e");

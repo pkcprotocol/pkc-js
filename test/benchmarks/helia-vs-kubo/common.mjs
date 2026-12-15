@@ -31,13 +31,17 @@ export async function makeHeliaNode({ listenPort, blockstore = new MemoryBlockst
             connectionMonitor: { enabled: false },
             services: {
                 identify: identify(),
-                ...(withPubsub ? { pubsub: gossipsub({
-                          allowPublishToZeroTopicPeers: true,
-                          emitSelf: false,
-                          // Every bench peer is 127.0.0.1: with the default weight (-5 x (peers on one IP - 10)^2, graylisted
-                          // below -80) the 14th peer from one IP gets all its messages ignored. Kubo scores no peers.
-                          scoreParams: { IPColocationFactorWeight: 0 }
-                      }) } : {})
+                ...(withPubsub
+                    ? {
+                          pubsub: gossipsub({
+                              allowPublishToZeroTopicPeers: true,
+                              emitSelf: false,
+                              // Every bench peer is 127.0.0.1: with the default weight (-5 x (peers on one IP - 10)^2, graylisted
+                              // below -80) the 14th peer from one IP gets all its messages ignored. Kubo scores no peers.
+                              scoreParams: { IPColocationFactorWeight: 0 }
+                          })
+                      }
+                    : {})
             }
         })
     );

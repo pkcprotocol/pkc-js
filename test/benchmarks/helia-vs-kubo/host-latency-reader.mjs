@@ -13,8 +13,8 @@ import { onStdinMessages, send } from "./common.mjs";
 const router = process.env.BENCH_ROUTER;
 const timeoutMs = Number(process.env.BENCH_READER_TIMEOUT_MS || 300_000);
 
-const makePkc = () =>
-    PKC({
+const makePkc = async () => {
+    const pkc = await PKC({
         kuboRpcClientsOptions: [],
         pubsubKuboRpcClientsOptions: [],
         libp2pJsClientsOptions: [
@@ -25,6 +25,10 @@ const makePkc = () =>
         resolveAuthorNames: false,
         updateInterval: 500
     });
+    // A reader's errors are its own business here: an unhandled PKC error event would end the process (#712)
+    pkc.on("error", () => {});
+    return pkc;
+};
 
 const withTimeout = (promise, label) =>
     Promise.race([
