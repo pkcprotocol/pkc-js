@@ -79,6 +79,11 @@ export class MockHttpRouter {
     // queue is (or is not) the bottleneck.
     private _inFlightProviderGetCount: number;
     private _maxConcurrentProviderGetCount: number;
+    private _rejectedProviderPublishKeys = new Set<string>();
+
+    // While true, a provider PUT is answered with a 500 and nothing is stored: a router that is down for
+    // announcements. A switch and not a constructor option, so a test can let the router recover.
+    rejectProviderPublishes = false;
 
     constructor(options: MockHttpRouterOptions = {}) {
         this._hostname = options.hostname ?? "127.0.0.1";
@@ -159,6 +164,11 @@ export class MockHttpRouter {
 
     hasProvidersFor(cid: string): boolean {
         return this._getActiveProviders(cid).length > 0;
+    }
+
+    // Whether an announcement of this CID arrived while rejectProviderPublishes was on, and so was lost.
+    wasProviderPublishRejectedFor(cid: string): boolean {
+        return this._getCidVariants(cid).some((variant) => this._rejectedProviderPublishKeys.has(variant));
     }
 
     getProvidersFor(cid: string): any[] {
@@ -246,6 +256,17 @@ export class MockHttpRouter {
         if (!parsedBody || !Array.isArray(parsedBody.Providers)) {
             res.writeHead(400, { ...corsHeaders, "Content-Type": "application/json" });
             res.end(JSON.stringify({ error: "Providers array is required" }));
+            return;
+        }
+
+        if (this.rejectProviderPublishes) {
+            for (const provider of parsedBody.Providers) {
+                const keys: unknown = provider?.Payload?.Keys;
+                if (!Array.isArray(keys)) continue;
+                for (const key of keys) if (typeof key === "string" && key) this._rejectedProviderPublishKeys.add(key);
+            }
+            res.writeHead(500, { ...corsHeaders, "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Router is rejecting announcements" }));
             return;
         }
 
