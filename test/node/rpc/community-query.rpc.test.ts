@@ -86,7 +86,7 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
     });
 
     it("the owner's RPC view shows the private queue's settings and the record's queries", async () => {
-        expect(community.settings?.queries).to.deep.equal({ modQueue: { roles: ["owner", "admin", "moderator"] } });
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
         expect(community.queries?.modQueue?.roles).to.deep.equal(["owner", "admin", "moderator"]);
         expect(community.modQueue.pageCids).to.deep.equal({});
     });

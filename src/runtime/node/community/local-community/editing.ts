@@ -11,7 +11,7 @@ import { parseCommunityEditOptionsSchemaWithPKCErrorIfItFails } from "../../../.
 import { findStartedCommunity, trackStartedCommunity } from "../../../../pkc/tracked-instance-registry-util.js";
 import { getCommunityChallengeFromCommunityChallengeSettings } from "../challenges/index.js";
 import { buildChallengeValidationCommunity, throwIfChallengeSettingsAreInvalid } from "../challenges/validate-challenge-settings.js";
-import { throwIfPrivateModQueueHasNoChallengeExchange } from "./private-mod-queue.js";
+import { settingsWithExplicitModQueueVisibility } from "./private-mod-queue.js";
 import { derivePublicPageSorts, lookupPageSortFactories, resolvePageSortsOrThrow, type ResolvedPageSorts } from "../page-sorts/index.js";
 import type {
     CommunityEditOptions,
@@ -134,7 +134,6 @@ export async function throwIfEditLeavesChallengesInvalid({
 }): Promise<void> {
     // settings is replaced wholesale by an edit that carries it
     const settingsAfterEdit = edit.settings ?? community.settings;
-    throwIfPrivateModQueueHasNoChallengeExchange(settingsAfterEdit); // issue #717
     const communityAfterEdit = buildChallengeValidationCommunity({
         ...community.toJSONInternalRpcBeforeFirstUpdate().localCommunity,
         ...edit,
@@ -644,7 +643,12 @@ export async function editWithinOperation(community: LocalCommunity, newCommunit
 
     const parsedEditOptions = parseCommunityEditOptionsSchemaWithPKCErrorIfItFails(newCommunityOptions);
 
-    const editWithDerivedName = deriveNameAndAddressEdit(community, parsedEditOptions);
+    const editWithDerivedNameAsPassed = deriveNameAndAddressEdit(community, parsedEditOptions);
+    // settings is replaced wholesale, and the settings an edit stores always say whether the mod queue is private: one
+    // that leaves settings.modQueue out keeps it private, so only a written "public" publishes the queue (issue #717)
+    const editWithDerivedName = editWithDerivedNameAsPassed.settings
+        ? { ...editWithDerivedNameAsPassed, settings: settingsWithExplicitModQueueVisibility(editWithDerivedNameAsPassed.settings) }
+        : editWithDerivedNameAsPassed;
 
     // settings is replaced wholesale, so an edit carrying settings without `pages` unsets it too
     const pagesEdit = editWithDerivedName?.settings ? await parsePagesToEdit(community, editWithDerivedName.settings) : undefined;

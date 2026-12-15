@@ -59,7 +59,8 @@ describeSkipIfRpc("commentUpdate.reason from a challenge in the pending-approval
                         pendingApproval: true,
                         exclude: [{ roles: ["moderator", "admin", "owner"] }]
                     }
-                ]
+                ],
+                modQueue: { visibility: "public" }
             }
         });
         await community.start();

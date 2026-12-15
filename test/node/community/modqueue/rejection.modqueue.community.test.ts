@@ -101,7 +101,7 @@ for (const commentMod of commentModProps) {
                     roles: {
                         [modSigner.address]: { role: "moderator" }
                     },
-                    settings: { challenges: [createPendingApprovalChallenge()] }
+                    settings: { challenges: [createPendingApprovalChallenge()], modQueue: { visibility: "public" } }
                 });
 
                 await community.start();

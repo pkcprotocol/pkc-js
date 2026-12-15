@@ -201,7 +201,7 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     _combinedHashOfPendingCommentsCids: string = sha256("");
 
     _pageGenerator!: PageGenerator;
-    // The mod queue while settings.queries.modQueue keeps it private (issue #717). Holds the key of its pages in memory
+    // The mod queue while settings.modQueue.visibility keeps it private (issue #717). Holds the key of its pages in memory
     _privateModQueue!: PrivateModQueue;
     // settings.pages resolved against the loaded sort files (issue #73); set at start and on every settings edit.
     // Initialized (not just declared) so hideClassPrivateProps sees it and keeps it out of JSON.

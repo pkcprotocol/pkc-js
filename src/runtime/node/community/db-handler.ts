@@ -859,6 +859,9 @@ export class DbHandler {
                         ? internalState.updateCid
                         : "QmYHzA8euDgUpNy3fh7JRwpPwt6jCgF35YTutYkyGGyr8f";
                 const newSettings = this._migrateOldSettings(internalState.settings);
+                // v54: settings.modQueue.visibility (issue #717). Every mod queue was public until then, and settings
+                // without it read as private from here on, so a community that predates it has "public" written once
+                if (currentDbVersion < 54 && newSettings.modQueue === undefined) newSettings.modQueue = { visibility: "public" };
                 const newChallenges = newSettings.challenges
                     ? await Promise.all(
                           newSettings.challenges?.map(

@@ -200,7 +200,7 @@ async function calculateNextCommunityRecord(
     if (cidsUpdatedInThisCycle.length > 0) community._dbHandler.markCommentsAsPublishedToPostUpdates(cidsUpdatedInThisCycle);
 
     const newPostUpdates = await community._calculateNewPostUpdates();
-    // A private mod queue (settings.queries.modQueue, issue #717) is not published: the record carries only who may ask
+    // A private mod queue (settings.modQueue.visibility, issue #717) is not published: the record carries only who may ask
     // for it and a random value that changes when it does. Its pages are built when a moderator asks
     const privateModQueue = await community._privateModQueue.queriesForRecord();
     const newModQueue = privateModQueue ? undefined : await community._pageGenerator.generateModQueuePages();
