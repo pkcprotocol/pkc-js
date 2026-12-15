@@ -380,6 +380,63 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.startedState === "succeeded" });
     });
 
+    // Issue #721: stop() did not wait for an exchange that already had its verdict. Its publication was still being
+    // stored when stop() closed the DB, so the store failed on the closed connection, the author got a failed
+    // verification after stop() resolved, and the publication was lost.
+    it("stop() waits for an exchange that has its verdict: the publication is stored and verified before stop() resolves", async () => {
+        const exchange = await publishIntoGate(pkc);
+        const content = exchange.post.content!;
+        const signature = exchange.post.signature!.signature;
+
+        // Hold the store of this post at its kubo add, the await before its DB write
+        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+        const addBefore = kuboClient.add;
+        let releaseStore!: () => void;
+        const storeReleased = new Promise<void>((resolve) => (releaseStore = resolve));
+        let markStoreHeld!: () => void;
+        const storeHeld = new Promise<void>((resolve) => (markStoreHeld = resolve));
+        kuboClient.add = (async (...args: Parameters<typeof addBefore>) => {
+            if (typeof args[0] === "string" && args[0].includes(content)) {
+                markStoreHeld();
+                await storeReleased;
+            }
+            return addBefore(...args);
+        }) as typeof addBefore;
+        // On current master stop() closes the DB under the held store: release it right then. A stop() that waits for
+        // the store never gets here before it, and the store is released after a second instead
+        const dbHandler = community._dbHandler;
+        const destoryConnectionBefore = dbHandler.destoryConnection.bind(dbHandler);
+        dbHandler.destoryConnection = async () => {
+            await destoryConnectionBefore();
+            releaseStore();
+        };
+        try {
+            gate.release({ success: true });
+            await storeHeld; // the exchange has its verdict and its publication is being stored
+            const stopping = community.stop();
+            setTimeout(releaseStore, 1000);
+            await stopping;
+            // stop() waited for the request to be handled: its publication stored and its verification sent
+            expect(community._challengeRequestsBeingHandled?.size ?? 0, "a request was still being handled when stop() resolved").to.equal(
+                0
+            );
+            // The author is in this process, and its comment gets the verification a moment after it was sent
+            await waitFor(() => exchange.verifications.length >= 1, "the accepted exchange got no verification");
+            expect(exchange.verifications.map((v) => ({ challengeSuccess: v.challengeSuccess, reason: v.reason }))).toEqual([
+                { challengeSuccess: true, reason: undefined }
+            ]);
+        } finally {
+            releaseStore();
+            kuboClient.add = addBefore;
+            dbHandler.destoryConnection = destoryConnectionBefore;
+            await exchange.post.stop();
+            // the next tests use the community started
+            await community.start();
+            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.startedState === "succeeded" });
+        }
+        expect(countCommentRows(signature), "the accepted publication was not stored").to.equal(1);
+    });
+
     it("stop() also fails the request that was waiting behind the exchange it ended, and waits for both", async () => {
         const verifiedByCommunity: string[] = [];
         const recordVerification = (verification: DecryptedChallengeVerificationMessageType) =>
