@@ -62,8 +62,10 @@ export async function providePubsubTopicRoutingCidsIfNeeded(community: LocalComm
     // A read-only community has no challenge topic to advertise; the IPNS-over-pubsub record topic is
     // a separate derivation and keeps being provided so replication is unaffected (issue #229).
     // A delegated community also announces its anchor's topic: nothing else does except kubo's pubsub
-    // discovery, which re-advertises a joined topic only every few hours and does not retry a failed
-    // announce, so readers resolving the anchor could find no provider for hours after a start.
+    // discovery, which advertises a topic when it joins it and again 3 hours later. It retries a failed
+    // advertise after 2 minutes, but our HTTP routers are configured with IgnoreErrors
+    // (setup-kubo-http-routers.ts), so kubo never sees the failure, and readers resolving the anchor
+    // could find no provider for 3 hours after a start.
     const pubsubTopic = challengeExchangePubsubTopic(community);
     const topics = [pubsubTopic, community.ipnsPubsubTopic, anchorIpnsPubsubTopic(community)].filter(
         (topic): topic is string => typeof topic === "string"

@@ -322,8 +322,10 @@ answering for it, so the re-provide runs at `start()` as well as on the publish 
 minter's, but a reader resolves the anchor first and looks up the providers of the anchor topic's
 routing CID. That CID is block-put, pinned and provided with the node's other topic routing CIDs: at
 `start()`, hourly, and when its browser-dialable addresses change. Without it the only announcement was
-kubo's pubsub discovery, which re-advertises a joined topic every few hours and does not retry a failed
-announce, so a freshly started community could have no provider readers could find for hours.
+kubo's pubsub discovery, which advertises a topic when it joins it and again 3 hours later. Kubo retries a
+failed advertise after 2 minutes, but pkc-js configures its HTTP routers with `IgnoreErrors: true` so that
+one router that is down does not fail the others, and that hides the failure from kubo: a first advertise
+that reached no router was not repeated for 3 hours, during which readers could find no provider.
 
 **A delegated community refuses to start until its anchor record is published.** Until then nothing
 points the anchor at this minter: readers cannot resolve it and publishers cannot reach it, so starting
