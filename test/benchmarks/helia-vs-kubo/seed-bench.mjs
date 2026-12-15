@@ -20,7 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { path as kuboBinaryPath } from "kubo";
+import { path as kuboBinaryPath } from "@pkcprotocol/kubo";
 import PKC from "../../../dist/node/index.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 import { procCpuMs, procRssMb, median, percentile } from "./common.mjs";
