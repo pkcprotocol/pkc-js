@@ -68,8 +68,23 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         await remotePKC.destroy();
     });
 
+    it("a community created without a challenge exchange, or with visibility public, has a public mod queue", async () => {
+        for (const settings of [{ disablePubsubChallengeExchange: true }, { modQueue: { visibility: "public" as const } }]) {
+            const publicCommunity = (await pkc.createCommunity({ settings })) as LocalCommunity | RpcLocalCommunity;
+            expect(publicCommunity.settings?.modQueue).to.deep.equal({ visibility: "public" });
+            await publicCommunity.delete();
+        }
+        try {
+            await pkc.createCommunity({ settings: { disablePubsubChallengeExchange: true, modQueue: { visibility: "private" } } });
+            expect.fail("creation should have been refused");
+        } catch (e) {
+            expect((e as { code?: string }).code).to.equal("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE");
+        }
+    });
+
     it("a new community keeps its mod queue private by default", async () => {
-        expect(community.settings?.queries).to.deep.equal({ modQueue: { roles: ["owner", "admin", "moderator"] } });
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
+        expect(community.settings?.queries).to.be.undefined; // every role may ask until settings.queries.modQueue.roles says otherwise
     });
 
     it("refuses a private mod queue on a community without a challenge exchange", async () => {
@@ -349,9 +364,37 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         expect(query.result!.pageCids).to.deep.equal({});
     });
 
-    it("making the queue public again publishes modQueue, drops queries and refuses the query", async () => {
+    it("an edit whose settings leave out modQueue and queries keeps the queue private, for every role again", async () => {
+        const { modQueue: _modQueue, queries: _queries, ...settingsWithoutEither } = community.settings!;
+        const stateIdBefore = community.queries!.modQueue!.stateId;
+        await community.edit({ settings: settingsWithoutEither });
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community.queries?.modQueue?.stateId !== stateIdBefore
+        });
+        // the roles were restricted to admin above, and went with settings.queries
+        expect(community.queries!.modQueue!.roles).to.deep.equal(["owner", "admin", "moderator"]);
+        expect(community.raw.communityIpfs?.modQueue).to.be.undefined;
+        const { challengeVerification } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
+        expect(challengeVerification.challengeSuccess).to.be.true;
+    });
+
+    it("refuses an edit that asks for a private queue without a challenge exchange, and changes nothing", async () => {
+        try {
+            await community.edit({ settings: { ...community.settings, disablePubsubChallengeExchange: true } });
+            expect.fail("the edit should have been refused");
+        } catch (e) {
+            expect((e as { code?: string }).code).to.equal("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE");
+        }
+        expect(community.settings?.disablePubsubChallengeExchange).to.be.undefined;
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
+    });
+
+    it("only settings.modQueue.visibility public publishes modQueue, drops queries and refuses the query", async () => {
         const { comment } = await publishCommentToModQueue({ community, pkc: remotePKC, commentProps: pendingApprovalCommentProps });
-        await community.edit({ settings: { ...community.settings, queries: {} } });
+        await community.edit({ settings: { ...community.settings, modQueue: { visibility: "public" } } });
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "public" });
         await resolveWhenConditionIsTrue({
             toUpdate: community,
             predicate: async () => typeof community.raw.communityIpfs?.modQueue?.pageCids?.pendingApproval === "string"

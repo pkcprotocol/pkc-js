@@ -70,7 +70,7 @@ export async function matchPublicationAuthorAgainstRoles({
     authorIdentityMatcher
 }: {
     community: LocalCommunity;
-    rolesToCheckAgainst: readonly string[]; // the three built-in role names, or the roles settings.queries names
+    rolesToCheckAgainst: readonly string[]; // the three built-in role names, or the roles settings.queries.modQueue names
     authorIdentityMatcher: AuthorIdentityMatcher;
 }): Promise<IdentityMatchOutcome> {
     if (!community.roles) return { matched: false };
@@ -659,12 +659,18 @@ async function checkCommunityEditPublication(
     return undefined;
 }
 
+// Whether the mod queue is private. settings.modQueue.visibility says so, and creation, every edit and the v54
+// migration store it. Settings that still lack it read as private, so a path that drops it never publishes the queue.
+// The exception is a community without a challenge exchange: it cannot answer a query, so its mod queue is public
+export function modQueueVisibility(settings: LocalCommunity["settings"]): "private" | "public" {
+    return settings?.modQueue?.visibility ?? (settings?.disablePubsubChallengeExchange ? "public" : "private");
+}
+
 // The roles that may read the private mod queue: settings.queries.modQueue.roles, every role when it names none.
-// undefined when the mod queue is not private, in which case the community does not answer the query at all
+// undefined when the mod queue is public, in which case the community does not answer the query at all
 export function modQueueQueryRoles(community: LocalCommunity): string[] | undefined {
-    const modQueueSettings = community.settings?.queries?.modQueue;
-    if (!modQueueSettings) return undefined;
-    return modQueueSettings.roles ?? [...defaultModQueueQueryRoles];
+    if (modQueueVisibility(community.settings) === "public") return undefined;
+    return community.settings?.queries?.modQueue?.roles ?? [...defaultModQueueQueryRoles];
 }
 
 // A query this community does not answer, or one its signer has no role for, is refused with a reason that names it

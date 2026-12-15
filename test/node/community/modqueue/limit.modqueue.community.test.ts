@@ -47,6 +47,7 @@ describe(`Modqueue limits`, () => {
         await community.edit({
             settings: {
                 challenges: [createPendingApprovalChallenge()],
+                modQueue: { visibility: "public" },
                 maxPendingApprovalCount: limit
             }
         });

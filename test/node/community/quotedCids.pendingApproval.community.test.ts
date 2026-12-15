@@ -36,7 +36,7 @@ describeSkipIfRpc("quotedCids with pending approval comments", async () => {
         modSigner = await pkc.createSigner();
 
         await community.edit({
-            settings: { challenges: [createPendingApprovalChallenge()] },
+            settings: { challenges: [createPendingApprovalChallenge()], modQueue: { visibility: "public" } },
             roles: {
                 [modSigner.address]: { role: "moderator" }
             }

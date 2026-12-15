@@ -10,18 +10,21 @@ import type { ModQueueQueryResult } from "../../../../publications/community-que
 import type { CommunityIpfsType } from "../../../../community/types.js";
 import type { LocalCommunity } from "../local-community.js";
 import { UNPIN_GRACE_PERIOD_MS } from "./cleanup.js";
-import { modQueueQueryRoles } from "./publication-validation.js";
+import { modQueueQueryRoles, modQueueVisibility } from "./publication-validation.js";
 import { PKCError } from "../../../../pkc-error.js";
 import type { CommunitySettings } from "../../../../community/types.js";
 
-// A private mod queue is read through a communityQuery, which is a challenge exchange. Refused at creation and on
-// every edit, so a community never ends up with a mod queue nobody can reach
-export function throwIfPrivateModQueueHasNoChallengeExchange(settings: CommunitySettings | undefined): void {
-    if (settings?.queries?.modQueue && settings.disablePubsubChallengeExchange)
+// What creation and every edit that carries settings store: the same settings with settings.modQueue.visibility
+// written out. Settings are replaced as a whole by an edit, and one that leaves the mod queue out keeps it private.
+// A private mod queue is read through a communityQuery, which is a challenge exchange: asking for both is refused, so
+// a community never ends up with a mod queue nobody can reach
+export function settingsWithExplicitModQueueVisibility<T extends CommunitySettings>(settings: T): T {
+    if (settings.modQueue?.visibility === "private" && settings.disablePubsubChallengeExchange)
         throw new PKCError("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE", {
-            queries: settings.queries,
+            modQueue: settings.modQueue,
             disablePubsubChallengeExchange: settings.disablePubsubChallengeExchange
         });
+    return { ...settings, modQueue: { ...settings.modQueue, visibility: modQueueVisibility(settings) } };
 }
 
 // A page of a private mod queue is read with pkc.fetchCid(), which refuses a file over 1 MiB, and the page is stored as
@@ -47,7 +50,7 @@ type QueueState = {
     pages?: MaterializedPages; // built on the first query that asks for this state
 };
 
-// The mod queue of a community that keeps it private (settings.queries.modQueue, issue #717). Nothing about it is in
+// The mod queue of a community that keeps it private (settings.modQueue.visibility, issue #717). Nothing about it is in
 // the public record but `queries.modQueue.stateId`, a random value replaced whenever the queue or its readers change.
 // The pages are encrypted with a key made for that state and handed, with their cid, to a moderator who asks through a
 // communityQuery. The key lives in memory only: after a restart the queue gets a new state, a new key and new pages.

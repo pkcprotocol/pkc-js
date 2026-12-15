@@ -41,7 +41,7 @@ Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication
 | Refused before challenges | The check is in `checkPublicationValidity`, so a stranger costs the community one decrypt and one signature check |
 | Checked again before answering | `answerCommunityQuery` repeats the role check: an interactive challenge can hold the exchange open for minutes, and a role removed meanwhile must not be answered |
 | Challenges apply | Like every publication. `exclude.publicationType.communityQuery` excuses queries from a challenge |
-| Nothing is stored | No table, no `DB_VERSION` bump. A query is single use like every publication, and pkc-js does not poll |
+| Nothing is stored | No table. A query is single use like every publication, and pkc-js does not poll |
 
 ## The answer
 
@@ -67,15 +67,16 @@ For an empty queue the result is `{ "stateId": "..." }` only: no `pageCids` and 
 
 | Where | Field | Meaning |
 |---|---|---|
-| Owner, private | `settings.queries.modQueue` | Set: the mod queue is private and no longer published. Absent: public as before |
-| Owner, private | `settings.queries.modQueue.roles` | The roles that may ask. Every role (`owner`, `admin`, `moderator`) when omitted |
+| Owner, private | `settings.modQueue.visibility` | `"private"`: the mod queue is not published and is answered to the `modQueue` query. `"public"`: published in the record as before, and the query is refused. The only thing that decides it |
+| Owner, private | `settings.queries.modQueue.roles` | The roles that may ask while the queue is private. Every role (`owner`, `admin`, `moderator`) when omitted. Kept but unused while the queue is public |
 | Record, public | `queries.modQueue.roles` | The same list, so a client knows whether its role may ask before sending anything |
 | Record, public | `queries.modQueue.stateId` | A random value replaced whenever the queue or its readers change, present also when the queue is empty |
 
 - A community is **either** private or public. `queries.modQueue` in the record means "ask"; its absence means "read `modQueue`".
-- **New communities are private by default.** `createNewLocalCommunityDb` sets `settings.queries = { modQueue: { roles: [...] } }` unless the creator passed `settings.queries` (pass `{}` for a public queue) or disabled the challenge exchange. Existing communities are untouched.
-- `settings` is replaced wholesale by `community.edit({ settings })`. An edit that does not spread the current settings drops `queries` and makes the queue public again.
-- A private queue and `settings.disablePubsubChallengeExchange` are refused together (`ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE`), at creation and on every edit.
+- **The visibility is always stored.** Creation and every edit that carries `settings` pass them through `settingsWithExplicitModQueueVisibility`, which writes `settings.modQueue.visibility`. Left out, it is `"private"`, or `"public"` on a community with `disablePubsubChallengeExchange`, which cannot answer a query. `"private"` together with `disablePubsubChallengeExchange` is refused (`ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE`).
+- **New communities are private, existing ones stay public.** The v54 migration writes `visibility: "public"` into the stored settings of a community that predates the setting. `DB_VERSION` was bumped for that alone; no table changed.
+- **Reading fails closed.** `modQueueVisibility()` reads settings that lack the field as private, so a code path that drops it never publishes the queue.
+- `settings` is replaced wholesale by `community.edit({ settings })`. An edit that does not spread the current settings keeps the queue private (the visibility is written back as `"private"`) and loses `queries.modQueue.roles`, so every role may ask again. Only `modQueue: { visibility: "public" }` publishes the queue.
 
 ### `stateId`
 
@@ -122,13 +123,14 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 | `src/pages/pages.ts` | `PrivateModQueuePages`: fetch, decrypt, verify |
 | `src/signer/encryption.ts` | `aes-256-gcm` helpers and envelope encoding |
 | `src/runtime/node/community/local-community/community-query.ts` | Answers a validated query |
-| `src/runtime/node/community/local-community/private-mod-queue.ts` | State, key, encrypted pages, leases |
+| `src/runtime/node/community/local-community/private-mod-queue.ts` | State, key, encrypted pages, leases, `settingsWithExplicitModQueueVisibility` |
 | `src/runtime/node/community/local-community/publication-validation.ts` | `checkCommunityQueryPublication`, `modQueueQueryRoles` |
 
 ## Common Mistakes
 
 - Writing `queries: { modQueue: true }` or a list of queries. A publication carries one `query: { name }`; the keyed `queries` is the community record's list of what can be asked.
 - Reading `community.modQueue` on a community whose record has `queries.modQueue`. It is empty by design.
-- Editing `settings` without spreading the current ones, which silently makes the queue public.
+- Treating `settings.queries.modQueue` as the switch. It only names the roles; `settings.modQueue.visibility` is the switch.
+- Editing `settings` without spreading the current ones on a community restricted to some roles, which opens the queue to every role (it stays private).
 - Expecting the node owner to read the queue without a role. The query is authorized by `community.roles`, not by hosting the community.
 - Adding a query that returns a field path or anything from `settings.challenges`. Queries are named, each with its own rule for who may ask.
