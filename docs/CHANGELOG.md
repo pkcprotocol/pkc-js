@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.188](https://github.com/pkcprotocol/pkc-js/compare/v0.0.187...v0.0.188) (2026-12-15)
+
+### Performance
+
+* **community:** run a publish cycle only when one is due ([#664](https://github.com/pkcprotocol/pkc-js/issues/664)) ([4ff04b4](https://github.com/pkcprotocol/pkc-js/commit/4ff04b4dd78d3b7adde0b0635663911c8557bfd8)), references [#643](https://github.com/pkcprotocol/pkc-js/issues/643) [#643](https://github.com/pkcprotocol/pkc-js/issues/643) [#643](https://github.com/pkcprotocol/pkc-js/issues/643) [#643](https://github.com/pkcprotocol/pkc-js/issues/643) [#643](https://github.com/pkcprotocol/pkc-js/issues/643)
+
 ## [0.0.187](https://github.com/pkcprotocol/pkc-js/compare/v0.0.186...v0.0.187) (2026-12-15)
 
 ### Bug Fixes
