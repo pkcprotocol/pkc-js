@@ -23,10 +23,11 @@
 import type { LocalCommunity } from "../local-community.js";
 import { syncWithRegistries } from "./registry-sync.js";
 
-// What cannot wait for the next cycle and is not announced by a write: kubo may have lost the community's pubsub
-// subscription (it restarted), and the challenge or page sort packages may have been replaced in the registry. Both
-// are looked at every publishInterval, as they were when every wake was a whole cycle. Either may ask for a record,
-// which wakes the loop for a cycle. Neither reads the community's DB.
+// What cannot wait for the next cycle and is not announced by a write: the challenge or page sort packages may have
+// been replaced in the registry. It is looked at every publishInterval, as it was when every wake was a whole cycle,
+// and may ask for a record, which wakes the loop for a cycle. The pubsub subscription is looked at too, as on every
+// cycle, but that asks the node nothing: it compares the topic wanted with the one subscribed, and a subscription the
+// node lost is subscribed again by the pubsub client (issue #644). Neither reads the community's DB.
 export async function runChecksOfSleepingCommunity(community: LocalCommunity): Promise<void> {
     await community._listenToIncomingRequests();
     await syncWithRegistries(community);
