@@ -2,7 +2,8 @@ import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.
 import Logger from "@pkcprotocol/pkc-logger";
 import assert from "assert";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import type { CommentsTableRowInsert, CommentUpdatesTableRowInsert } from "../../../dist/node/publications/comment/types.js";
 import type { VotesTableRowInsert } from "../../../dist/node/publications/vote/types.js";
 import type { CommentEditsTableRowInsert } from "../../../dist/node/publications/comment-edit/types.js";
@@ -63,14 +64,14 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
     const nextCid = (prefix = "QmTest"): string => `${prefix}${(cidCounter++).toString().padStart(4, "0")}`;
     const currentTimestamp = (): number => Math.floor(Date.now() / 1000);
 
-    async function createTestDbHandler(): Promise<DbHandler> {
+    async function createTestDbHandler(dataPath?: string): Promise<DbHandler> {
         // No "." in it, so the community is addressed by key (isStringDomain) and a reply carrying another key belongs to
         // another community under the community identity rule (issue #401)
         communityAddress = `test-sub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const fakePKC = { noData: true };
+        const fakePKC = { noData: !dataPath, dataPath };
         const fakeCommunity = { _log: testLog, address: communityAddress, _pkc: fakePKC };
         const handler = new DbHandler(fakeCommunity as DbHandler["_community"]);
-        await handler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
+        await handler.initDbIfNeeded({ fileMustExist: false });
         await handler.createOrMigrateTablesIfNeeded();
         return handler;
     }
@@ -230,6 +231,8 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
     beforeEach(async () => {
         dbHandler = await createTestDbHandler();
         assert(dbHandler, "DbHandler failed to initialize");
+        // Start change tracking before the fixtures write, so every case exercises the cycle's fast path.
+        expect(dbHandler.queryCidsToBeUpdatedByDepth().size).toBe(0);
     });
 
     afterEach(async () => {
@@ -240,7 +243,58 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
         cidCounter = 0;
     });
 
-    const commentCidsNeedingUpdate = (): string[] => dbHandler!.queryCommentsToBeUpdated().map((comment) => comment.cid);
+    const commentCidsNeedingUpdate = (): string[] => {
+        const full = dbHandler!.queryCommentsToBeUpdated();
+        const byDepth = new Map<number, string[]>();
+        for (const { cid, depth } of full) {
+            if (!byDepth.has(depth)) byDepth.set(depth, []);
+            byDepth.get(depth)!.push(cid);
+        }
+        expect(dbHandler!.queryCidsToBeUpdatedByDepth()).toEqual(byDepth);
+        return full.map(({ cid }) => cid);
+    };
+
+    it("keeps a failed bucket move retryable without overwriting pending work or advancing the vote watermark", () => {
+        const post = insertComment();
+        const pending = insertComment();
+        const insertedAt = currentTimestamp() - 100;
+        insertCommentUpdate(post, { postUpdatesBucket: 86400, publishedToPostUpdatesMFS: 1, insertedAt });
+        insertCommentUpdate(pending, { postUpdatesBucket: 86400, publishedToPostUpdatesMFS: 0 });
+        const moves = [post, pending, { cid: "purged" }].map(({ cid }) => ({ cid, currentBucket: 86400, newBucket: 604800 }));
+        expect(dbHandler!.stagePostUpdateBucketMoves(moves)).toEqual([moves[0]]);
+        expect(dbHandler!.queryCommentUpdateBucketAndReplies(pending)?.postUpdatesBucket).toBe(86400);
+        // No acknowledgement after a failed swap. Both the ordinary scan and the incremental scan retry it.
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, pending.cid]);
+        dbHandler!.markCommentsAsPublishedToPostUpdates([post.cid, pending.cid]);
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        expect(dbHandler!.stagePostUpdateBucketMoves([moves[0]])).toEqual([]);
+        insertVote(post, { insertedAt: insertedAt + 1 });
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
+
+    it("retries unfinished work and notices changes after a clean cycle, including a removed child", () => {
+        const post = insertComment();
+        const reply = insertComment({ depth: 1, parentCid: post.cid, postCid: post.cid });
+        const at = currentTimestamp() + 10;
+        const publish = { insertedAt: at, updatedAt: at, publishedToPostUpdatesMFS: 1 };
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        insertCommentUpdate(reply, publish);
+        insertCommentUpdate(post, { ...publish, childCount: 1, lastChildCid: reply.cid });
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        const db = dbHandler!._db;
+        db.exec("SAVEPOINT probe");
+        insertVote(reply, { insertedAt: at });
+        db.exec("ROLLBACK TO probe; RELEASE probe");
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        insertVote(reply, { insertedAt: at });
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        db.exec("DELETE FROM votes");
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        db.prepare("DELETE FROM commentUpdates WHERE cid = ?").run(reply.cid);
+        db.prepare("DELETE FROM comments WHERE cid = ?").run(reply.cid);
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
 
     it("includes comments that do not yet have a stored comment update row", async () => {
         const post = insertComment();
@@ -1493,6 +1547,37 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
         expect(rows[1].signature).to.be.an("object");
         expect(rows[2].depth).to.equal(1);
         expect(rows[2].parentCid).to.equal(post.cid);
+    });
+
+    it("rescans after a commit from another connection bypasses the temporary triggers", async () => {
+        mkdirSync(".tmp", { recursive: true });
+        const dataPath = mkdtempSync(".tmp/change-journal-");
+        dbHandler!.destoryConnection();
+        try {
+            dbHandler = await createTestDbHandler(dataPath);
+            const post = insertComment();
+            insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
+            expect(commentCidsNeedingUpdate()).toEqual([]);
+            expect(dbHandler.queryCommunityStats().allPostCount).toBe(1);
+            const writer = new Database(dbHandler._db.name, { fileMustExist: true });
+            try {
+                writer.prepare("UPDATE commentUpdates SET publishedToPostUpdatesMFS = 0, removed = 1 WHERE cid = ?").run(post.cid);
+            } finally {
+                writer.close();
+            }
+            expect(dbHandler.queryCommunityStats().allPostCount).toBe(0);
+            expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+        } finally {
+            dbHandler?.destoryConnection();
+            dbHandler = undefined;
+            rmSync(dataPath, { recursive: true });
+        }
+    });
+
+    it("falls back to a full scan when a bulk write overflows the change journal", () => {
+        const cids = Array.from({ length: 4200 }, () => insertComment().cid);
+        expect(commentCidsNeedingUpdate()).toEqual(cids);
+        expect(commentCidsNeedingUpdate()).toEqual(cids);
     });
 
     it("queryCommentsByCids loads more cids than one statement's variable cap allows", async () => {

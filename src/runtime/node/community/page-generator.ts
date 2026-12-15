@@ -2,6 +2,8 @@ import { hideClassPrivateProps, retryKuboIpfsAddAndProvide, timestamp } from "..
 import { calculateIpfsCid } from "../../../ipfs-cid.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import v8 from "node:v8";
+import { createHash } from "node:crypto";
+import QuickLRU from "quick-lru";
 import { Buffer } from "buffer";
 import { LocalCommunity } from "./local-community.js";
 import assert from "assert";
@@ -21,7 +23,7 @@ import type { CommentsTableRow, CommentUpdateType } from "../../../publications/
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import env from "../../../version.js";
 import { PKCError } from "../../../pkc-error.js";
-import type { ResolvedPageSort } from "./page-sorts/index.js";
+import { isBuiltInScorer, type ResolvedPageSort } from "./page-sorts/index.js";
 import {
     createDescendantsLookup,
     filterRepliesForPageSort,
@@ -136,8 +138,9 @@ export type PageEntrySource = {
 // dropped after it, so a steady board costs a serialization per changed post and the budget's worth of memory
 // (issue #351).
 class EntryJsonCache {
-    private _byKey = new Map<string, { cid: string; updatedAt: number; json: string; bytes: number }>();
+    private _byKey = new Map<string, { cid: string; updatedAt: number; json: string; bytes: number; id: number }>();
     private _bytes = 0;
+    private _nextId = 0;
 
     constructor(private readonly _budgetBytes: number) {}
 
@@ -145,7 +148,7 @@ class EntryJsonCache {
         return entry.commentUpdate.replies === undefined ? entry.commentUpdate.cid : `${entry.commentUpdate.cid}+replies`;
     }
 
-    get(entry: PageComment): { json: string; bytes: number } | undefined {
+    get(entry: PageComment): { json: string; bytes: number; id: number } | undefined {
         const cached = this._byKey.get(EntryJsonCache._key(entry));
         return cached && cached.updatedAt === entry.commentUpdate.updatedAt ? cached : undefined;
     }
@@ -158,7 +161,7 @@ class EntryJsonCache {
             if (previous) this._drop(key);
             return;
         }
-        this._byKey.set(key, { cid: entry.commentUpdate.cid, updatedAt: entry.commentUpdate.updatedAt, json, bytes });
+        this._byKey.set(key, { cid: entry.commentUpdate.cid, updatedAt: entry.commentUpdate.updatedAt, json, bytes, id: ++this._nextId });
         this._bytes = budgetAfter;
     }
 
@@ -250,6 +253,21 @@ class SerializedEntries {
         return size;
     };
 
+    // Each retained string has an id that this cache never reuses. A page is the ordered strings
+    // and the link to the next page. Replacing or evicting even one entry forces a rebuild.
+    postPageKey(entries: PageComment[], nextCid: string | undefined, posts: EntryJsonCache | undefined): string | undefined {
+        if (this._cache !== posts) return;
+        const ids = [];
+        for (const entry of entries) {
+            const cached = posts.get(entry);
+            if (!cached) return;
+            ids.push(cached.id);
+        }
+        return createHash("sha256")
+            .update(JSON.stringify([nextCid, ids]))
+            .digest("hex");
+    }
+
     // The JSON of each entry, in the given order
     stringsOf(entries: PageComment[]): string[] {
         const strings: string[] = new Array(entries.length);
@@ -271,6 +289,8 @@ class SerializedEntries {
 export class PageGenerator {
     private _community: LocalCommunity;
     private _postEntryCache: EntryJsonCache | undefined; // post page entries across generations, see EntryJsonCache
+    private _postRows = new Map<string, { entry: PageComment; bytes: number }>();
+    private readonly _postPages = new QuickLRU<string, { key: string; firstPostCid: string }>({ maxSize: 512 });
     private _log: Logger;
 
     constructor(community: PageGenerator["_community"]) {
@@ -356,7 +376,16 @@ export class PageGenerator {
             // the entries' strings plus their join are both held until the add returns
             const release = await budget.acquire(2 * pageBytes(entrySizes, nextCid !== undefined));
             try {
-                cids[pageNum] = await this._buildAndAddPage({ entries, nextCid, serialized, maximumPageSize, sortName, pageNum });
+                const previousCid = this._community._postsAllPageCids?.[sortName]?.[embedFirst ? pageNum - 1 : pageNum];
+                cids[pageNum] = await this._buildAndAddPage({
+                    entries,
+                    nextCid,
+                    serialized,
+                    maximumPageSize,
+                    sortName,
+                    pageNum,
+                    previousCid
+                });
             } finally {
                 release();
             }
@@ -376,7 +405,8 @@ export class PageGenerator {
         serialized,
         maximumPageSize,
         sortName,
-        pageNum
+        pageNum,
+        previousCid
     }: {
         entries: PageComment[];
         nextCid: string | undefined;
@@ -384,7 +414,21 @@ export class PageGenerator {
         maximumPageSize: number;
         sortName: PostSortName | ReplySortName;
         pageNum: number;
+        previousCid: string | undefined;
     }): Promise<string> {
+        const ipfsClient = this._community._clientsManager.getDefaultKuboRpcClient()._client;
+        const key = this._postEntryCache && serialized.postPageKey(entries, nextCid, this._postEntryCache);
+        // Reuse only a page still referenced by the published record. Confirm Kubo's recursive
+        // pin too, since a host can lose a pin or switch repositories between cycles.
+        if (key && previousCid && this._postPages.get(previousCid)?.key === key) {
+            try {
+                for await (const pin of ipfsClient.pin.ls({ paths: previousCid, type: "recursive" })) {
+                    if (pin.type === "recursive" && pin.cid.toString() === previousCid) return previousCid;
+                }
+            } catch (error) {
+                this._log.trace("Could not confirm the previous page pin, adding the page again", previousCid, error);
+            }
+        }
         const content = PAGE_OPEN + serialized.stringsOf(entries).join(",") + (nextCid ? pageCloseWithNextCid(nextCid) : PAGE_CLOSE);
         // The size that was budgeted is the entries' summed UTF-8 sizes; this is the page as actually serialized
         const pageSizeBytes = Buffer.byteLength(content);
@@ -400,29 +444,64 @@ export class PageGenerator {
         // behind, and the next cycle unpins it (issue #671)
         this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
         const addRes = await retryKuboIpfsAddAndProvide({
-            ipfsClient: this._community._clientsManager.getDefaultKuboRpcClient()._client,
+            ipfsClient,
             log: this._log,
             content,
             addOptions: { pin: true },
             provideOptions: { recursive: true },
             provideInBackground: true
         });
+        if (key) this._postPages.set(addRes.path, { key, firstPostCid: entries[0].commentUpdate.cid });
         return addRes.path;
     }
 
     // Split comments into pages: the first under firstPageSizeBytes, then 1, 2, 4... MiB up to MAX_PAGE_SIZE_BYTES, each 1 KiB
     // under its limit.
+    // The page is full and end is the first entry that did not fit. Keep the next page's
+    // first post in place if doing so leaves this one at least half full. Otherwise aim for
+    // 7/8 full so a later insertion near the front does not displace an entry from every page.
+    // Only the cut moves. The entry cache and nextCid still decide whether bytes can be reused.
+    private _postPageCut({
+        comments,
+        entryBytes,
+        start,
+        end,
+        bytes,
+        budget,
+        nextPage
+    }: {
+        comments: PageComment[] | ModQueueCommentInPage[];
+        entryBytes: number[];
+        start: number;
+        end: number;
+        bytes: number;
+        budget: number;
+        nextPage?: string;
+    }): number {
+        const anchor = nextPage && this._postPages.get(nextPage)?.firstPostCid;
+        let cut = end;
+        for (let index = end; index > start && bytes >= budget / 2; index--) {
+            if (comments[index].commentUpdate.cid === anchor) return index;
+            if (bytes >= (budget * 7) / 8) cut = index;
+            else if (!anchor) break;
+            bytes -= entryBytes[index - 1] + 1;
+        }
+        return cut;
+    }
+
     // A page is measured as a reader counts it: its UTF-8 bytes (wrapper, entries, commas) against its limit. `sizeOf` gives an
     // entry's UTF-8 JSON size when the caller already serialized it (the page generator does, once per entry for
     // every sort), else each comment is stringified here.
     _chunkComments<T extends PageIpfs["comments"] | ModQueuePageIpfs["comments"]>({
         comments,
         firstPageSizeBytes,
-        sizeOf
+        sizeOf,
+        postContinuations
     }: {
         comments: T;
         firstPageSizeBytes: number;
         sizeOf?: (entry: T[number]) => number;
+        postContinuations?: string[]; // previous post chain after its first (embedded or linked) page
     }): T[] {
         const FIRST_PAGE_SIZE = firstPageSizeBytes; // dynamic page size for preloaded sorts, 1MB for others
         const bytesOf = sizeOf ?? ((entry: T[number]) => Buffer.byteLength(JSON.stringify(entry)));
@@ -437,44 +516,32 @@ export class PageGenerator {
         const WRAPPER_WITHOUT_CID_BYTES = pageBytes([], false);
 
         const chunks: T[] = [];
-        let currentChunk = [] as unknown as T;
-        let chunkIndex = 0;
-        let accumulatedBytes = WRAPPER_WITH_CID_BYTES;
-
-        // The first page is dynamic; the pages after it 1MB, 2MB, 4MB... up to MAX_PAGE_SIZE_BYTES
-        const getCurrentMaxSize = (index: number): number =>
-            index === 0 ? FIRST_PAGE_SIZE : Math.min(MB * Math.pow(2, index - 1), MAX_PAGE_SIZE_BYTES);
-
-        for (let i = 0; i < comments.length; i++) {
-            const commentBytes = entryBytes[i];
-            const maxSize = getCurrentMaxSize(chunkIndex);
-            const byteBudget = maxSize - SAFETY_MARGIN;
-            const isLastItem = i === comments.length - 1;
-
-            // Add comma if needed
-            const commaSize = currentChunk.length > 0 ? 1 : 0;
-
-            // Check if adding this comment would take the page past the limit minus the safety margin
-            if (accumulatedBytes + commaSize + commentBytes > byteBudget) {
-                if (currentChunk.length > 0) {
-                    chunks.push(currentChunk);
-                    currentChunk = [] as unknown as T;
-                    chunkIndex++;
-                    accumulatedBytes = isLastItem ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
-                } else if (commentBytes > byteBudget) {
-                    const log = this._log;
-                    log.trace(
-                        `_chunkComments: Single comment at index ${i} (${commentBytes} bytes) is large relative to page size limit (${maxSize}) for page ${chunkIndex}`
-                    );
-                    accumulatedBytes = isLastItem ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
-                }
+        let start = 0;
+        while (start < comments.length) {
+            const index = chunks.length;
+            const maxSize = index === 0 ? FIRST_PAGE_SIZE : Math.min(MB * 2 ** (index - 1), MAX_PAGE_SIZE_BYTES);
+            const budget = maxSize - SAFETY_MARGIN;
+            let bytes = start === comments.length - 1 ? WRAPPER_WITHOUT_CID_BYTES : WRAPPER_WITH_CID_BYTES;
+            let end = start;
+            while (end < comments.length) {
+                const extra = entryBytes[end] + (end === start ? 0 : 1);
+                if (bytes + extra > budget) break;
+                bytes += extra;
+                end++;
             }
-
-            (currentChunk as unknown[]).push(comments[i]);
-            accumulatedBytes += commaSize + commentBytes;
+            if (end === start) {
+                // Keep oversized entries intact. The caller can move an oversized preload to pageCids.
+                this._log.trace(
+                    `_chunkComments: Single comment at index ${start} (${entryBytes[start]} bytes) is large relative to page size limit (${maxSize}) for page ${index}`
+                );
+                end++;
+            } else if (postContinuations && index > 0 && end < comments.length) {
+                // Keep the first page full. Only post continuations use flexible boundaries.
+                end = this._postPageCut({ comments, entryBytes, start, end, bytes, budget, nextPage: postContinuations[index] });
+            }
+            chunks.push(comments.slice(start, end) as T);
+            start = end;
         }
-
-        if (currentChunk.length > 0) chunks.push(currentChunk);
 
         return chunks;
     }
@@ -524,7 +591,13 @@ export class PageGenerator {
             options.streamReplies
         );
         if (commentsSorted.length === 0) return [];
-        return this._chunkComments({ comments: commentsSorted, firstPageSizeBytes: options.firstPageSizeBytes, sizeOf: options.sizeOf });
+        const previous = this._community._postsAllPageCids?.[sort.sortName] ?? [];
+        return this._chunkComments({
+            comments: commentsSorted,
+            firstPageSizeBytes: options.firstPageSizeBytes,
+            sizeOf: options.sizeOf,
+            postContinuations: options.parentCid === null ? (sort.preloaded ? previous : previous.slice(1)) : undefined
+        });
     }
 
     // The reply set requireReplies sorts score over: one query per generation, shared by every such sort, with only
@@ -687,7 +760,8 @@ export class PageGenerator {
                 const rechunked = this._chunkComments({
                     comments: chunks.flat(),
                     firstPageSizeBytes: NON_PRELOADED_FIRST_PAGE_SIZE,
-                    sizeOf: serialized.sizeOf
+                    sizeOf: serialized.sizeOf,
+                    postContinuations: scope === "posts" ? this._community._postsAllPageCids?.[sort.sortName]?.slice(1) ?? [] : undefined
                 });
                 nonPreloaded.push({ sort, chunks: rechunked });
             } else
@@ -775,24 +849,50 @@ export class PageGenerator {
     }): Promise<PageGenerationResult<PostsPagesTypeIpfs>> {
         const baseTimestamp = timestamp();
         const sorts = await this._pageSortsFor("posts");
-        // Posts are loaded lean, their reply pages still as CID refs; the page entry source resolves them per batch
-        // (issue #351)
+        // The shipped scorers only read their input. Never pass a retained row to a plugin, or
+        // let one escape through a public page. The wire strings below have the same (cid, updatedAt)
+        // lifetime. A generation that can't use this cache just does the regular joined query.
+        const reuseRows = sorts.every((sort) => isBuiltInScorer(sort.file.score));
+        const cachedPost = (cid: string, updatedAt: number) => {
+            const entry = this._postRows.get(cid)?.entry;
+            return entry?.commentUpdate.updatedAt === updatedAt ? entry : undefined;
+        };
         const loadComments = this._createCommentLoader((exclusions) =>
-            this._community._dbHandler.queryPosts({ ...exclusions, parentCid: null })
+            this._community._dbHandler.queryPosts(
+                { ...exclusions, parentCid: null },
+                reuseRows && this._postRows.size ? cachedPost : undefined
+            )
         );
         this._postEntryCache ??= new EntryJsonCache(serializedEntryCacheBudgetBytes());
+        const source = this._dbPageEntrySource();
         const generated = await this._generatePagesForSorts<PostsPagesTypeIpfs>({
             scope: "posts",
             sorts,
             loadComments,
             streamReplies: () => this._createStreamingRepliesProvider(), // a requireReplies post sort streams each post's subtree
-            source: this._dbPageEntrySource(),
+            source: reuseRows ? { ...source, resolve: (entries) => source.resolve(structuredClone(entries)) } : source,
             entryCache: this._postEntryCache,
             preloadedPageSizeBytes,
             baseTimestamp,
             parentCid: null
         });
-        this._postEntryCache.retainOnly(new Set(loadComments.loaded().map((entry) => entry.commentUpdate.cid)));
+        const loaded = loadComments.loaded();
+        this._postEntryCache.retainOnly(new Set(loaded.map((entry) => entry.commentUpdate.cid)));
+        // Bound retained row data independently of the much larger wire strings with inline replies.
+        const next: typeof this._postRows = new Map();
+        if (reuseRows) {
+            let remaining = 32 * MB;
+            for (const entry of loaded) {
+                const cid = entry.commentUpdate.cid;
+                if (next.has(cid)) continue;
+                const previous = this._postRows.get(cid);
+                const row = previous?.entry === entry ? previous : { entry, bytes: Buffer.byteLength(JSON.stringify(entry)) };
+                remaining -= row.bytes;
+                if (remaining < 0) break;
+                next.set(cid, row);
+            }
+        }
+        this._postRows = next;
         return generated;
     }
 

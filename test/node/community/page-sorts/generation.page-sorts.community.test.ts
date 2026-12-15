@@ -1,5 +1,6 @@
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, expect, vi } from "vitest";
+import { CID } from "multiformats/cid";
 import { updateCommentsThatNeedToBeUpdated } from "../../../../dist/node/runtime/node/community/local-community/comment-updates.js";
 import { timestamp } from "../../../../dist/node/util.js";
 import {
@@ -56,6 +57,173 @@ function commentCidsOfPage(page: PageIpfs | undefined): string[] {
 
 // These tests drive the page generator and the DB directly, which only exists on a LocalCommunity in this process.
 describeSkipIfRpc.concurrent("settings.pages: page generation", () => {
+    it("refreshes only changed post rows and keeps public page objects separate from later generations", async () => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            await editPages(context, { posts: [{ name: "new", preloaded: true }], replies: [] });
+            await seedComments(community, manyPosts(5));
+            await regenerateAllCommentUpdates(community);
+            const db = community._dbHandler;
+            const generate = async () => {
+                const result = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: LARGE_PRELOAD_BUDGET });
+                if (!result || !("singlePreloadedPage" in result)) throw Error("expected the posts to fit");
+                return result.singlePreloadedPage.new.comments;
+            };
+            const first = await generate();
+            const expected = structuredClone(first);
+            first[0].comment.content = "mutated";
+            first[0].commentUpdate.author.community!.postScore = 123;
+            expect(await generate()).toEqual(expected);
+            const changed = expected[2].commentUpdate.cid;
+            const fetch = vi.spyOn(db, "queryCommentAndCommentUpdateByCids");
+            db._db.prepare("UPDATE commentUpdates SET updatedAt = updatedAt + 1, upvoteCount = 7 WHERE cid = ?").run(changed);
+            const refreshed = await generate();
+            expect(fetch).toHaveBeenCalledWith([changed]);
+            expect(refreshed[2].commentUpdate.upvoteCount).toBe(7);
+            expect(refreshed[0]).toEqual(expected[0]);
+        } finally {
+            await context.cleanup();
+        }
+    });
+
+    it("absorbs a shift of the embedded page without rewriting the rest of the post chain", async () => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            await editPages(context, { posts: [{ name: "new", preloaded: true }], replies: [] });
+            const { rows } = await seedComments(community, manyPosts(160, 28_000));
+            await regenerateAllCommentUpdates(community);
+            const client = community._clientsManager.getDefaultKuboRpcClient()._client;
+            const add = vi.spyOn(client, "add");
+            const stored = new Map<string, PageIpfs>();
+            Object.assign(client.pin, {
+                async *ls({ paths }: { paths: string }) {
+                    if (stored.has(paths)) yield { type: "recursive", cid: CID.parse(paths) };
+                }
+            });
+            const generate = async (kib: number) => {
+                add.mockClear();
+                const posts = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: kib * 1024 });
+                if (!posts || "singlePreloadedPage" in posts) throw Error("expected a post chain");
+                for (const [index, [content]] of add.mock.calls.entries()) {
+                    const { path } = await add.mock.results[index].value;
+                    stored.set(path, JSON.parse(String(content)));
+                }
+                let page = posts.pages.new;
+                const cids = commentCidsOfPage(page);
+                const links: string[] = [];
+                while (page.nextCid) {
+                    links.push(page.nextCid);
+                    page = stored.get(page.nextCid)!;
+                    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(1024 * 1024 * 2 ** (links.length - 1));
+                    cids.push(...commentCidsOfPage(page));
+                }
+                expect(links).toEqual(posts.allPageCids.new);
+                expect(cids).toEqual(rows.map((row) => row.cid).reverse());
+                community._postsAllPageCids = posts.allPageCids;
+                return links;
+            };
+            const original = await generate(128);
+            expect(original.length).toBe(3);
+            for (const kib of [96, 64, 128]) {
+                const shifted = await generate(kib);
+                expect(shifted.slice(1)).toEqual(original.slice(1));
+                expect(add).toHaveBeenCalledOnce();
+            }
+            // A shift larger than the remaining room spills into the second continuation.
+            await generate(672);
+            const moved = await generate(96);
+            expect(moved.at(-1)).toBe(original.at(-1));
+            expect(add).toHaveBeenCalledTimes(2);
+
+            // The oldest post is on the last page. A real change there must invalidate every nextCid leading to it.
+            const oldTail = stored.get(moved.at(-1)!)!.comments.at(-1)!.commentUpdate;
+            community._dbHandler._db.prepare("UPDATE commentUpdates SET updatedAt = updatedAt + 1 WHERE cid = ?").run(oldTail.cid);
+            const changed = await generate(96);
+            expect(stored.get(changed.at(-1)!)!.comments.at(-1)!.commentUpdate.updatedAt).toBe(oldTail.updatedAt + 1);
+            expect(add).toHaveBeenCalledTimes(moved.length);
+        } finally {
+            await context.cleanup();
+        }
+    });
+
+    it.each([false, true])("keeps the linked tail after prepending a post to a pageCids sort (preloaded: %s)", async (preloaded) => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            // A requested preload also goes through pageCids when the first post cannot fit.
+            await editPages(context, { posts: [{ name: "new", preloaded }], replies: [] });
+            await seedComments(community, manyPosts(175, 28_000));
+            await regenerateAllCommentUpdates(community);
+            const client = community._clientsManager.getDefaultKuboRpcClient()._client;
+            const add = vi.spyOn(client, "add");
+            Object.assign(client.pin, {
+                async *ls({ paths }: { paths: string }) {
+                    yield { type: "recursive", cid: CID.parse(paths) };
+                }
+            });
+            const generate = async () => {
+                const posts = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: SMALL_PRELOAD_BUDGET });
+                if (!posts || "singlePreloadedPage" in posts) throw new Error("expected a pageCids chain");
+                expect(posts.pageCids?.new).toBe(posts.allPageCids.new[0]);
+                community._postsAllPageCids = posts.allPageCids;
+                return posts.allPageCids.new;
+            };
+            const original = await generate();
+            expect(original.length).toBeGreaterThan(2);
+            await seedComments(community, [{ label: "latest", timestamp: timestamp(), contentBytes: 28_000 }]);
+            await regenerateAllCommentUpdates(community);
+            add.mockClear();
+            const shifted = await generate();
+            expect(shifted[0]).not.toBe(original[0]);
+            expect(shifted[1]).not.toBe(original[1]);
+            expect(shifted.slice(2)).toEqual(original.slice(2));
+            expect(add).toHaveBeenCalledTimes(2);
+        } finally {
+            await context.cleanup();
+        }
+    });
+
+    it("reuses an unchanged pinned continuation and rebuilds it after pin loss or a changed entry", async () => {
+        const context = await createCommunityWithDefaultDb();
+        try {
+            const { community } = context;
+            await editPages(context, { posts: [{ name: "active", preloaded: true }], replies: [{ name: "old", preloaded: true }] });
+            await seedComments(community, manyPosts(20));
+            await updateCommentsThatNeedToBeUpdated(community);
+            const generate = async () => {
+                const posts = await getPageGenerator(community).generateCommunityPosts({ preloadedPageSizeBytes: SMALL_PRELOAD_BUDGET });
+                if (!posts || "singlePreloadedPage" in posts) throw new Error("expected a continuation");
+                community._postsAllPageCids = posts.allPageCids;
+                return posts.pages.active.nextCid!;
+            };
+            const client = community._clientsManager.getDefaultKuboRpcClient()._client;
+            const add = vi.spyOn(client, "add");
+            const original = await generate();
+            let pinned = true;
+            Object.assign(client.pin, {
+                async *ls({ paths }: { paths: string }) {
+                    if (!pinned) throw Error("not pinned");
+                    yield { type: "recursive", cid: CID.parse(paths) };
+                }
+            });
+            add.mockClear();
+            expect(await generate()).toBe(original);
+            expect(add).not.toHaveBeenCalled();
+            pinned = false;
+            await generate();
+            expect(add).toHaveBeenCalledOnce();
+            pinned = true;
+            add.mockClear();
+            community._dbHandler._db.exec("UPDATE commentUpdates SET updatedAt = updatedAt + 1");
+            await generate();
+            expect(add).toHaveBeenCalledOnce();
+        } finally {
+            await context.cleanup();
+        }
+    });
+
     it("unset settings.pages generates all nine post sorts with hot preloaded and all five reply sorts with best preloaded", async () => {
         const context = await createCommunityWithDefaultDb();
         try {

@@ -7,7 +7,7 @@ import {
 } from "../clients/base-client-manager.js";
 import { PKCClientsManager } from "../pkc/pkc-client-manager.js";
 import { FailedToFetchCommunityFromGatewaysError, PKCError } from "../pkc-error.js";
-import { ResultOfFetchingCommunity } from "../types.js";
+import type { KuboRpcClient, ResultOfFetchingCommunity } from "../types.js";
 import { NameResolverClient } from "../clients/name-resolver-client.js";
 import type { NameResolveCacheOptions } from "../schema.js";
 import { RemoteCommunity } from "./remote-community.js";
@@ -47,7 +47,7 @@ import { getAuthorNameFromRuntime } from "../publications/publication-author.js"
 
 import { type CommunityGatewayFetch, selectWinningGatewayCommunity } from "./community-gateway-selection.js";
 import type { Libp2pJsClient } from "../helia/libp2pjsClient.js";
-import { cancelKuboIpnsPubsubSubscriptions } from "../clients/kubo-ipns-pubsub.js";
+import { cancelKuboIpnsPubsubSubscriptions, watchKuboIpnsRecord } from "../clients/kubo-ipns-pubsub.js";
 import type { IpnsRecordArrival, IpnsRecordArrivalListener } from "../helia/types.js";
 
 export const MAX_FILE_SIZE_BYTES_FOR_COMMUNITY_IPFS = 1024 * 1024; // 1mb
@@ -105,8 +105,7 @@ export class CommunityClientsManager extends PKCClientsManager {
     // record — so the update loop paces its next gateway poll on it (see _computeGatewayPollMs).
     private _gatewayMaxAgeSecondsFromLastPoll?: number;
 
-    // Event-driven update loop plumbing (issue #308), used only when the default record resolver
-    // is a libp2p-js client. Pending arrivals survive an arrival that lands while updateOnce is
+    // Event-driven update loop plumbing (issue #308). Pending arrivals survive an arrival that lands while updateOnce is
     // mid-flight, so the loop re-runs immediately instead of parking for a full safety-net
     // period and missing the record it was just told about. Pending CIDs / hop targets (not a
     // boolean) because the loop's OWN direct-fetch cache writes fire the arrival listener
@@ -114,6 +113,7 @@ export class CommunityClientsManager extends PKCClientsManager {
     // park, running after updateOnce, can tell those self-arrivals apart from a genuinely
     // unconsumed push (see _consumePendingIpnsArrivals).
     private _subscribedIpnsArrivalTopics = new Set<string>();
+    private _kuboIpnsWatches = new Map<string, AbortController>();
     private _ipnsArrivalListener?: IpnsRecordArrivalListener;
     private _ipnsArrivalClient?: Libp2pJsClient;
     private _pendingIpnsArrivalCids = new Set<string>();
@@ -406,12 +406,12 @@ export class CommunityClientsManager extends PKCClientsManager {
         const areWeConnectedToKuboOrHelia =
             Object.keys(this._pkc.clients.kuboRpcClients).length > 0 || Object.keys(this._pkc.clients.libp2pJsClients).length > 0;
         const defaultIpfsClient = areWeConnectedToKuboOrHelia ? this.getDefaultKuboRpcClientOrHelia() : undefined;
-        // Push-driven only for the libp2p-js resolver (issue #308): its routing-layer cache is
+        // The libp2p-js resolver's routing-layer cache is
         // fed by gossipsub (issue #301), so a localStore write IS the "new record arrived"
         // signal, and the loop only needs a slow jittered safety-net poll for pushes it missed
         // (mesh partition, record published while we had no subscribers). The kubo-RPC resolver
-        // keeps the 1s poll: kubo's namesys cache is not observable from here, so pkc has no
-        // push signal for it yet (issue #308 tracks giving it the same treatment). Gateways
+        // keeps the 1s poll even when announcements can wake it early: the Kubo namesys cache
+        // can still be catching up when its pubsub stream delivers the record. Gateways
         // poll on the max-age countdown their responses advertise (issue #328, see
         // _computeGatewayPollMs) — polling faster than that countdown cannot return a newer
         // record, and polling slower (the old flat pkc.updateInterval, 60s in production) was
@@ -458,11 +458,10 @@ export class CommunityClientsManager extends PKCClientsManager {
                     // not run its safety-net polls in lockstep (issue #307).
                     const safetyNetMs = this._pkc.updateInterval * (0.75 + Math.random() * 0.5);
                     await this._sleepUntilIpnsArrivalOrTimeoutOrAbort({ ms: safetyNetMs, signal: this._community._getStopAbortSignal() });
+                } else if (defaultIpfsClient) {
+                    await this._sleepUntilIpnsArrivalOrTimeoutOrAbort({ ms: 1000, signal: this._community._getStopAbortSignal() });
                 } else {
-                    // kubo-RPC resolves IPNS every second (no observable push signal, issue #308);
-                    // gateways pace on the advertised max-age countdown (issue #328).
-                    const updateInterval = areWeConnectedToKuboOrHelia ? 1000 : this._computeGatewayPollMs();
-                    await sleepUntilTimeoutOrAbort(updateInterval, this._community._getStopAbortSignal());
+                    await sleepUntilTimeoutOrAbort(this._computeGatewayPollMs(), this._community._getStopAbortSignal());
                 }
             }
         }
@@ -647,7 +646,40 @@ export class CommunityClientsManager extends PKCClientsManager {
         }
     }
 
+    // Follow only the names Kubo actually resolved. Browser HTTP connection pools cannot spare
+    // a streaming request per name, so browser clients keep the one-second poll alone.
+    private _syncKuboIpnsWatches(client: KuboRpcClient) {
+        if (typeof process === "undefined" || !process.versions?.node || "window" in globalThis) return;
+        if (typeof client._client.pubsub?.subscribe !== "function") return;
+        const names = new Set(this._community.ipnsHops);
+        for (const [name, watch] of this._kuboIpnsWatches) {
+            if (names.has(name) && !watch.signal.aborted) continue;
+            watch.abort();
+            this._kuboIpnsWatches.delete(name);
+        }
+        for (const name of names) {
+            if (this._kuboIpnsWatches.has(name)) continue;
+            try {
+                const watch = watchKuboIpnsRecord({
+                    client,
+                    name,
+                    onArrival: (arrival) => this._onIpnsRecordArrival(arrival),
+                    log: this._log
+                });
+                this._kuboIpnsWatches.set(name, watch);
+            } catch (error) {
+                this._log.trace("Cannot watch Kubo IPNS announcements", name, error);
+            }
+        }
+    }
+
+    private _clearKuboIpnsWatches() {
+        for (const watch of this._kuboIpnsWatches.values()) watch.abort();
+        this._kuboIpnsWatches.clear();
+    }
+
     private _clearIpnsArrivalSubscriptions() {
+        this._clearKuboIpnsWatches();
         if (this._ipnsArrivalClient && this._ipnsArrivalListener)
             for (const topic of this._subscribedIpnsArrivalTopics)
                 this._ipnsArrivalClient.heliaWithKuboRpcClientFunctions.ipnsRecordArrivals.unsubscribe({
@@ -762,6 +794,7 @@ export class CommunityClientsManager extends PKCClientsManager {
         // first fetched: until then an old-key republish would keep waking it (issue #308).
         this._pendingIpnsArrivalCids.clear();
         this._pendingIpnsArrivalHopTargets.clear();
+        this._clearKuboIpnsWatches();
         this._resyncIpnsArrivalSubscriptionsIfArmed();
 
         // Abort in-flight fetch (using old key) by aborting the stop controller,
@@ -1157,15 +1190,20 @@ export class CommunityClientsManager extends PKCClientsManager {
         // of re-resolving over the network on every backoff step.
         this._nextResolveRevalidatesNetwork = false;
         if (forceNetworkRevalidation) this._lastForcedIpnsNetworkRevalidationAtMs = Date.now();
+        const signal = this._community._getStopAbortSignal();
         const { cid: latestCommunityCid, ipnsHops } = await this.resolveIpnsToCidP2P(ipnsName, {
             timeoutMs: this._pkc._timeouts["community-ipns"],
-            abortSignal: this._community._getStopAbortSignal(),
+            abortSignal: signal,
             ...(forceNetworkRevalidation ? { nocache: true } : {})
         });
         // ipnsHops[0] is the anchor (== ipnsName), ipnsHops.at(-1) is the terminal name whose
         // record points at the CID, i.e. the key that signs the community content. For a
         // non-delegated community the chain has a single element so terminal === anchor.
         this._community.ipnsHops = ipnsHops;
+        // Let namesys join first. A raw pubsub subscription on a provisional hop (e.g. after
+        // key migration) can prevent Kubo from subscribing to that name on its first resolve.
+        if ("_client" in kuboRpcOrHelia && signal && !signal.aborted && this._community.state === "updating")
+            this._syncKuboIpnsWatches(kuboRpcOrHelia);
         const terminalIpnsName = ipnsHops[ipnsHops.length - 1];
         log.trace(`_fetchCommunityIpnsP2PAndVerify: Resolved community IPNS`, ipnsName, `to CID`, latestCommunityCid, `via hops`, ipnsHops);
         if (this._updateCidsAlreadyLoaded.has(latestCommunityCid)) {

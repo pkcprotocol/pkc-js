@@ -330,7 +330,6 @@ async function main() {
             // syncIpnsWithDb's body, phase by phase
             await time("listenMs", () => community._listenToIncomingRequests());
             await time("provideMs", () => providePubsubTopicRoutingCidsIfNeeded(community));
-            await time("bucketsMs", () => adjustPostUpdatesBucketsIfNeeded(community));
             await time("purgeMs", () => purgeDisapprovedCommentsOlderThan(community));
             // What the cycle keeps from the CommentUpdates it writes. Newest state: nothing but the cids,
             // since each slice's postUpdates files are written as the slice is calculated. Before that:
@@ -355,6 +354,8 @@ async function main() {
                 collect(allRows);
             });
             const heapAfterCommentUpdates = process.memoryUsage().heapUsed;
+            const moved = await time("bucketsMs", () => adjustPostUpdatesBucketsIfNeeded(community));
+            for (const cid of moved ?? []) updatedCids.push(cid);
             requireCommunityUpdateIfModQueueChanged(community);
             await time("publishRecordMs", () => {
                 if (STREAMS_POST_UPDATES) return updateCommunityIpnsIfNeeded(community, updatedCids);

@@ -95,33 +95,34 @@ describe("comment-updates: adjustPostUpdatesBucketsIfNeeded", () => {
 
     it("does nothing when no posts have outdated buckets", async () => {
         const queryPostsWithOutdatedBuckets = vi.fn().mockReturnValue([]);
-        const forceUpdate = vi.fn();
+        const stagePostUpdateBucketMoves = vi.fn();
         const community = {
             _log: testLog,
             postUpdates: { "86400": "QmBucketCid" },
             _postUpdatesBuckets: [86400],
-            _dbHandler: { queryPostsWithOutdatedBuckets, forceUpdateOnAllCommentsWithCid: forceUpdate }
+            _dbHandler: { queryPostsWithOutdatedBuckets, stagePostUpdateBucketMoves }
         } as unknown as LocalCommunity;
 
         await adjustPostUpdatesBucketsIfNeeded(community);
         expect(queryPostsWithOutdatedBuckets).toHaveBeenCalledWith([86400]);
-        expect(forceUpdate).not.toHaveBeenCalled();
+        expect(stagePostUpdateBucketMoves).not.toHaveBeenCalled();
     });
 
-    it("forces update on outdated post cids when any are returned", async () => {
-        const forceUpdate = vi.fn();
+    it("leaves posts purged or flagged between slices for normal processing", async () => {
+        const moves = [{ cid: "QmPost1", currentBucket: 86400, newBucket: 604800 }];
+        const stagePostUpdateBucketMoves = vi.fn().mockReturnValue([]);
         const community = {
             _log: testLog,
             postUpdates: { "86400": "QmBucketCid" },
             _postUpdatesBuckets: [86400],
             _dbHandler: {
-                queryPostsWithOutdatedBuckets: vi.fn().mockReturnValue([{ cid: "QmPost1" }, { cid: "QmPost2" }]),
-                forceUpdateOnAllCommentsWithCid: forceUpdate
+                queryPostsWithOutdatedBuckets: vi.fn().mockReturnValue(moves),
+                stagePostUpdateBucketMoves
             }
         } as unknown as LocalCommunity;
 
-        await adjustPostUpdatesBucketsIfNeeded(community);
-        expect(forceUpdate).toHaveBeenCalledWith(["QmPost1", "QmPost2"]);
+        expect(await adjustPostUpdatesBucketsIfNeeded(community)).toEqual([]);
+        expect(stagePostUpdateBucketMoves).toHaveBeenCalledWith(moves);
     });
 });
 

@@ -385,10 +385,11 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
         return initDbHandlerIfNeeded(this);
     }
 
-    async _validateCommunitySizeSchemaAndSignatureBeforePublishing(recordToPublishRaw: CommunityIpfsType) {
+    async _validateCommunitySizeSchemaAndSignatureBeforePublishing(
+        recordToPublishRaw: CommunityIpfsType,
+        stringifiedNewCommunityRecord = deterministicStringify(recordToPublishRaw)
+    ) {
         const log = this._log;
-
-        const stringifiedNewCommunityRecord = deterministicStringify(recordToPublishRaw);
         const calculatedSizeOfNewCommunityRecord = utf8ByteLength(stringifiedNewCommunityRecord);
 
         // Check if the community record size is less than 1MB
