@@ -27,6 +27,13 @@ import type { Comment } from "../../../dist/node/publications/comment/comment.js
 //
 // RPC skipped: the test calls the low-level postUpdates sync on a LocalCommunity and reaches into its kubo
 // client, neither of which exists on the RPC community wrapper.
+// Kubo can lose an acknowledged files mv under concurrent MFS load (pkcprotocol/kubo#4), so a mock that changes the
+// bucket right after the real mv can find no bucket there. The swap is lost either way, which is what the writer's
+// read-back must report; any other error of the mock stays visible
+const ignoreMissingMfsPath = (error: unknown): void => {
+    if (!(error instanceof Error && error.message.includes("file does not exist"))) throw error;
+};
+
 describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that Kubo reported as done", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
@@ -375,7 +382,8 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
         const originalMv = kubo().files.mv.bind(kubo().files);
         vi.spyOn(kubo().files, "mv").mockImplementationOnce(async (...args: Parameters<typeof originalMv>) => {
             await originalMv(...args);
-            if (args[1] === bucketPath) await kubo().files.rm(`${bucketPath}/${postA.cid}`, { recursive: true });
+            if (args[1] === bucketPath)
+                await kubo().files.rm(`${bucketPath}/${postA.cid}`, { recursive: true }).catch(ignoreMissingMfsPath);
         });
         const error = await writePostUpdatesToMfs(community, [rowB]).then(
             (): undefined => undefined,
@@ -393,6 +401,37 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
                 timeout: 30_000,
                 interval: 250
             }
+        );
+    }, 120_000);
+
+    // The most common way Kubo loses a swap under concurrent MFS load (pkcprotocol/kubo#4): `files mv --flush` answers
+    // that it is done, and right after it neither the bucket nor the bucket it was moved from is there
+    it("takes a bucket that is gone right after a swap Kubo reported as done for a lost swap, and writes it again", async () => {
+        await waitForBothPostsInTheBucket();
+        await new Promise((resolve) => setTimeout(resolve, 1100)); // updatedAt is in seconds
+        const rowB = await rowOf(postB);
+
+        const originalMv = kubo().files.mv.bind(kubo().files);
+        vi.spyOn(kubo().files, "mv").mockImplementationOnce(async (...args: Parameters<typeof originalMv>) => {
+            await originalMv(...args);
+            if (args[1] === bucketPath) await kubo().files.rm(bucketPath, { recursive: true }).catch(ignoreMissingMfsPath);
+        });
+        const error = await writePostUpdatesToMfs(community, [rowB]).then(
+            (): undefined => undefined,
+            (e: PKCError) => e
+        );
+        vi.restoreAllMocks();
+        expect(error?.code, "a bucket gone after its swap was taken for the bucket to expect").to.equal(
+            "ERR_POST_UPDATES_BUCKET_SWAP_WAS_LOST"
+        );
+
+        await community.edit({ description: `a record after a bucket gone after its swap ${Date.now()}` });
+        await vi.waitFor(
+            async () => {
+                expect(await existsInMfs(updateFileOf(postA)), "post A's CommentUpdate was not written again").to.be.true;
+                expect(await existsInMfs(updateFileOf(postB)), "post B's CommentUpdate was not written again").to.be.true;
+            },
+            { timeout: 30_000, interval: 250 }
         );
     }, 120_000);
 
