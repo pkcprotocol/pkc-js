@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.194](https://github.com/pkcprotocol/pkc-js/compare/v0.0.193...v0.0.194) (2026-12-18)
+
+### Features
+
+* **rpc:** add opt-in requireAuthKey for localhost connections too ([#736](https://github.com/pkcprotocol/pkc-js/issues/736)) ([9ff648c](https://github.com/pkcprotocol/pkc-js/commit/9ff648caa7f36a2c5f27229baeae53b083d53ca3))
+
 ## [0.0.193](https://github.com/pkcprotocol/pkc-js/compare/v0.0.192...v0.0.193) (2026-12-18)
 
 ### ⚠ BREAKING CHANGES
