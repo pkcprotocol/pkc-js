@@ -425,7 +425,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // half-started and must still be stopped by the catch below.
         startedHelia = helia;
         await helia.start();
-        if (autoTlsOptions) afterAutoTlsNodeStarted({ libp2p: helia.libp2p, addresses: addressesOption, log });
+        if (autoTlsOptions && hostStorage)
+            await afterAutoTlsNodeStarted({ libp2p: helia.libp2p, datastore: hostStorage.datastore, addresses: addressesOption, log });
 
         log("Initialized libp2pjs helia with key", pkcOptions.key, "peer id", helia.libp2p.peerId.toString());
 

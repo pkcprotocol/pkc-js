@@ -101,7 +101,7 @@ const pkc = await PKC({
 ```
 
 -   It gets a certificate from Let's Encrypt for `<ip>.<peer id>.libp2p.direct` through AutoTLS, which takes a few minutes the first time, and keeps it in the `dataPath`. The port has to be open from outside: the certificate broker checks.
--   It needs to know its public address first. State it in `appendAnnounce`, or it connects to the public IPFS bootstrap peers and asks them (AutoNAT). `announce` does not work for this: it replaces the secure address too.
+-   It needs to know its public address first: one you state in `appendAnnounce`, or one on a network interface of the machine. Behind NAT, as on many cloud servers, it connects to the public IPFS bootstrap peers and takes the address two of them see it at, with the ports it listens on, so forward the same ports. Restart it when that address changes. `announce` does not work for this: it replaces the secure address too.
 -   Listen on the plain `/ws` address, not `/tls/ws`: the port serves both once the certificate is there.
 -   When its addresses change, as they do once it has the certificate, it announces its communities again within seconds.
 -   With a TLS proxy of your own in front, state its address (`/dns4/<name>/tcp/443/tls/ws`) in `appendAnnounce`, and AutoTLS stays off.

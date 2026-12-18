@@ -3,13 +3,15 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { NetworkInterfaceInfo } from "node:os";
+import { multiaddr } from "@multiformats/multiaddr";
 import * as x509 from "@peculiar/x509";
 import { generateKeyPair } from "@libp2p/crypto/keys";
 import { webSockets } from "@libp2p/websockets";
 import { Key } from "interface-datastore";
 import { mockPKCV2, createSubWithNoChallenge, publishRandomPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
-import { autoTlsIsWanted } from "../../../dist/node/runtime/node/helia-host/auto-tls.js";
+import { autoTlsIsWanted, createObservedIpVote, publicIpHasToBeAsked } from "../../../dist/node/runtime/node/helia-host/auto-tls.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
@@ -31,6 +33,41 @@ describe("autoTlsIsWanted", () => {
         ["a public address stated for it", { listen: [ws], appendAnnounce: ["/ip4/1.2.3.4/tcp/4003/ws"] }, true]
     ])("%s", (_name, addresses, wanted) => {
         expect(autoTlsIsWanted(addresses)).toBe(wanted);
+    });
+});
+
+describe("finding the node's public address", () => {
+    const networkInterface = (address: string, family: "IPv4" | "IPv6", internal = false) =>
+        ({
+            address,
+            family,
+            internal,
+            netmask: "",
+            mac: "",
+            cidr: null,
+            ...(family === "IPv6" ? { scopeid: 0 } : {})
+        }) as NetworkInterfaceInfo;
+    const loopback = networkInterface("127.0.0.1", "IPv4", true);
+    const behindNat = { lo: [loopback], eth0: [networkInterface("192.168.1.5", "IPv4"), networkInterface("2a01:4f8::1", "IPv6")] };
+    const publicMachine = { lo: [loopback], eth0: [networkInterface("1.2.3.4", "IPv4")] };
+
+    it("asks other peers only when no public IPv4 address is stated or on an interface", () => {
+        expect(publicIpHasToBeAsked({}, behindNat)).toBe(true);
+        expect(publicIpHasToBeAsked({}, publicMachine)).toBe(false);
+        expect(publicIpHasToBeAsked({ appendAnnounce: ["/ip4/1.2.3.4/tcp/4003/ws"] }, behindNat)).toBe(false);
+        expect(publicIpHasToBeAsked({ appendAnnounce: ["/ip4/10.0.0.1/tcp/4003/ws"] }, behindNat)).toBe(true);
+    });
+
+    it("believes an address two bootstrap peers report, and nobody else", () => {
+        const [one, two] = ["QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN", "QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa"];
+        const seenAt = (ip: string, port = 50_123) => multiaddr(`/ip4/${ip}/tcp/${port}`);
+        const vote = createObservedIpVote();
+        for (let i = 0; i < 5; i++) expect(vote({ peerId: `12D3KooWStranger${i}`, observedAddr: seenAt("6.6.6.6") })).toBeUndefined();
+        expect(vote({ peerId: one, observedAddr: seenAt("1.2.3.4") })).toBeUndefined();
+        expect(vote({ peerId: one, observedAddr: seenAt("1.2.3.4", 50_999) })).toBeUndefined(); // the same peer again
+        expect(vote({ peerId: two, observedAddr: seenAt("192.168.1.5") })).toBeUndefined();
+        expect(vote({ peerId: two, observedAddr: undefined })).toBeUndefined();
+        expect(vote({ peerId: two, observedAddr: seenAt("1.2.3.4") })).toBe("1.2.3.4");
     });
 });
 
@@ -119,16 +156,20 @@ describeSkipIfRpc("A Helia host with a WebSocket listener and a certificate", ()
         fs.rmSync(dataPath, { recursive: true, force: true });
     });
 
-    it("gets a secure address for the public IP it is given, announces it soon after, and a reader connects over it", async () => {
+    it("has a secure address for the public IP it is given, announces nothing without it, and a reader connects over it", async () => {
         const host = await makeHost([`/ip4/${publicIp}/tcp/${port}/ws`]);
+        // At once, before anything is announced: it has its certificate from the first run
+        expect(wssAddrsOf(host).length).toBeGreaterThan(0);
         const community = (await createSubWithNoChallenge({}, host)) as LocalCommunity;
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
 
-        await vi.waitFor(() => expect(wssAddrsOf(host).length).toBeGreaterThan(0), { timeout: 30_000 });
         const [wssAddr] = wssAddrsOf(host);
         expect(wssAddr).toContain(`/ip4/${publicIp}/tcp/${port}/tls/sni/1-2-3-4.`);
-        // Not at the next publish cycle, which may be 15 minutes away
+        const firstAnnouncement = router.requests.find((request) => request.method === "PUT")!;
+        expect(JSON.parse(firstAnnouncement.body).Providers[0].Payload.Addrs.some((addr: string) => addr.includes(".libp2p.direct"))).toBe(
+            true
+        );
         const announced = () =>
             router.getProvidersFor(community.ipnsPubsubTopicRoutingCid!).flatMap((provider) => provider.Addrs as string[]);
         await vi.waitFor(() => expect(announced().some((addr) => addr.includes(".libp2p.direct"))).toBe(true), { timeout: 15_000 });
@@ -157,7 +198,6 @@ describeSkipIfRpc("A Helia host with a WebSocket listener and a certificate", ()
             }
         });
         pkcs.push(reader);
-        const { multiaddr } = await import("@multiformats/multiaddr");
         const connection = await clientOf(reader)._helia.libp2p.dial(multiaddr(`/ip4/127.0.0.1/tcp/${port}/tls/ws/p2p/${peerId}`));
         expect(connection.remoteAddr.toString()).toContain("/tls/ws");
 

@@ -7,4 +7,4 @@ export function autoTlsLibp2pOptions(_addresses: unknown): { services: Record<st
     return { services: {} };
 }
 
-export function afterAutoTlsNodeStarted(_args: unknown): void {}
+export async function afterAutoTlsNodeStarted(_args: unknown): Promise<void> {}
