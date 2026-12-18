@@ -59,7 +59,11 @@ describeSkipIfRpc("Full reprovide of the blocks a Helia host owns", () => {
     it("announces every owned block, 100 per request, from the index", async () => {
         expect(hostOf(pkc).storage.datastore.ownedBlocks.count()).toBe(blockCount);
         const result = await reprovideOwnedBlocks({ community });
-        expect(result).toMatchObject({ cids: blockCount, requests: 3, failures: 0 });
+        expect(result).toMatchObject({ cids: blockCount, failures: 0 });
+        const keysPerRequest = router.requests
+            .filter((request) => request.method === "PUT")
+            .map((request) => JSON.parse(request.body).Providers[0].Payload.Keys.length);
+        expect(keysPerRequest.sort((a, b) => b - a)).toEqual([100, 100, 50]);
         expect(router.rejectedProviderPublishCount).toBe(0);
         for (const cid of [cids[0], cids[124], cids[249]]) expect(router.hasProvidersFor(cid.toString())).toBe(true);
     });

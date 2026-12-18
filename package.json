@@ -77,7 +77,6 @@
     "dependencies": {
         "@enhances/with-resolvers": "0.0.5",
         "@helia/bitswap": "4.0.20",
-        "@helia/delegated-routing-v1-http-api-client": "9.0.2",
         "@helia/ipns": "10.2.2",
         "@helia/libp2p": "2.1.5",
         "@helia/unixfs": "8.0.9",
@@ -95,6 +94,7 @@
         "@multiformats/murmur3": "2.2.5",
         "@noble/curves": "2.4.0",
         "@noble/hashes": "2.4.0",
+        "@pkcprotocol/delegated-routing-v1-http-api-client": "9.0.3-pkc.1",
         "@pkcprotocol/http-router-provider": "0.0.1",
         "@pkcprotocol/kubo-rpc-client": "7.1.0-pkc.11",
         "@pkcprotocol/pkc-logger": "0.3.1",

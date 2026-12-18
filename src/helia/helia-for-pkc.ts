@@ -20,7 +20,7 @@ import { createBlockstoreForLibp2pJsClient } from "../runtime/node/blockstore.js
 import { createHeliaHostStorage, readHostIpnsRecord, type HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
 import { TieredBlockstore } from "./tiered-blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
-import { delegatedRoutingV1HttpApiClientContentRouting } from "@helia/delegated-routing-v1-http-api-client";
+import { delegatedRoutingV1HttpApiClientContentRouting } from "@pkcprotocol/delegated-routing-v1-http-api-client";
 import { NotFoundError, type AbortOptions, type Connection } from "@libp2p/interface";
 import { unixfs } from "@helia/unixfs";
 import { fetch as libp2pFetch } from "@libp2p/fetch";
@@ -116,9 +116,13 @@ function deleteLeftoverDelegatedRoutingCache(log: Logger) {
         .catch((e: unknown) => log.trace("Failed to delete leftover delegated-routing cache", DELEGATED_ROUTING_CACHE_NAME, e));
 }
 
+// Options of `libp2p.contentRouting.provide()` on a pkc-js node. Cids provided in the same tick share a request, so one failed
+// request reports the same `error` object once per cid it carried.
+export type ProvideToRoutersOptions = AbortOptions & { onRouterFailure?: (failure: { routerUrl: string; error: unknown }) => void };
+
 // TODO can you verify if we're already content who has a specific and we fetch the CID even though http router says it has no providers, it should be able to load the CID
 function getDelegatedRoutingFields(routers: string[], log: Logger) {
-    // @helia/delegated-routing-v1-http-api-client 8.x: the raw client returned by
+    // @helia/delegated-routing-v1-http-api-client 8.x and our fork of it: the raw client returned by
     // delegatedRoutingV1HttpApiClient() no longer exposes the libp2p contentRouting/peerRouting
     // symbols, so putting it in `services` would silently register zero content routers
     // (libp2p then throws NoContentRoutersError on findProviders). Use the dedicated
@@ -164,6 +168,18 @@ function getDelegatedRoutingFields(routers: string[], log: Logger) {
                 } catch (e) {
                     if (options?.signal?.aborted) return;
                     log.trace("Content router", routerUrl, "errored during findProviders; treating it as returning no providers", e);
+                }
+            };
+
+            // libp2p's provide() settles on the first router that fails, whatever the others answer. A caller that passes
+            // onRouterFailure is told of each router's failure instead, and waits for every router (issue #708).
+            const originalProvide = routing.provide.bind(routing);
+            routing.provide = async (cid: CID, options?: ProvideToRoutersOptions) => {
+                try {
+                    await originalProvide(cid, options);
+                } catch (error) {
+                    if (!options?.onRouterFailure) throw error;
+                    options.onRouterFailure({ routerUrl, error });
                 }
             };
             return routing;

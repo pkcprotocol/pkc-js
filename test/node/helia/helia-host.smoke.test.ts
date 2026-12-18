@@ -10,7 +10,6 @@ import {
 } from "../../../dist/node/test/test-util.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
-import { heliaHostProviderStats } from "../../../dist/node/runtime/node/community/ipfs-backend/helia-backend.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
@@ -87,7 +86,7 @@ describeSkipIfRpc("A community hosted on Helia, no Kubo", () => {
         });
         expect(router.hasProvidersFor(community.pubsubTopicRoutingCid!)).toBe(true);
         expect(router.rejectedProviderPublishCount).toBe(0);
-        expect(heliaHostProviderStats(community).ok).toBeGreaterThan(0);
+        expect(router.acceptedProviderPublishCount).toBeGreaterThan(0);
     });
 
     it("a reader on another libp2p-js node loads the community through the router", async () => {

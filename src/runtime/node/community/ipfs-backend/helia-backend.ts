@@ -10,7 +10,7 @@ import { createIPNSRecord, marshalIPNSRecord, multihashToIPNSRoutingKey, unmarsh
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
-import { HttpRouterProvider } from "@pkcprotocol/http-router-provider";
+import type { ProvideToRoutersOptions } from "../../../../helia/helia-for-pkc.js";
 import { hostIpnsRecordKey } from "../../helia-host/host-storage.js";
 import type { LocalCommunity } from "../local-community.js";
 import { readStoredIpnsSequence } from "../local-community/ipns-publishing.js";
@@ -46,9 +46,8 @@ const textEncoder = new TextEncoder();
 
 type TreeState = { buckets: Record<string, string> };
 
-// Per Helia node, not per community: one announcer, one queue, one reprovide timer
+// Per Helia node, not per community: one queue, one reprovide timer
 type NodeState = {
-    provider: HttpRouterProvider;
     queued: Set<string>;
     flushTimer: ReturnType<typeof setTimeout> | undefined;
     flushing: Promise<void> | undefined;
@@ -69,14 +68,7 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
     const client = libp2pJsClientOf(community);
     let state = nodeStates.get(client);
     if (!state) {
-        const libp2p = client._helia.libp2p;
         state = {
-            provider: new HttpRouterProvider({
-                signer: client._host.storage.privateKey,
-                peerId: libp2p.peerId.toString(),
-                getAddrs: () => libp2p.getMultiaddrs().map(String),
-                routers: community._pkc.httpRoutersOptions ?? []
-            }),
             queued: new Set(),
             flushTimer: undefined,
             flushing: undefined,
@@ -90,14 +82,40 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
     return { client, state };
 }
 
-// Exposed for the benchmarks: how many provider requests this node has sent
-export function heliaHostProviderStats(community: LocalCommunity) {
-    return { ...nodeStateOf(community).state.provider.requestsSent };
-}
-
 // ---- Announcing ----
 
-async function flushProvideQueue(state: NodeState, log: Logger): Promise<void> {
+// Announces the cids through the node's content routers, which sign the records and send up to 100 cids per request.
+// Waits for every router and never throws: a router that fails does not keep the others from being announced to.
+// Returns the failed requests.
+async function announce({
+    client,
+    cids,
+    log
+}: {
+    client: Libp2pJsClient;
+    cids: CID[];
+    log: Logger;
+}): Promise<{ routerUrl?: string; error: unknown }[]> {
+    const failures: { routerUrl?: string; error: unknown }[] = [];
+    // The cids of one request fail with one error object
+    const seen = new Set<unknown>();
+    const onFailure = ({ routerUrl, error }: { routerUrl?: string; error: unknown }) => {
+        if (seen.has(error)) return;
+        seen.add(error);
+        failures.push({ routerUrl, error });
+        log.trace("Failed to announce cids to router", routerUrl, error);
+    };
+    const options: ProvideToRoutersOptions = { onRouterFailure: onFailure };
+    await Promise.all(
+        cids.map((cid) =>
+            // Throws only for a content router the caller added through libp2pOptions.services, which takes no onRouterFailure
+            client._helia.libp2p.contentRouting.provide(cid, options).catch((error: unknown) => onFailure({ error }))
+        )
+    );
+    return failures;
+}
+
+async function flushProvideQueue({ client, state, log }: { client: Libp2pJsClient; state: NodeState; log: Logger }): Promise<void> {
     if (state.flushTimer) clearTimeout(state.flushTimer);
     state.flushTimer = undefined;
     // One flush at a time; cids queued meanwhile go in the next
@@ -106,9 +124,7 @@ async function flushProvideQueue(state: NodeState, log: Logger): Promise<void> {
     const cids = [...state.queued];
     state.queued.clear();
     state.flushing = (async () => {
-        const result = await state.provider.provide(cids);
-        for (const failure of result.failures)
-            log.trace("Failed to announce", cids.length, "cids to router", failure.router, failure.error);
+        await announce({ client, cids: cids.map((cid) => CID.parse(cid)), log });
     })().finally(() => {
         state.flushing = undefined;
     });
@@ -116,13 +132,14 @@ async function flushProvideQueue(state: NodeState, log: Logger): Promise<void> {
 }
 
 async function provide({ community, cids, wait }: { community: LocalCommunity; cids: string[]; wait: boolean }) {
-    const { state } = nodeStateOf(community);
+    const { client, state } = nodeStateOf(community);
     for (const cid of cids) state.queued.add(cid);
-    if (wait || state.queued.size >= PROVIDE_BATCH_SIZE) await flushProvideQueue(state, community._log);
+    if (wait || state.queued.size >= PROVIDE_BATCH_SIZE) await flushProvideQueue({ client, state, log: community._log });
     else if (!state.flushTimer)
-        state.flushTimer = setTimeout(() => void flushProvideQueue(state, community._log), PROVIDE_BATCH_DELAY_MS).unref?.() as
-            | ReturnType<typeof setTimeout>
-            | undefined;
+        state.flushTimer = setTimeout(
+            () => void flushProvideQueue({ client, state, log: community._log }),
+            PROVIDE_BATCH_DELAY_MS
+        ).unref?.() as ReturnType<typeof setTimeout> | undefined;
 }
 
 // Every block the node owns, every 22h like Kubo's reprovider, the first time a minute after start unless the last
@@ -130,29 +147,27 @@ async function provide({ community, cids, wait }: { community: LocalCommunity; c
 // Announces every block the node owns, and remembers when (exported for the benchmarks)
 export async function reprovideOwnedBlocks({ community }: { community: LocalCommunity }) {
     const { client, state } = nodeStateOf(community);
-    return reprovideOwnedBlocksOfNode({ client, state });
+    return reprovideOwnedBlocksOfNode({ client, log: community._log });
 }
 
 // How many owned blocks one step of a full reprovide reads from the index and announces before it yields to the event
 // loop: ten requests of 100 per router, so a publish cycle running meanwhile waits at most one step
 const FULL_REPROVIDE_STEP = 1000;
 
-async function reprovideOwnedBlocksOfNode({ client, state }: { client: Libp2pJsClient & { _host: Libp2pJsClientHost }; state: NodeState }) {
+async function reprovideOwnedBlocksOfNode({ client, log }: { client: Libp2pJsClient & { _host: Libp2pJsClientHost }; log: Logger }) {
     const startedAt = performance.now();
     let cids = 0;
-    let requests = 0;
     let failures = 0;
     // From the index of owned blocks, a page at a time: listing the blockstore itself would read every block back
     for (const page of client._host.storage.datastore.ownedBlocks.pages(FULL_REPROVIDE_STEP)) {
         // Announced by multihash, as Kubo's reprovider does (CIDv1 raw); routers match a cid of any codec to it
-        const result = await state.provider.provide(page.map((multihash) => CID.createV1(raw.code, Digest.decode(multihash)).toString()));
+        const failed = await announce({ client, cids: page.map((multihash) => CID.createV1(raw.code, Digest.decode(multihash))), log });
         cids += page.length;
-        requests += result.requests;
-        failures += result.failures.length;
+        failures += failed.length;
         await new Promise((resolve) => setImmediate(resolve));
     }
     client._host.storage.datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
-    return { cids, requests, failures, ms: Math.round(performance.now() - startedAt) };
+    return { cids, failures, ms: Math.round(performance.now() - startedAt) };
 }
 
 // When the next full reprovide is due. A node that never did one counts from its first start: every block was announced
@@ -178,7 +193,7 @@ function scheduleFullReprovide({
     const dueInMs = fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
     state.reprovideTimer = setTimeout(async () => {
         try {
-            const result = await reprovideOwnedBlocksOfNode({ client, state });
+            const result = await reprovideOwnedBlocksOfNode({ client, log });
             log(`Reprovided ${result.cids} owned blocks to the routers in ${result.ms} ms, ${result.failures} requests failed`);
         } catch (e) {
             log.error("Failed to reprovide the owned blocks", e);
