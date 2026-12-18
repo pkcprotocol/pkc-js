@@ -26,10 +26,28 @@ console.log(`test server pkc wss listening on port ${port}`)
 | server | `http.Server` or `https.Server` | | An existing HTTP(S) server to attach to, in place of `port` |
 | pkcOptions | `PKCOptions` | | Options of the `PKC` instance the server creates |
 | authKey | `string` | `undefined` | Connections that do not come from localhost are rejected unless the request path is `/<authKey>`, e.g. `ws://host:port/<authKey>`. A connection through a proxy (one that sends `X-Forwarded-For`) does not count as localhost |
+| requireAuthKey | `boolean` | `false` | Ask every connection for `authKey`, also the ones from localhost. Needs `authKey`. See [Who can connect](#who-can-connect) |
 | startStartedCommunitiesOnStartup | `boolean` | `true` | Start the communities that were running when the server last stopped |
 | autoStartConcurrency | `number` | `5` | How many of those communities are started in parallel. `0` or `1` starts them one at a time |
 | allowPrivateKeyExport | `boolean` | `true` | When `false`, `exportCommunity` with `includePrivateKey: true` is rejected with `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` |
 | exportFileMaxAgeMs | `number` | `86400000` (24 hours) | On startup, export files older than this are deleted. `0` disables the deletion. See [EXPORT_COMMUNITY_SPEC.md](EXPORT_COMMUNITY_SPEC.md) |
+
+## Who can connect
+
+Like Kubo's RPC API, the server trusts its own machine by default and lets the operator ask for more:
+
+- A connection from localhost needs no auth key, unless it comes from a web page that is not itself on localhost.
+- Any other connection needs `authKey`.
+- With `requireAuthKey: true` every connection needs `authKey`, like Kubo's `API.Authorizations`.
+
+A client that connects without the key gets full control of the server's communities. That includes their private keys, unless `allowPrivateKeyExport` is `false`.
+
+Turn `requireAuthKey` on when:
+
+- **A reverse proxy or tunnel on the same machine forwards to the server.** Its connections come from localhost, so remote clients would not need the key. The server only notices a proxy that adds `X-Forwarded-For`, which SSH tunnels and TCP forwarders cannot do.
+- **The machine runs containers with host networking, or has OS users, that you do not trust.** Make sure they cannot read the key where you store it.
+
+It does not protect against a program running as the same OS user as the server, which can read the community databases directly. Downloads from `/exports/<exportId>` do not ask for the key in either mode: the random `exportId` is what protects them.
 
 ## Name resolution
 

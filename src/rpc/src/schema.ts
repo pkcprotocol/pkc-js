@@ -19,6 +19,9 @@ export const CreatePKCWsServerOptionsSchema = z
     .object({
         pkcOptions: z.custom<InputPKCOptions>().optional(), // no need to validate here, will be validated with await PKC()
         authKey: z.string().optional(),
+        // Ask every connection for the auth key, also the ones from this machine. Off by default, like Kubo's
+        // API.Authorizations (issue #684)
+        requireAuthKey: z.boolean().optional(),
         startStartedCommunitiesOnStartup: z.boolean().optional(),
         // Controls how many communities are auto-started in parallel on boot.
         // 0 or 1 disables parallelism (sequential start). Default: 5
@@ -34,7 +37,11 @@ export const CreatePKCWsServerOptionsSchema = z
         exportFileMaxAgeMs: z.number().int().nonnegative().optional()
     })
     .merge(WsServerClassOptions)
-    .loose();
+    .loose()
+    .refine((options) => !options.requireAuthKey || Boolean(options.authKey), {
+        message: "requireAuthKey needs a non-empty authKey",
+        path: ["authKey"]
+    });
 
 // rpc WS
 

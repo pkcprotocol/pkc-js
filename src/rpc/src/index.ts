@@ -213,6 +213,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     } = {};
     private _setSettingsQueue: Promise<void> = Promise.resolve();
     authKey: string | undefined;
+    private _requireAuthKey: boolean;
     private _trackedCommunityListeners = new WeakMap<LocalCommunity, Map<keyof CommunityEvents, Set<(...args: any[]) => void>>>();
     private _getIpFromConnectionRequest = (req: IncomingMessage) => <string>req.socket.remoteAddress; // we set it up here so we can mock it in tests
 
@@ -257,6 +258,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         server,
         pkc,
         authKey,
+        requireAuthKey,
         startStartedCommunitiesOnStartup,
         autoStartConcurrency,
         allowPrivateKeyExport,
@@ -265,6 +267,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         super();
         this._log = pkc.logger.child({ namespace: "pkc-js-rpc:pkc-ws-server" });
         this.authKey = authKey;
+        this._requireAuthKey = requireAuthKey ?? false;
         this._autoStartOnBoot = startStartedCommunitiesOnStartup ?? true;
         // Clamp to at least 1 since pLimit(0) throws. 0 or 1 means sequential (no parallelism)
         this._autoStartConcurrency = Math.max(1, autoStartConcurrency ?? 5);
@@ -313,6 +316,12 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
                 // the request path is the auth key, e.g. localhost:9138/some-random-auth-key (not secure on http)
                 const hasAuth = this.authKey && `/${this.authKey}` === req.url;
+
+                if (this._requireAuthKey && !hasAuth) {
+                    this._log("Rejecting RPC connection request from", requestOriginatorIp, "because requireAuthKey is on");
+                    callback(false, 403, "You need to set the auth key to connect");
+                    return;
+                }
 
                 // if isn't localhost and doesn't have auth, block access
                 if (!isLocalhost && !hasAuth) {
@@ -2631,6 +2640,7 @@ const createPKCWsServer = async (options: CreatePKCWsServerOptions) => {
         port: parsedOptions.port,
         server: parsedOptions.server,
         authKey: parsedOptions.authKey,
+        requireAuthKey: parsedOptions.requireAuthKey,
         startStartedCommunitiesOnStartup: parsedOptions.startStartedCommunitiesOnStartup,
         autoStartConcurrency: parsedOptions.autoStartConcurrency,
         allowPrivateKeyExport: parsedOptions.allowPrivateKeyExport,
