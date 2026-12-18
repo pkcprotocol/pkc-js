@@ -462,6 +462,19 @@ describe("export records", () => {
             expect(community.exports[0].error?.code).to.equal("ERR_EXPORT_CANCELLED");
         });
 
+        itSkipIfRpc("cancelExport ends an export that another pkc of the server's process started", async () => {
+            const { serverPKC, newClient } = await rpc();
+            const other = await embedded(serverPKC.dataPath);
+            const onOther = (await other.createCommunity()) as LocalCommunity;
+            padDb(other, onOther.address, PADDING_MB);
+            const { exportId } = await startExport(onOther);
+            const client = await newClient();
+            const community = (await client.createCommunity({ address: onOther.address })) as RpcLocalCommunity;
+            expect(community.exports.map((r) => r.exportId)).to.deep.equal([exportId]);
+            await client._pkcRpcClient!.cancelExport({ exportId });
+            expect(onOther.exports[0].error?.code).to.equal("ERR_EXPORT_CANCELLED");
+        });
+
         for (const state of ["started", "stopped"] as const)
             itSkipIfRpc(`deleting a ${state} community ends its exports and says why`, async () => {
                 const { serverPKC, newClient } = await rpc();

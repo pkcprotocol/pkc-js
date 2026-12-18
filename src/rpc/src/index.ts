@@ -2390,7 +2390,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
     async cancelExport(params: any, connectionId: string): Promise<RpcSuccessResult> {
         const { exportId } = parseRpcCancelExportParam(params[0]);
-        const cancel = this.pkc._runningExports.get(exportId);
+        // Through the shared exports, as exportsSubscribe lists them: another pkc of this process may have started it
+        const exportsState = this.pkc.dataPath ? LocalCommunity._findStateOfExport({ dataPath: this.pkc.dataPath, exportId }) : undefined;
+        const cancel = exportsState?.running.get(exportId);
         await cancel?.({ code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled" });
         // Idempotent: unknown exportId returns success without action (per spec).
         return { success: true };
