@@ -447,6 +447,10 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
         if (signal?.aborted) throw new BackupAbortError();
 
         await fsPromises.rename(partialPath, destPath);
+        if (signal?.aborted) {
+            await fsPromises.unlink(destPath);
+            throw new BackupAbortError();
+        }
 
         return { size, sha256 };
     } catch (err) {

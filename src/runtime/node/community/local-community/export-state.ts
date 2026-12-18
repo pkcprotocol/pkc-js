@@ -2,6 +2,7 @@ import path from "node:path";
 import os from "node:os";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { v4 as uuidV4 } from "uuid";
 import Database from "better-sqlite3";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { STORAGE_KEYS } from "../../../../constants.js";
@@ -175,7 +176,9 @@ export class CommunityExportsState {
     private _store() {
         if (this._toStore.size === 0 && this._toRemove.size === 0) return;
         // The DB is being copied to its new filename, and a write to the old file could miss the copy
-        if (this._move || this._deletion === "deleted") return;
+        if (this._deletion === "deleted") return;
+        statesWithUnstoredRecords.add(this);
+        if (this._move) return;
         try {
             const db = new Database(this.dbPath, { fileMustExist: true });
             try {
@@ -190,6 +193,7 @@ export class CommunityExportsState {
             }
             this._toStore.clear();
             this._toRemove.clear();
+            statesWithUnstoredRecords.delete(this);
         } catch (e) {
             this._log.error("exports: Failed to store the exports of community", this._address, "they are stored with the next change", e);
         }
@@ -223,6 +227,7 @@ export class CommunityExportsState {
         while (this._move) await this._move;
         let resolveMove!: () => void;
         this._move = new Promise<void>((resolve) => (resolveMove = resolve));
+        const finishedBefore = new Set(this._records.filter(isFinishedExport).map((record) => record.exportId));
         if (os.type() === "Windows_NT") await this._copy;
         return {
             end: (address) => {
@@ -230,22 +235,24 @@ export class CommunityExportsState {
                 const renamed = address !== this._address;
                 this._address = address;
                 resolveMove();
+                const tookNewName = renamed && this._renameRecordsExcept(finishedBefore);
                 this._store();
-                if (renamed) this._renameRunningExports();
+                if (tookNewName) this._emit();
             }
         };
     }
 
-    // The export goes on under the community's new name, and whoever follows it is told
-    private _renameRunningExports() {
+    // The exports that had not finished when the rename began go on under the community's new name. Returns whether
+    // there were any
+    private _renameRecordsExcept(finishedBefore: Set<string>): boolean {
         let changed = false;
         this._records = this._records.map((record) => {
-            if (isFinishedExport(record)) return record;
+            if (finishedBefore.has(record.exportId)) return record;
             changed = true;
             const { name: _oldName, ...rest } = record;
             return isStringDomain(this._address) ? { ...rest, name: this._address } : rest;
         });
-        if (changed) this._emit();
+        return changed;
     }
 
     // No export can be added from here on, see exportCommunityEmbedded
@@ -254,7 +261,12 @@ export class CommunityExportsState {
         return {
             end: ({ deleted }) => {
                 this._deletion = deleted ? "deleted" : "none";
-                if (deleted && liveStates.get(this.key)?.deref() === this) liveStates.delete(this.key);
+                if (!deleted) return;
+                statesWithUnstoredRecords.delete(this); // there is no DB to store them in any more
+                // A community made later with the same key has exports of its own. The backups of this one can still be
+                // downloaded, so it stays findable by its exports
+                if (liveStates.get(this.key)?.deref() === this) liveStates.delete(this.key);
+                track(this, `${this.key} deleted ${uuidV4()}`);
             }
         };
     }
@@ -263,9 +275,16 @@ export class CommunityExportsState {
 // Weak, so a state lives as long as something uses it: an instance of the community, a running export or an RPC
 // subscription. Nothing is lost with one that is collected, since the next use loads the stored records again
 const liveStates = new Map<string, WeakRef<CommunityExportsState>>();
+// Except one whose last write failed: it is held until a later one succeeds, or its records would be gone with it
+const statesWithUnstoredRecords = new Set<CommunityExportsState>();
 const collectedStates = new FinalizationRegistry<string>((key) => {
     if (liveStates.has(key) && !liveStates.get(key)!.deref()) liveStates.delete(key);
 });
+
+function track(state: CommunityExportsState, key: string) {
+    liveStates.set(key, new WeakRef(state));
+    collectedStates.register(state, key);
+}
 
 type CommunityOfExports = { dataPath: string; publicKey: string; address: string; log: Logger };
 
@@ -281,8 +300,7 @@ export function getCommunityExportsState(community: CommunityOfExports & { store
     const isNew = !state;
     if (!state) {
         state = new CommunityExportsState({ dataPath, key, address, log });
-        liveStates.set(key, new WeakRef(state));
-        collectedStates.register(state, key);
+        track(state, key);
     }
     if (stored) state.load({ stored, address });
     else if (isNew) state.loadFromDb();

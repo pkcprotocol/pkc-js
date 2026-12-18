@@ -5,10 +5,6 @@
             "status": "documented",
             "reason": "its catch emits an error; stops the process only when nothing listens (load-failure.test.ts)"
         },
-        "src/runtime/node/community/local-community/export.ts::runExportTask::void promise#1": {
-            "status": "unreviewed",
-            "reason": "only a throwing exportschange listener could reject it; not reproduced"
-        },
         "src/community/rpc-remote-community.ts::_initMirroringUpdatingCommunity::async property handler#1": {
             "status": "unreproduced",
             "reason": "mirror listener awaiting stop(); real trigger unproven (comment-mirror-listeners.test.ts shows the construct)"

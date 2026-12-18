@@ -2282,7 +2282,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     // community.export() — see src/rpc/EXPORT_COMMUNITY_SPEC.md
     // Any instance of the community will do, since its instances share their exports. The started one saves a load from
     // the database
-    private async _getLocalCommunityForExport(parsedArgs: { name?: string; publicKey?: string }): Promise<LocalCommunity> {
+    // `use` runs in the same turn as the check of the pkc, so setSettings can't replace the pkc in between
+    private async _withLocalCommunityForExport<Result>(
+        parsedArgs: { name?: string; publicKey?: string },
+        use: (community: LocalCommunity) => Result
+    ): Promise<Awaited<Result>> {
         while (true) {
             const pkc = await this._getPKCInstance();
             const address = this._findCommunityAddress(parsedArgs);
@@ -2292,8 +2296,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // setSettings replaced the pkc meanwhile and has cancelled the exports of this one
             if (pkc !== this.pkc) continue;
             if (!(community instanceof LocalCommunity)) throw new PKCError("ERR_COMMUNITY_NOT_LOCAL", { address });
-            return community;
+            return await use(community);
         }
+    }
+
+    // The exports of a community include those its owner made in this process without RPC. allowPrivateKeyExport: false
+    // promises that no client gets the key, so one that holds it is neither listed nor served
+    private _isExportHiddenFromClients(record: CommunityExportRecord): boolean {
+        return record.includePrivateKey && !this._allowPrivateKeyExport;
     }
 
     // Server-side records carry `file://` URLs (the embedded path). Over the wire we emit a
@@ -2307,8 +2317,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const parsedArgs = parseRpcExportCommunityParam(params[0]);
         if (parsedArgs.includePrivateKey === true && !this._allowPrivateKeyExport)
             throw new PKCError("ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED", {});
-        const community = await this._getLocalCommunityForExport(parsedArgs);
-        return community.export({ includePrivateKey: parsedArgs.includePrivateKey });
+        return this._withLocalCommunityForExport(parsedArgs, (community) =>
+            community.export({ includePrivateKey: parsedArgs.includePrivateKey })
+        );
     }
 
     async exportCommunityModLogs(params: any): Promise<RpcExportCommunityModLogsResult> {
@@ -2346,7 +2357,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const subscriptionId = generateSubscriptionId();
         // Only the shared exports are kept, not the instance they were reached through. They are the community's whatever
         // happens to its instances: it can be started, stopped, renamed or moved to another pkc by setSettings
-        const exportsState = (await this._getLocalCommunityForExport(parsedArgs))._getExportsState();
+        const exportsState = await this._withLocalCommunityForExport(parsedArgs, (community) => community._getExportsState());
         if (!exportsState) throw new PKCError("ERR_COMMUNITY_NOT_LOCAL", { name: parsedArgs.name, publicKey: parsedArgs.publicKey });
 
         const sendEvent = (event: string, result: any) =>
@@ -2359,7 +2370,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             });
 
         const sendRecords = (records: CommunityExportRecord[]) =>
-            sendEvent("exportschange", { records: records.map((r) => this._toWireExportRecord(r)) });
+            sendEvent("exportschange", {
+                records: records.filter((r) => !this._isExportHiddenFromClients(r)).map((r) => this._toWireExportRecord(r))
+            });
 
         const connectionCleanups = this.subscriptionCleanups[connectionId];
         if (connectionCleanups) {
@@ -2449,7 +2462,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         // exact `<id>.sqlite` route, so a partial is never served.)
         let candidatePath: string | undefined;
         if (record) {
-            if (record.progress === 1 && record.url)
+            if (record.progress === 1 && record.url && !this._isExportHiddenFromClients(record))
                 try {
                     const parsed = new URL(record.url);
                     if (parsed.protocol === "file:") candidatePath = fileURLToPath(parsed);
@@ -2498,6 +2511,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // Cleanup only on fully streamed + flushed responses. Client aborts and stream
             // errors leave the record + file intact so the consumer can retry.
             if (streamErrored || !streamEnded || !res.writableEnded) return;
+            // A backup the owner made at a path of their own choosing is theirs to remove
+            if (path.dirname(path.resolve(filePath)) !== path.resolve(this.pkc.dataPath!, "exports")) return;
             if (exportsState) {
                 // Loaded community: prune the record and delete the file together.
                 exportsState.remove(exportId).catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export", exportId, e));

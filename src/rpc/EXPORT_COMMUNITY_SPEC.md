@@ -114,7 +114,7 @@ There is no public `cancelExport(exportId)` method; the RPC client uses a wire-l
 ### Identifiers and URLs
 
 - `exportId` (UUIDv4) is the canonical identifier returned to the caller and used in URLs, filenames, log lines, and `_runningExports` map keys.
-- On-disk filename: `<exportId>.sqlite` under `<pkcDataPath>/exports/`. Caller-supplied `exportPath` (embedded only) overrides this; the embedded path validates that `exportPath` does not resolve to the live community DB and rejects with `ERR_EXPORT_PATH_TARGETS_LIVE_DB` if it does.
+- On-disk filename: `<exportId>.sqlite` under `<pkcDataPath>/exports/`. Caller-supplied `exportPath` (embedded only) overrides this; the embedded path validates that `exportPath` is not in the directory of the live community DBs and rejects with `ERR_EXPORT_PATH_TARGETS_LIVE_DB` if it does.
 - Embedded mode (shipped) emits an absolute `file://` URL directly.
 - RPC download URL path: `/exports/<exportId>`. The wire-format `record.url` is a **relative URL** (`/exports/<exportId>`); the RPC client absolutizes via `new URL(wireUrl, rpcHttpOrigin).href` before exposing to the consumer, where `rpcHttpOrigin` is the WebSocket URL with `ws[s]://` swapped to `http[s]://` and any `authKey` path stripped.
 - Consumer code branches on `new URL(record.url).protocol === "file:"` and uses `fileURLToPath()` for `fs.*` calls; otherwise `fetch()` against the HTTP endpoint.
@@ -229,6 +229,7 @@ The signer lives inside the `internalCommunity` KeyV record. With the backup DB 
 - Attached to the **same port as the WebSocket RPC**, via the `server` option already accepted by `RpcWebsocketsServer`. Construct a plain `http.Server`, register a `request` listener for `GET /exports/<exportId>`, then pass the server to `RpcWebsocketsServer` so the `upgrade` event routes WS traffic correctly.
 - Returns `200` with `Content-Length` and `Content-Type: application/vnd.sqlite3`, streams file.
 - After streaming completes successfully, server deletes the file, removes the record from `community.exports`, and fires `exportschange`.
+- A backup made in the server's process at a custom `exportPath` is served, but its file and record are left alone: they are the owner's to remove.
 - Unknown `exportId`: `404`.
 - Any method other than `GET`: `405` with `Allow: GET`.
 - A file whose community is not loaded on the server (for example after a restart) is served straight from `<pkcDataPath>/exports/<exportId>.sqlite`. After that download only the file is deleted: no `exportschange` fires, and the record is pruned the next time the community is loaded.
@@ -242,6 +243,7 @@ The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it doubles as t
 
 - Config flag on the RPC server options: `allowPrivateKeyExport` (default `true` — matches private-RPC scope).
 - Server rejects any `includePrivateKey: true` request with `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` when `allowPrivateKeyExport` is `false`. The error message tells the operator to restart the RPC server with `allowPrivateKeyExport=true` to allow it.
+- With `allowPrivateKeyExport: false`, an export that holds the private key and was made in the server's process without RPC is neither listed by `exportsSubscribe` nor served over HTTP.
 - Embedded pkc-js (no RPC server) always honors `includePrivateKey`.
 
 ### Recommended settings per deployment
@@ -269,7 +271,7 @@ Raw sqlite file (no wrapping).
 
 Sync errors (thrown from `community.export()`):
 - `ERR_COMMUNITY_NOT_LOCAL` — community doesn't correspond to a LocalCommunity on this daemon (shipped).
-- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` resolves to the live community DB; refusing to overwrite it (shipped).
+- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` is in `<pkcDataPath>/communities/`, where every file is the live DB of the community of that name (shipped).
 - `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` — server refused an `includePrivateKey: true` request because `allowPrivateKeyExport` is `false`; the message instructs the operator to restart with `allowPrivateKeyExport=true` (shipped).
 - `ERR_EXPORT_PATH_NOT_SUPPORTED_OVER_RPC` — caller used an RPC client and passed `exportPath` (shipped).
 - `ERR_COMMUNITY_NOT_FOUND` — over RPC, neither `name` nor `publicKey` matches a community on the server (shipped).

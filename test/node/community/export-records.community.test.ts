@@ -1,7 +1,7 @@
 // The exports of a community are shared by all of its instances and stored once they are finished, whichever instance
 // ran them and whatever happens to the community meanwhile (#668, #632, #622). Every test runs its own PKC or its own
 // in-process RPC server, so it does not depend on the shared test server.
-import { afterEach, describe, expect } from "vitest";
+import { afterEach, describe, expect, vi } from "vitest";
 import path from "node:path";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -62,9 +62,9 @@ async function embedded(dataPath = uniqueTmpDataPath("export-records")) {
     cleanups.push(async () => pkc.destroyed || pkc.destroy());
     return pkc;
 }
-async function rpc(dataPath = uniqueTmpDataPath("export-records-rpc")) {
+async function rpc(dataPath = uniqueTmpDataPath("export-records-rpc"), allowPrivateKeyExport?: boolean) {
     const serverPKC = await mockRpcServerPKC({ dataPath });
-    const { rpcServer, rpcUrl } = await createInProcessRpcServer({ serverPKC, authKey: "export-records" });
+    const { rpcServer, rpcUrl } = await createInProcessRpcServer({ serverPKC, authKey: "export-records", allowPrivateKeyExport });
     cleanups.push(() => rpcServer.destroy());
     const newClient = async () => {
         const client = await mockPKC({ pkcRpcClientsOptions: [rpcUrl], dataPath: undefined });
@@ -311,6 +311,57 @@ describe("export records", () => {
             expect(storedExports(pkc, community.address).map((r) => r.exportId)).to.deep.equal([exportId]);
         });
 
+        itSkipIfRpc("an export that finishes while a rename moves the database takes the new name", async () => {
+            const pkc = await embedded();
+            const community = (await pkc.createCommunity()) as LocalCommunity;
+            const before = await exportAndWait(community);
+            const state = community._getExportsState()!;
+            const exportId = randomUUID();
+            state.add({ exportId, publicKey: community.publicKey!, includePrivateKey: false, progress: 0 });
+            const move = await state.beginMove();
+            state.update(exportId, { error: { code: "ERR_EXPORT_BACKUP_FAILED", message: "test" } });
+            const file = path.join(pkc.dataPath!, "communities", community.address);
+            await fsPromises.copyFile(file, path.join(path.dirname(file), "new-name.bso"));
+            move.end("new-name.bso");
+            expect(storedExports(pkc, "new-name.bso").map((r) => [r.exportId, r.name])).to.deep.equal([
+                [before.exportId, undefined],
+                [exportId, "new-name.bso"]
+            ]);
+        });
+
+        itSkipIfRpc("exportPath can't be a file among the live databases, whose community it would overwrite", async () => {
+            const pkc = await embedded();
+            const community = (await pkc.createCommunity()) as LocalCommunity;
+            const other = (await pkc.createCommunity()) as LocalCommunity;
+            // its own DB, another community's, and the one it has after a rename
+            for (const name of [community.address, other.address, "future-name.bso"])
+                await expect(community.export({ exportPath: path.join(pkc.dataPath!, "communities", name) }), name).rejects.toMatchObject({
+                    code: "ERR_EXPORT_PATH_TARGETS_LIVE_DB"
+                });
+            expect(community.exports).to.deep.equal([]);
+        });
+
+        itSkipIfRpc("an export cancelled during the last step of its backup leaves no file", async () => {
+            const pkc = await embedded();
+            const community = (await pkc.createCommunity()) as LocalCommunity;
+            const abort = new AbortController();
+            const destPath = path.join(pkc.dataPath!, "exports", "cancelled-last.sqlite");
+            const rename = fsPromises.rename;
+            const spy = vi.spyOn(fsPromises, "rename").mockImplementation(async (from, to) => {
+                await rename(from, to);
+                if (to === destPath) abort.abort();
+            });
+            try {
+                const { exportId } = await community.export({ exportPath: destPath, signal: abort.signal });
+                await pollUntil(() => isDone(community.exports, exportId), "export over");
+            } finally {
+                spy.mockRestore();
+            }
+            expect(abort.signal.aborted).to.equal(true);
+            expect(community.exports[0].error?.code).to.equal("ERR_EXPORT_CANCELLED");
+            expect(existsSync(destPath)).to.equal(false);
+        });
+
         itSkipIfRpc("a record that could not be stored is stored with the next one", async () => {
             const pkc = await embedded();
             const community = (await pkc.createCommunity()) as LocalCommunity;
@@ -488,6 +539,46 @@ describe("export records", () => {
             const reopened = (await (await second.newClient()).createCommunity({ address })) as RpcLocalCommunity;
             expect(reopened.exports).to.deep.equal([]);
             expect(storedExports(second.serverPKC, address)).to.deep.equal([]);
+        });
+
+        itSkipIfRpc("a server that does not give out private keys hides the backups that hold one", async () => {
+            const { serverPKC, rpcUrl, newClient } = await rpc(undefined, false);
+            const onServer = (await serverPKC.createCommunity()) as LocalCommunity;
+            const { exportId: withKey } = await onServer.export({ includePrivateKey: true });
+            await pollUntil(() => isDone(onServer.exports, withKey), "export done");
+            const { exportId: withoutKey } = await exportAndWait(onServer);
+            const client = (await (await newClient()).createCommunity({ address: onServer.address })) as RpcLocalCommunity;
+            expect(client.exports.map((r) => r.exportId)).to.deep.equal([withoutKey]);
+            const response = await fetch(`http://${new URL(rpcUrl).host}/exports/${withKey}`);
+            await response.body?.cancel();
+            expect(response.status).to.equal(404);
+        });
+
+        itSkipIfRpc("a download leaves a backup the owner made at a path of their own", async () => {
+            const { serverPKC, newClient } = await rpc();
+            const onServer = (await serverPKC.createCommunity()) as LocalCommunity;
+            const exportPath = path.join(serverPKC.dataPath!, "my-backups", "mine.sqlite");
+            const { exportId } = await onServer.export({ exportPath });
+            await pollUntil(() => isDone(onServer.exports, exportId), "export done");
+            const client = (await (await newClient()).createCommunity({ address: onServer.address })) as RpcLocalCommunity;
+            const response = await fetch(client.exports[0].url!);
+            expect((await response.arrayBuffer()).byteLength).to.equal(client.exports[0].size);
+            await new Promise((resolve) => setTimeout(resolve, 300)); // the server cleans up after the response is closed
+            expect(existsSync(exportPath)).to.equal(true);
+            expect(onServer.exports.length).to.equal(1);
+        });
+
+        itSkipIfRpc("a download of a deleted community's backup removes its record from who still follows it", async () => {
+            const { newClient } = await rpc();
+            const community = (await (await newClient()).createCommunity()) as RpcLocalCommunity;
+            community.on("exportschange", () => {});
+            const { url } = await exportAndWait(community);
+            const owner = (await (await newClient()).createCommunity({ address: community.address })) as RpcLocalCommunity;
+            await owner.delete();
+            const response = await fetch(url!);
+            expect(response.status).to.equal(200);
+            await response.arrayBuffer();
+            await pollUntil(() => community.exports.length === 0, "the record is removed");
         });
 
         itSkipIfRpc("a finished export is listed after the server was restarted", async () => {

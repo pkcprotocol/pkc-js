@@ -3,7 +3,9 @@ import { pathToFileURL } from "node:url";
 import { v4 as uuidV4 } from "uuid";
 import { PKCError } from "../../../../pkc-error.js";
 import { backupCommunityDb } from "../../util.js";
+import { guardDetached } from "../../../../detached-guard.js";
 import { communityIdentityPublicKey } from "./identity.js";
+import { normalizeRegistryDataPath } from "./registry.js";
 import { EXPORTS_KEY, getCommunityExportsState } from "./export-state.js";
 import type { CommunityExportsState, ExportEndReason } from "./export-state.js";
 import type { LocalCommunity } from "../local-community.js";
@@ -28,6 +30,11 @@ export function exportsStateOf(
     return community._exportsState;
 }
 
+function isInCommunitiesDirectory({ filePath, dataPath }: { filePath: string; dataPath: string }): boolean {
+    const communitiesDirectory = normalizeRegistryDataPath(path.join(dataPath, "communities"))!;
+    return normalizeRegistryDataPath(path.dirname(path.resolve(filePath))) === communitiesDirectory;
+}
+
 export async function exportCommunityEmbedded(
     community: LocalCommunity,
     options: ExportCommunityUserOptions = {}
@@ -47,7 +54,9 @@ export async function exportCommunityEmbedded(
     const exportId = uuidV4();
     const destPath = options.exportPath ? path.resolve(options.exportPath) : path.join(pkc.dataPath, "exports", `${exportId}.sqlite`);
     const includePrivateKey = options.includePrivateKey === true;
-    if (path.resolve(destPath) === path.resolve(state.dbPath))
+    // Any path in the directory of the live databases, not only this community's: a file there is the database of the
+    // community of that name, which may be another one, or this one after a rename that happens while the export waits
+    if (isInCommunitiesDirectory({ filePath: destPath, dataPath: pkc.dataPath }))
         throw new PKCError("ERR_EXPORT_PATH_TARGETS_LIVE_DB", { communityAddress: community.address, exportPath: destPath });
 
     const controller = new AbortController();
@@ -71,7 +80,12 @@ export async function exportCommunityEmbedded(
         if (!hasStarted) finish({ error: endReason });
         await done;
     };
-    const onUserAbort = () => void cancel({ code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled" });
+    const onUserAbort = guardDetached({
+        entryPoint: "export.userSignalAbort",
+        handler: () => cancel({ code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled" }),
+        onFailure: () => undefined, // logged by the guard, and the export still ends by itself
+        log
+    });
 
     const run = async () => {
         if (!state.running.has(exportId)) return; // cancelled while it waited
