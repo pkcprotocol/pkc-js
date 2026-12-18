@@ -1003,6 +1003,10 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         this.emit("error", error);
     }
 
+    /**
+     * Start receiving updates of this community, until `stop()`. Always await it, and await a `stop()` of the same community
+     * before calling it again.
+     */
     async update() {
         if (this.state !== "stopped") return; // No need to do anything if community is already updating
 
@@ -1069,6 +1073,9 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         this._updatingCommunityInstanceWithListeners = undefined;
     }
 
+    /**
+     * Stop the updates started by `update()`. Always await it before calling `update()` again on the same community.
+     */
     async stop() {
         if (this.state === "stopped") return; // no-op if already stopped, mirrors update()'s idempotency
         if (this.state !== "updating") throw new PKCError("ERR_CALLED_COMMUNITY_STOP_WITHOUT_UPDATE", { address: this.address });

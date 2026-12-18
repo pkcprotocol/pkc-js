@@ -1104,6 +1104,7 @@ export class Comment
                 "will clean up the subscription",
                 err
             );
+            untrackUpdatingComment(this._pkc, this); // before "stopped" is announced, as in stop()
             this._changeCommentStateEmitEventEmitStateChangeEvent({
                 newUpdatingState: "failed",
                 newState: "stopped",
@@ -1352,6 +1353,10 @@ export class Comment
         }
     }
 
+    /**
+     * Start receiving updates of this comment, until `stop()`. Always await it, and await a `stop()` of the same comment
+     * before calling it again.
+     */
     async update() {
         const log = this._log;
         if (this.state === "updating") return; // Do nothing if it's already updating
@@ -1395,6 +1400,9 @@ export class Comment
     private async _stopUpdateLoop() {
         const log = this._log;
         if (!this.cid) return;
+        // Before any await below: an update() of another comment of this cid must not attach to an instance that is shutting
+        // down, it would never receive an update (issue #595)
+        untrackUpdatingComment(this._pkc, this);
         this._commentIpfsloadingOperation?.stop();
         this._clientsManager._cancelTransientFetchRetry();
         if (this._updateRpcSubscriptionId) {
@@ -1409,20 +1417,8 @@ export class Comment
                 log.error("_stopUpdateLoop: Failed to unsubscribe from commentUpdate", e);
             }
             this._setRpcClientState("stopped");
-            untrackUpdatingComment(this._pkc, this);
         }
 
-        // what if it didn't have enough time to set up _communityForUpdating and _postForUpdating? These are defined after loading CommentIpfs
-
-        if (
-            !this._postForUpdating &&
-            !this._communityForUpdating &&
-            !this._updatingCommentInstance &&
-            findUpdatingComment(this._pkc, { cid: this.cid }) === this
-        ) {
-            // comment.stop got called before updating community or post instance was created
-            untrackUpdatingComment(this._pkc, this);
-        }
         // clean up _communityForUpdating subscriptions
         if (this._communityForUpdating) {
             // this post instance is pkc._updatingComments[cid] and it's updating
@@ -1431,7 +1427,6 @@ export class Comment
             const communityForUpdating = this._communityForUpdating;
             this._communityForUpdating = undefined;
             await this._clientsManager.cleanUpUpdatingCommunityInstance(communityForUpdating);
-            untrackUpdatingComment(this._pkc, this);
             this._invalidCommentUpdateMfsPaths.clear();
         }
 
@@ -1442,7 +1437,6 @@ export class Comment
             const postForUpdating = this._postForUpdating;
             this._postForUpdating = undefined;
             await this._clientsManager.cleanUpUpdatingPostInstance(postForUpdating);
-            untrackUpdatingComment(this._pkc, this);
         }
 
         if (this._updatingCommentInstance) {
@@ -1480,7 +1474,13 @@ export class Comment
         this._clearStopAbortController();
     }
 
+    /**
+     * Stop the updates started by `update()`, or the publishing started by `publish()`. Always await it before calling
+     * `update()` again on the same comment: an `update()` made while `stop()` is still running can be ignored or undone by it.
+     */
     override async stop() {
+        // Before "stopped" is announced and before any await, see _stopUpdateLoop() (issue #595)
+        untrackUpdatingComment(this._pkc, this);
         const updateAttempt = ++this._updateAttempt; // an update() start-up still awaiting sees it is stale and leaves this comment alone
         this._abortStopOperations(
             `Aborting comment operations for ${this.cid || this.author?.address || "comment"} because comment.stop() was called`
