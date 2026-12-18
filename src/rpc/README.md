@@ -27,7 +27,7 @@ console.log(`test server pkc wss listening on port ${port}`)
 | server | `http.Server` or `https.Server` | | An existing HTTP(S) server to attach to, in place of `port` |
 | pkcOptions | `PKCOptions` | | Options of the `PKC` instance the server creates |
 | authKey | `string` | `undefined` | Connections that do not come from localhost are rejected unless the request path is `/<authKey>`, e.g. `ws://host:port/<authKey>`. A connection through a proxy (one that sends `X-Forwarded-For`) does not count as localhost |
-| requireAuthKey | `boolean` | `false` | Ask every connection for `authKey`, also the ones from localhost. Needs `authKey`. See [Who can connect](#who-can-connect) |
+| requireAuthKey | `boolean` | `false` | Ask every connection for `authKey`, also the ones from localhost. Needs an `authKey` that a URL path does not change: letters, digits, `-` and `_` are safe. See [Who can connect](#who-can-connect) |
 | startStartedCommunitiesOnStartup | `boolean` | `true` | Start the communities that were running when the server last stopped |
 | autoStartConcurrency | `number` | `5` | How many of those communities are started in parallel. `0` or `1` starts them one at a time |
 | allowPrivateKeyExport | `boolean` | `true` | When `false`, `exportCommunity` with `includePrivateKey: true` is rejected with `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` |

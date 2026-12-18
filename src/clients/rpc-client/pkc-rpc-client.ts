@@ -17,6 +17,7 @@ import { parseSetNewSettingsPKCWsServerSchemaWithPKCErrorIfItFails } from "../..
 import { ZodError } from "zod";
 import type { CommentIpfsType } from "../../publications/comment/types.js";
 import { SetNewSettingsPKCWsServerSchema } from "../../rpc/src/schema.js";
+import { rpcUrlWithoutAuthKey } from "./rpc-url.js";
 import * as z from "zod";
 import { TypedEmitter } from "tiny-typed-emitter";
 import type { PKCRpcClientEvents } from "../../types.js";
@@ -122,6 +123,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
 
     private _webSocketClient: WebSocketClient;
     private _websocketServerUrl: string;
+    private _loggableServerUrl: string;
     private _subscriptionEvents: Record<string, EventEmitter>; // subscription ID -> event emitter
     private _pendingSubscriptionMsgs: Record<string, RpcSubscriptionNotification[]> = {};
     private _timeoutSeconds: number;
@@ -171,6 +173,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         this._log = log;
 
         this._websocketServerUrl = rpcServerUrl; // default to first for now. Will change later
+        this._loggableServerUrl = rpcUrlWithoutAuthKey(rpcServerUrl);
         this._timeoutSeconds = 20;
         // Generous because some calls do unbounded server-side work (e.g. startCommunity repins a whole
         // community). Its purpose is turning a lost RPC response into a diagnosable error instead of an
@@ -220,11 +223,11 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 reconnect_interval: this._reconnectIntervalMs,
                 max_reconnects: 0 // retry forever, with the backoff below
             });
-            this._log("_init: Created a new WebSocket instance with url " + this._websocketServerUrl);
+            this._log("_init: Created a new WebSocket instance with url " + this._loggableServerUrl);
             this._attachNotificationHandler();
 
             this._webSocketClient.on("open", () => {
-                this._log("_init: Connected to RPC server", this._websocketServerUrl);
+                this._log("_init: Connected to RPC server", this._loggableServerUrl);
                 // rpc-websockets replaced the socket if this is a reconnect
                 this._attachNotificationHandler();
                 this._reconnectIntervalMs = this._reconnectBaseIntervalMs;
@@ -251,7 +254,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 const errorMessage = typeof error?.message === "string" ? error.message : "";
                 if (errorMessage.includes("Unexpected server response: 403")) {
                     this._lastWebsocketError = new PKCError("ERR_RPC_AUTH_REQUIRED", {
-                        rpcServerUrl: this._websocketServerUrl
+                        rpcServerUrl: this._loggableServerUrl
                     });
                     this._webSocketClient.setAutoReconnect(false);
                     this.emit("error", this._lastWebsocketError);
@@ -265,14 +268,14 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 try {
                     this.emit("error", errorToEmit);
                 } catch (emitError) {
-                    this._log.error("_init: No listener received the RPC websocket error", this._websocketServerUrl, emitError);
+                    this._log.error("_init: No listener received the RPC websocket error", this._loggableServerUrl, emitError);
                 }
             });
 
             this._webSocketClient.on("close", (closeCode: number, closeReason: unknown) => {
                 // destroy() already awaited this close and logged it; a log here would land after
                 // destroy() resolved (#325)
-                if (!this._destroyRequested) this._log.error("_init: connection with web socket has been closed", this._websocketServerUrl);
+                if (!this._destroyRequested) this._log.error("_init: connection with web socket has been closed", this._loggableServerUrl);
                 this._openConnectionPromise = undefined;
                 this.setState("stopped");
                 this._lastClose = { closeCode, closeReason: String(closeReason ?? "") };
@@ -309,7 +312,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                     // pass through untouched.
                     const typedError = e instanceof Error ? <PKCError | Error | ZodError>e : this._deserializeRpcError(e);
                     //@ts-expect-error
-                    typedError.details = { ...typedError.details, rpcArgs: args, rpcServerUrl: this._websocketServerUrl };
+                    typedError.details = { ...typedError.details, rpcArgs: args, rpcServerUrl: this._loggableServerUrl };
 
                     throw typedError;
                 }
@@ -326,7 +329,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
             if (this._destroyRequested) {
                 this._log(
                     "_init: Aborted RPC connection before it finished opening because destroy was requested",
-                    this._websocketServerUrl
+                    this._loggableServerUrl
                 );
                 return;
             }
@@ -336,7 +339,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                     : new PKCError("ERR_FAILED_TO_OPEN_CONNECTION_TO_RPC", {
                           timeoutSeconds: this._timeoutSeconds,
                           error: this._lastWebsocketError,
-                          rpcServerUrl: this._websocketServerUrl
+                          rpcServerUrl: this._loggableServerUrl
                       });
             // The attempts go on, so the state stays as it is, and the next call gets a wait of its own
             // instead of this rejection. "failed" means the client gave up, so that one stays for later calls
@@ -400,7 +403,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 const socketClosed = this._waitForSocketClose();
                 this._webSocketClient.close();
                 await socketClosed;
-                this._log("destroy: Closed websocket connection to", this._websocketServerUrl);
+                this._log("destroy: Closed websocket connection to", this._loggableServerUrl);
             }
         } catch (e) {
             this._log.error("destroy: Failed to close websocket", e);
@@ -425,7 +428,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 "_waitForSocketClose: Websocket did not close within",
                 DESTROY_SOCKET_CLOSE_TIMEOUT_MS,
                 "ms of destroy()",
-                this._websocketServerUrl
+                this._loggableServerUrl
             );
         }
     }
@@ -486,7 +489,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 onFailure: (cause) =>
                     this.emit(
                         "error",
-                        new PKCError("ERR_RPC_CLIENT_FAILED_TO_HANDLE_SERVER_MESSAGE", { rpcUrl: this._websocketServerUrl, cause })
+                        new PKCError("ERR_RPC_CLIENT_FAILED_TO_HANDLE_SERVER_MESSAGE", { rpcUrl: this._loggableServerUrl, cause })
                     )
             })
         );
@@ -523,7 +526,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         if (!this._hasConnectedBefore || this.state === "connected") return error;
         this._failedReconnectAttempts++;
         return new PKCError("ERR_RPC_RECONNECT_FAILED", {
-            rpcServerUrl: this._websocketServerUrl,
+            rpcServerUrl: this._loggableServerUrl,
             ...this._lastClose,
             attempt: this._failedReconnectAttempts,
             nextRetryMs: this._reconnectIntervalMs,
@@ -538,7 +541,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 reject(
                     new PKCError("ERR_RPC_CONNECTION_LOST", {
                         rpcMethod,
-                        rpcServerUrl: this._websocketServerUrl,
+                        rpcServerUrl: this._loggableServerUrl,
                         ...this._lastClose
                     })
                 );
@@ -621,7 +624,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 if (this._destroyRequested) return;
                 this._log.error(
                     "_retryBackgroundSubscriptions: Failed to subscribe after connecting to the RPC server",
-                    this._websocketServerUrl,
+                    this._loggableServerUrl,
                     error
                 );
             });
@@ -663,7 +666,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         for (const subscriptionId of [...this._publishSubscriptionIds]) {
             this._publishSubscriptionIds.delete(subscriptionId);
             const error = new PKCError("ERR_RPC_PUBLICATION_LOST_WITH_CONNECTION", {
-                rpcServerUrl: this._websocketServerUrl,
+                rpcServerUrl: this._loggableServerUrl,
                 publishThrowError: true
             });
             this._dispatchNotification(subscriptionId, {

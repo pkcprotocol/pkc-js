@@ -325,7 +325,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // block non-localhost requests without auth key for security
 
                 const requestOriginatorIp = this._getIpFromConnectionRequest(req);
-                this._log.trace("pkc-ws-server: Received new connection request from", requestOriginatorIp, "with url", req.url);
+                // req.url is never logged: it holds the auth key, or a mistyped one
+                this._log.trace("pkc-ws-server: Received new connection request from", requestOriginatorIp);
                 const xForwardedFor = Boolean(req.rawHeaders.find((item, i) => item.toLowerCase() === "x-forwarded-for" && i % 2 === 0));
 
                 // client is on localhost and server is not forwarded by a proxy
@@ -346,8 +347,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                     this._log(
                         `pkc-ws-server: Rejecting RPC connection request from`,
                         requestOriginatorIp,
-                        `rejected because there is no auth key, url:`,
-                        req.url
+                        `because it has no auth key or a wrong one`
                     );
                     callback(false, 403, "You need to set the auth key to connect remotely");
                     return;
@@ -356,12 +356,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // a web page connects from localhost too, so a page from a remote origin also needs the auth key
                 const origin = req.headers.origin;
                 if (!hasAuth && !isOriginTrustedWithoutAuthKey(origin)) {
-                    this._log(
-                        `Rejecting RPC connection request from web page origin`,
-                        origin,
-                        `because there is no auth key, url:`,
-                        req.url
-                    );
+                    this._log(`Rejecting RPC connection request from web page origin`, origin, `because it has no auth key or a wrong one`);
                     callback(false, 403, "You need to set the auth key to connect from this web page origin");
                     return;
                 }

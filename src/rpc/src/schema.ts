@@ -44,7 +44,17 @@ export const CreatePKCWsServerOptionsSchema = z
     .refine((options) => !options.requireAuthKey || Boolean(options.authKey), {
         message: "requireAuthKey needs a non-empty authKey",
         path: ["authKey"]
+    })
+    .refine((options) => !options.requireAuthKey || !options.authKey || isUsableInRpcUrl(options.authKey), {
+        message: "requireAuthKey needs an authKey that a URL path does not change: letters, digits, - and _ are safe",
+        path: ["authKey"]
     });
+
+// The auth key is the path of the RPC URL, and a URL changes some characters of it: "a b" is sent as "/a%20b"
+const isUsableInRpcUrl = (authKey: string): boolean => {
+    const { pathname, search } = new URL(`ws://localhost/${authKey}`);
+    return `${pathname}${search}` === `/${authKey}`;
+};
 
 // rpc WS
 

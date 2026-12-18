@@ -4,11 +4,16 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { connect as netConnect, createServer, type AddressInfo, type Server } from "node:net";
 import { once } from "node:events";
+import { createRequire } from "node:module";
 import WebSocket from "ws";
+import { createLogger } from "@pkcprotocol/pkc-logger";
 import PKC from "../../../dist/node/index.js";
 import PKCWsServer from "../../../dist/node/rpc/src/index.js";
-import { createInProcessRpcServer, uniqueTmpDataPath, type PKCWsServerType } from "../../helpers/rpc-server-harness.js";
+import { rpcUrlWithoutAuthKey } from "../../../dist/node/clients/rpc-client/rpc-url.js";
+import { createInProcessRpcServer, pollUntil, uniqueTmpDataPath, type PKCWsServerType } from "../../helpers/rpc-server-harness.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
+
+const debugModule: { enable: (namespaces: string) => void; disable: () => string } = createRequire(import.meta.url)("debug");
 
 const AUTH_KEY = "test-rpc-require-auth-key";
 
@@ -86,9 +91,63 @@ describe.each([
 });
 
 describe("RPC server with requireAuthKey and no usable authKey", () => {
+    // A URL changes these, so no client could ever present them
+    it.each([["a b"], ["a#b"], ["é"], [".."]])("refuses to start with authKey: %j, which a URL changes", async (authKey) => {
+        await expect(PKCWsServer.PKCWsServer({ port: 0, authKey, requireAuthKey: true })).rejects.toMatchObject({
+            code: "ERR_INVALID_CREATE_PKC_WS_SERVER_OPTIONS_SCHEMA"
+        });
+    });
+
     it.each([[undefined], [""]])("refuses to start with authKey: %j", async (authKey) => {
         await expect(PKCWsServer.PKCWsServer({ port: 0, authKey, requireAuthKey: true })).rejects.toMatchObject({
             code: "ERR_INVALID_CREATE_PKC_WS_SERVER_OPTIONS_SCHEMA"
         });
+    });
+});
+
+describe("the auth key stays out of the logs", () => {
+    it.each([
+        ["ws://localhost:9138", "ws://localhost:9138"],
+        ["ws://localhost:9138/", "ws://localhost:9138"],
+        ["wss://example.com/my-key", "wss://example.com/[auth key redacted]"],
+        ["ws://[::1]:9138/a/b", "ws://[::1]:9138/[auth key redacted]"],
+        ["ws://localhost:9138/?my-key", "ws://localhost:9138/[auth key redacted]"],
+        ["not a url with my-key", "[invalid RPC url]"]
+    ])("rpcUrlWithoutAuthKey(%s) is %s", (rpcUrl, expected) => {
+        expect(rpcUrlWithoutAuthKey(rpcUrl)).toBe(expected);
+    });
+
+    it("neither the server nor a client logs it, with the right key or a mistyped one", async () => {
+        const previousNamespaces = debugModule.disable();
+        debugModule.enable("pkc-js*");
+        const root = createLogger({ buffer: { maxBytes: 8 * 1024 * 1024 } });
+        const serverPKC = await PKC({
+            dataPath: uniqueTmpDataPath("pkc-rpc-auth-key-logs"),
+            httpRoutersOptions: [],
+            logger: { instance: root }
+        });
+        const { rpcServer, rpcUrl } = await createInProcessRpcServer({ serverPKC, authKey: AUTH_KEY, requireAuthKey: true });
+        try {
+            for (const key of [AUTH_KEY, `${AUTH_KEY}-typo`]) {
+                const errors: unknown[] = [];
+                let connected = false;
+                const client = await PKC({
+                    pkcRpcClientsOptions: [`${rpcUrl}/${key}`],
+                    httpRoutersOptions: [],
+                    logger: { instance: root }
+                });
+                client.on("error", (error) => errors.push(error));
+                client.once("communitieschange", () => (connected = true));
+                await pollUntil(() => connected || errors.length > 0);
+                expect(connected).toBe(key === AUTH_KEY);
+                expect(root.getLogs({ regex: { source: "auth key redacted" } }).entries.length).toBeGreaterThan(0);
+                expect(root.getLogs({ regex: { source: AUTH_KEY } }).entries).toEqual([]);
+                await client.destroy();
+            }
+        } finally {
+            await rpcServer.destroy();
+            if (!serverPKC.destroyed) await serverPKC.destroy();
+            debugModule.enable(previousNamespaces);
+        }
     });
 });
