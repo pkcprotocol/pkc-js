@@ -104,6 +104,25 @@ describe("RPC server listen address", () => {
         expect(await connect("127.0.0.1", port)).toBe("open");
     });
 
+    // destroy() removes the forwarding of httpServer's errors, and the ::1 bind can still fail after that
+    it.runIf(hasIpv6Loopback)("emits the ::1 bind error on the RPC server when destroy() was already called", async () => {
+        blocker = createServer();
+        blocker.listen(0, "::1");
+        await once(blocker, "listening");
+        const port = (blocker.address() as { port: number }).port;
+        const server = await PKCWsServer.PKCWsServer({
+            port,
+            authKey: AUTH_KEY,
+            pkcOptions: { dataPath: uniqueTmpDataPath("pkc-rpc-listen-address"), httpRoutersOptions: [] }
+        });
+        const errors: NodeJS.ErrnoException[] = [];
+        server.on("error", (error) => errors.push(error));
+        await server.destroy();
+        await pollUntil(() => errors.length > 0);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toMatchObject({ code: "EADDRINUSE", address: "::1" });
+    });
+
     it("stops listening on every address after destroy()", async () => {
         const port = await start();
         if (hasIpv6Loopback) expect(await pollConnect("[::1]", port)).toBe("open");

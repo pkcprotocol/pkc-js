@@ -15,22 +15,26 @@ const closeServer = (server: net.Server) => new Promise<void>((resolve) => serve
  * listening with `httpServer`. The connections it accepted are its own though, so `httpServer.close()` does not wait
  * for them: use the returned `close()`, which stops both at once and resolves when every connection has ended.
  *
- * Failing to bind either address emits "error" on `httpServer`, except on a machine without IPv6.
+ * Failing to bind 127.0.0.1 emits "error" on `httpServer`. An error of the ::1 server goes to `onIpv6Error` instead, or to
+ * `onIpv6Unavailable` on a machine without IPv6: it can arrive during shutdown, when nothing listens to `httpServer`'s
+ * errors anymore and emitting one there would crash the process.
  */
 export function listenOnLoopback({
     httpServer,
     port,
-    onIpv6Unavailable
+    onIpv6Unavailable,
+    onIpv6Error
 }: {
     httpServer: HTTPServer;
     port: number;
     onIpv6Unavailable: (error: NodeJS.ErrnoException) => void;
+    onIpv6Error: (error: NodeJS.ErrnoException) => void;
 }): { close: () => Promise<void> } {
     // The socket options http.Server creates its own sockets with
     const ipv6Server = net.createServer({ allowHalfOpen: true, noDelay: true }, (socket) => httpServer.emit("connection", socket));
     ipv6Server.on("error", (error: NodeJS.ErrnoException) => {
         if (error.code && IPV6_UNAVAILABLE_CODES.includes(error.code)) onIpv6Unavailable(error);
-        else httpServer.emit("error", error);
+        else onIpv6Error(error);
     });
     httpServer.on("listening", () => {
         // `port` may be 0, so take the one the OS assigned

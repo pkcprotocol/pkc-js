@@ -295,7 +295,11 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                         httpServer: this._httpServer,
                         port,
                         onIpv6Unavailable: (error) =>
-                            this._log("pkc-ws-server: No IPv6 on this machine, listening on 127.0.0.1 only", error.code)
+                            this._log("pkc-ws-server: No IPv6 on this machine, listening on 127.0.0.1 only", error.code),
+                        onIpv6Error: (error) => {
+                            this._log.error("pkc-ws-server: Error of the server listening on ::1", error);
+                            this._emitError(error);
+                        }
                     });
                 else this._httpServer.listen(port, address);
             }
