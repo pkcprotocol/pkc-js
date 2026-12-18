@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.192](https://github.com/pkcprotocol/pkc-js/compare/v0.0.191...v0.0.192) (2026-12-18)
+
+### Bug Fixes
+
+* **comment:** comment.update() no longer stalls on a stopping instance or a post not yet published ([#733](https://github.com/pkcprotocol/pkc-js/issues/733)) ([069eb4d](https://github.com/pkcprotocol/pkc-js/commit/069eb4df8b1f41d11bfc96319f6eaa63ef5eb194)), closes [#712](https://github.com/pkcprotocol/pkc-js/issues/712) [#595](https://github.com/pkcprotocol/pkc-js/issues/595)
+
 ## [0.0.191](https://github.com/pkcprotocol/pkc-js/compare/v0.0.190...v0.0.191) (2026-12-18)
 
 ### Bug Fixes

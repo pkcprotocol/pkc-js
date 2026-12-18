@@ -171,6 +171,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const authKey = "dwadwa";
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
+            listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
                 kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
@@ -204,6 +205,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const authKey = "correct-key";
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
+            listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
                 kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
@@ -237,6 +239,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const authKey = "dwadwa";
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
+            listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
                 kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
@@ -264,6 +267,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const authKey = "dwadwa";
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
+            listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
                 kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
@@ -289,6 +293,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const authKey = "dwadwa";
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
+            listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
                 kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
