@@ -10,3 +10,7 @@ export async function createHeliaHostStorage(_args: { dataPath: string | undefin
 export function readHostIpnsRecord(_storage: HeliaHostStorage, _ipnsName: string): undefined {
     return undefined;
 }
+
+export function readForeignIpnsRecord(_storage: HeliaHostStorage, _ipnsName: string): undefined {
+    return undefined;
+}

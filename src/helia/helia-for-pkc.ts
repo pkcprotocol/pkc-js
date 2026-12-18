@@ -17,7 +17,12 @@ import { sha512 } from "multiformats/hashes/sha2";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { generateKeyPair } from "@libp2p/crypto/keys";
 import { createBlockstoreForLibp2pJsClient } from "../runtime/node/blockstore.js";
-import { createHeliaHostStorage, readHostIpnsRecord, type HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
+import {
+    createHeliaHostStorage,
+    readForeignIpnsRecord,
+    readHostIpnsRecord,
+    type HeliaHostStorage
+} from "../runtime/node/helia-host/host-storage.js";
 import { TieredBlockstore } from "./tiered-blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
 import { delegatedRoutingV1HttpApiClientContentRouting } from "@pkcprotocol/delegated-routing-v1-http-api-client";
@@ -35,6 +40,7 @@ import { Libp2pJsClient } from "./libp2pjsClient.js";
 import {
     BITSWAP_SESSION_STALLED_GET_FAILOVER_MS,
     cacheIpnsRecordInPubsubLocalStore,
+    newestHeldForeignIpnsRecord,
     readFreshCachedIpnsRecordFromPubsubLocalStore,
     connectToPubsubPeers,
     directFetchIpnsRecordFromProviders,
@@ -277,8 +283,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
         }
 
         // A node on Node with a dataPath can host communities (issue #708): it gets a blockstore tier for what its
-        // communities publish, a persistent datastore and peer key, and listens. Not when the caller brought its own
-        // block or data storage, which it owns entirely.
+        // communities publish, a persistent datastore and a peer key. Not when the caller brought its own block or data
+        // storage, which it owns entirely.
         const closeReaderBlockstore = closeBlockstore;
         if (lruBlockstore && !pkcOptions.heliaOptions?.datastore) {
             hostStorage = await createHeliaHostStorage({ dataPath: pkcOptions.dataPath, key: pkcOptions.key, log });
@@ -299,9 +305,9 @@ export async function createLibp2pJsClientOrUseExistingOne(
         const heliaLibp2pDefaults = libp2pDefaults();
         const mergedHeliaInit = {
             libp2p: {
-                // A reader listens on nothing. A host listens so readers can dial it (issue #708); a caller's
-                // libp2pOptions.addresses, spread below, replaces either.
-                addresses: { listen: hostStorage ? hostStorage.listenAddrs : [] },
+                // Listens on nothing, a node that can host communities included: opening a port is the caller's choice,
+                // made with libp2pOptions.addresses, which is spread below.
+                addresses: { listen: [] },
                 peerDiscovery: undefined,
                 // helia merges shallowly: setting `transports` overrides defaults entirely, so we re-spread helia's per-environment defaults and append per-runtime extras
                 transports: [...(heliaLibp2pDefaults.transports ?? []), ...extraLibp2pTransports],
@@ -881,14 +887,32 @@ export async function createLibp2pJsClientOrUseExistingOne(
                         // previous call; nocache: true bypasses the cache entirely (explicit
                         // refresh, kubo semantics). A cache read failure must never fail the
                         // resolve, so any error falls through to the network path.
-                        // A name this node publishes (a community it hosts) or serves (an anchor): it holds the latest
-                        // record itself, as Kubo's namesys does, and nobody else may have it yet (issue #708)
+                        // A name this node publishes (a community it hosts): it holds the latest record itself, as
+                        // Kubo's namesys does, and nobody else may have it yet (issue #708)
                         const ownRecordBytes = hostStorage ? readHostIpnsRecord(hostStorage, currentName) : undefined;
                         if (ownRecordBytes) {
                             log.trace("Serving IPNS record for", currentName, "from this node's own records");
                             yield unmarshalIPNSRecord(ownRecordBytes).value;
                             return;
                         }
+
+                        // A name this node serves for its owner (an anchor): the owner may have published a newer record
+                        // elsewhere, so the network is asked as for any name. What this node holds is the answer when
+                        // nobody else has the name, or has only an older record.
+                        const foreignRecord = hostStorage ? readForeignIpnsRecord(hostStorage, currentName) : undefined;
+                        const heldRecordNewerThan = async (networkRecordBytes: Uint8Array | undefined) => {
+                            if (!foreignRecord) return undefined;
+                            const held = await newestHeldForeignIpnsRecord({
+                                localStore: ipnsPubsubLocalStore,
+                                routingKey,
+                                foreignRecord
+                            });
+                            if (!held) return undefined;
+                            const heldRecord = unmarshalIPNSRecord(held);
+                            return !networkRecordBytes || heldRecord.sequence > unmarshalIPNSRecord(networkRecordBytes).sequence
+                                ? heldRecord
+                                : undefined;
+                        };
 
                         if (options?.nocache !== true && helia.libp2p.services.pubsub.getTopics().includes(ipnsPubsubTopic)) {
                             try {
@@ -1007,7 +1031,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                             cacheErr
                                         );
                                     }
-                                    yield record.value;
+                                    yield ((await heldRecordNewerThan(direct.recordBytes)) ?? record).value;
                                     return;
                                 }
                                 directFetchOutcome = {
@@ -1029,6 +1053,13 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                 };
                                 log.trace("Direct IPNS fetch path errored for", ipnsPubsubTopic, directErr);
                             }
+                        }
+
+                        const heldRecord = await heldRecordNewerThan(undefined);
+                        if (heldRecord) {
+                            log.trace("No peer served IPNS record for", currentName, "- answering with the one this node serves for it");
+                            yield heldRecord.value;
+                            return;
                         }
 
                         // Fallback: legacy warmup + router.get() loop.
@@ -1472,6 +1503,15 @@ export async function createLibp2pJsClientOrUseExistingOne(
                             );
                     }
 
+                    // The communities this node hosts: their timers and requests end before the storage they read closes
+                    for (const onStop of clientFromMap._host?.onStop ?? []) {
+                        try {
+                            await onStop();
+                        } catch (e) {
+                            log.error("Error ending a community host's work before stopping helia", e);
+                        }
+                    }
+
                     // Force-reset open transport connections before stopping helia. helia.stop()
                     // closes them gracefully (the TCP transport calls socket.destroySoon(), which waits
                     // for the peer's FIN), so a slow or unresponsive remote peer can leave the underlying
@@ -1530,7 +1570,10 @@ export async function createLibp2pJsClientOrUseExistingOne(
             libp2pJsClientsOptions: pkcOptions,
             key: pkcOptions.key,
             ipnsPushChannel,
-            host: hostStorage && hostBlockstore ? { storage: hostStorage, blockstore: hostBlockstore, ipnsPubsubRouter } : undefined
+            host:
+                hostStorage && hostBlockstore
+                    ? { storage: hostStorage, blockstore: hostBlockstore, ipnsPubsubRouter, onStop: [] }
+                    : undefined
         };
 
         const client = new Libp2pJsClient(fullInstanceWithOptions);

@@ -95,18 +95,26 @@ describeSkipIfRpc("contentRouting.provide() of a pkc-js node", () => {
     });
 
     it("a router that verifies refuses the record once its payload, or the peer it names, is changed", async () => {
-        const body = putsOf(routers[0])[0].body;
+        const router = new MockHttpRouter({ verifySignatures: true });
+        await router.start();
+        routers.push(router);
+        const libp2p = libp2pOf(await makePkc("provide-tampered", [router.url]));
+        const otherPeerId = libp2pOf(await makePkc("provide-other-peer", [router.url])).peerId.toString();
+        await libp2p.contentRouting.provide((await makeCids("tampered", 1))[0]);
+        const body = putsOf(router)[0].body;
         const payload = JSON.parse(body).Providers[0].Payload;
         expect(extractRawProviderPayloads(body)).toEqual([JSON.stringify(payload)]);
-        const otherPeerId = libp2pOf(pkcs[0]).peerId.toString();
-        expect(otherPeerId).not.toBe(payload.ID);
+        const put = (sent: string) => fetch(`${router.url}/routing/v1/providers/`, { method: "PUT", body: sent });
         for (const tampered of [body.replace("/ip4/127.0.0.1/", "/ip4/127.0.0.2/"), body.replace(payload.ID, otherPeerId)]) {
             expect(tampered).not.toBe(body);
-            const res = await fetch(`${routers[0].url}/routing/v1/providers/`, { method: "PUT", body: tampered });
-            expect(res.status).toBe(403);
+            expect((await put(tampered)).status).toBe(403);
         }
         // the same request unchanged is accepted, so it was the change that was refused
-        expect((await fetch(`${routers[0].url}/routing/v1/providers/`, { method: "PUT", body })).status).toBe(200);
+        expect((await put(body)).status).toBe(200);
+        expect([router.acceptedProviderPublishCount, router.rejectedProviderPublishCount]).toEqual([2, 2]);
+        // a request that is no provider publish is neither accepted nor refused for its signature
+        for (const notAPublish of ["{}", "null"]) expect((await put(notAPublish)).status).toBe(400);
+        expect([router.acceptedProviderPublishCount, router.rejectedProviderPublishCount]).toEqual([2, 2]);
     });
 
     describe("with one router down", () => {

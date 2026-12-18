@@ -2,6 +2,7 @@ import Database, { type Database as BetterSqlite3Database, type Statement } from
 import { BaseDatastore } from "datastore-core";
 import { Key, type KeyQuery, type Pair, type Query } from "interface-datastore";
 import { NotFoundError } from "interface-store";
+import type { Logger } from "@pkcprotocol/pkc-logger";
 
 // The datastore of a PKC's Helia node when it hosts communities (issue #708): IPNS records, each community's
 // postUpdates tree, the node's peer key, libp2p's peer store. One SQLite file per PKC, through better-sqlite3, which
@@ -12,6 +13,8 @@ import { NotFoundError } from "interface-store";
 // reprovide lists them without reading a single block back from disk, and later retention can count references to them.
 const OWNED_BLOCK_INDEX_BATCH = 1000;
 const OWNED_BLOCK_INDEX_FLUSH_MS = 100;
+// After a write that failed (a full disk): its adds are kept, and tried again this much later
+const OWNED_BLOCK_INDEX_RETRY_MS = 5000;
 
 export class OwnedBlockIndex {
     private readonly insert: Statement<[Uint8Array]>;
@@ -25,7 +28,10 @@ export class OwnedBlockIndex {
     private pendingAdds: Uint8Array[] = [];
     private flushTimer: ReturnType<typeof setTimeout> | undefined;
 
-    constructor(db: BetterSqlite3Database) {
+    constructor(
+        db: BetterSqlite3Database,
+        private readonly log: Logger
+    ) {
         db.exec("CREATE TABLE IF NOT EXISTS owned_blocks (multihash BLOB PRIMARY KEY) WITHOUT ROWID");
         this.insert = db.prepare("INSERT OR IGNORE INTO owned_blocks (multihash) VALUES (?)");
         this.remove = db.prepare("DELETE FROM owned_blocks WHERE multihash = ?");
@@ -39,10 +45,20 @@ export class OwnedBlockIndex {
     add(multihash: Uint8Array): void {
         this.pendingAdds.push(multihash);
         if (this.pendingAdds.length >= OWNED_BLOCK_INDEX_BATCH) this.flush();
-        else if (!this.flushTimer) {
-            this.flushTimer = setTimeout(() => this.flush(), OWNED_BLOCK_INDEX_FLUSH_MS);
-            this.flushTimer.unref?.();
-        }
+        else if (!this.flushTimer) this.scheduleFlush(OWNED_BLOCK_INDEX_FLUSH_MS);
+    }
+
+    private scheduleFlush(delayMs: number): void {
+        this.flushTimer = setTimeout(() => {
+            try {
+                this.flush();
+            } catch (e) {
+                // Nobody awaits this write, and an error thrown out of a timer ends the process
+                this.log.error("Failed to write", this.pendingAdds.length, "blocks to the owned block index, will retry", e);
+                this.scheduleFlush(OWNED_BLOCK_INDEX_RETRY_MS);
+            }
+        }, delayMs);
+        this.flushTimer.unref?.();
     }
 
     // Writes the adds still waiting. Every read flushes first, so a reader never misses a block that was stored
@@ -50,9 +66,9 @@ export class OwnedBlockIndex {
         if (this.flushTimer) clearTimeout(this.flushTimer);
         this.flushTimer = undefined;
         if (this.pendingAdds.length === 0) return;
-        const adds = this.pendingAdds;
+        this.writeBatch(this.pendingAdds);
+        // Only once they are written: a batch that throws stays for the next flush
         this.pendingAdds = [];
-        this.writeBatch(adds);
     }
 
     delete(multihash: Uint8Array): void {
@@ -94,13 +110,13 @@ export class SqliteDatastore extends BaseDatastore {
         keysWithPrefix: Statement<[string, string], { key: string }>;
     };
 
-    constructor(path: string) {
+    constructor(path: string, log: Logger) {
         super();
         this.db = new Database(path);
         this.db.pragma("journal_mode = WAL");
         this.db.pragma("synchronous = NORMAL");
         this.db.exec("CREATE TABLE IF NOT EXISTS datastore (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID");
-        this.ownedBlocks = new OwnedBlockIndex(this.db);
+        this.ownedBlocks = new OwnedBlockIndex(this.db, log);
         this.statements = {
             put: this.db.prepare("INSERT INTO datastore (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
             get: this.db.prepare("SELECT value FROM datastore WHERE key = ?"),
@@ -154,13 +170,24 @@ export class SqliteDatastore extends BaseDatastore {
 
     close(): void {
         if (this.db.open) {
-            this.ownedBlocks.flush();
-            this.db.close();
+            try {
+                this.ownedBlocks.flush();
+            } finally {
+                this.db.close();
+            }
         }
     }
 }
 
-// [prefix, the first string after every string that starts with prefix)
+// [prefix, the first string after every string that starts with prefix). Datastore keys are UTF-8 text, which SQLite orders
+// by code point, so that is the prefix with its last code point moved up by one ("/ns/" -> "/ns0").
 function prefixRange(prefix: string): [string, string] {
-    return [prefix, prefix + "￿"];
+    const codePoints = Array.from(prefix, (char) => char.codePointAt(0)!);
+    // Nothing comes after the highest code point, so the one before it moves up instead
+    while (codePoints[codePoints.length - 1] === 0x10ffff) codePoints.pop();
+    // No prefix to speak of: an upper bound above every key, which all start with "/"
+    if (codePoints.length === 0) return [prefix, "0"];
+    const last = codePoints[codePoints.length - 1];
+    codePoints[codePoints.length - 1] = last === 0xd7ff ? 0xe000 : last + 1; // surrogates are not characters
+    return [prefix, String.fromCodePoint(...codePoints)];
 }

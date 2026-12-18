@@ -834,7 +834,10 @@ export async function mockPKC(pkcOptions?: InputPKCOptions, forceMockPubsub = fa
 
     const mockNameResolvers = mockResolve ? [createMockNameResolver({ includeDefaultRecords: true })] : undefined;
     const callerChoseAnIpfsClient = Boolean(
-        pkcOptions?.kuboRpcClientsOptions?.length || pkcOptions?.libp2pJsClientsOptions?.length || pkcOptions?.pkcRpcClientsOptions?.length
+        pkcOptions?.kuboRpcClientsOptions?.length ||
+            pkcOptions?.pubsubKuboRpcClientsOptions?.length ||
+            pkcOptions?.libp2pJsClientsOptions?.length ||
+            pkcOptions?.pkcRpcClientsOptions?.length
     );
     const pkc = await PKCIndex({
         ...mockDefaultOptionsForNodeAndBrowserTests(),

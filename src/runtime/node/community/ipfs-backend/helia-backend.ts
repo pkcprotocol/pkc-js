@@ -11,7 +11,8 @@ import type { Logger } from "@pkcprotocol/pkc-logger";
 import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
 import type { ProvideToRoutersOptions } from "../../../../helia/helia-for-pkc.js";
-import { hostIpnsRecordKey } from "../../helia-host/host-storage.js";
+import { newestHeldForeignIpnsRecord, type IpnsPubsubLocalStore } from "../../../../helia/util.js";
+import { foreignIpnsRecordKey, hostIpnsRecordKey, readForeignIpnsRecord } from "../../helia-host/host-storage.js";
 import type { LocalCommunity } from "../local-community.js";
 import { readStoredIpnsSequence } from "../local-community/ipns-publishing.js";
 import { MFS_SHARD_SPLIT_THRESHOLD_BYTES, bucketOfPath, buildPostUpdateFiles } from "../local-community/post-updates-bucket.js";
@@ -36,6 +37,12 @@ const LAST_FULL_REPROVIDE_KEY = new Key("/pkc/last-full-reprovide-at");
 // Kubo's reprovide interval (Provide.DHT.Interval) and first-run delay, which the routers' 24h record lifetime needs
 const FULL_REPROVIDE_INTERVAL_MS = 22 * 60 * 60 * 1000;
 const FIRST_FULL_REPROVIDE_DELAY_MS = 60 * 1000;
+// A full reprovide in which a request failed is run again this much later, this many times. Then it counts as done, so a
+// router that is gone for good does not have every block announced to the others six times an hour
+const FULL_REPROVIDE_RETRY_DELAY_MS = 10 * 60 * 1000;
+const FULL_REPROVIDE_MAX_RETRIES = 3;
+// How long getIpnsRecord looks for a foreign record on the network before it settles for what the node holds
+const FOREIGN_RECORD_LOOKUP_TIMEOUT_MS = 20 * 1000;
 // How long new cids wait to be announced together, and how many make a request on their own
 const PROVIDE_BATCH_DELAY_MS = 1000;
 const PROVIDE_BATCH_SIZE = 100;
@@ -52,8 +59,12 @@ type NodeState = {
     flushTimer: ReturnType<typeof setTimeout> | undefined;
     flushing: Promise<void> | undefined;
     treeLocks: Map<string, Promise<unknown>>;
-    lastAnnouncedAddrs: string | undefined;
+    // By community address: each community re-announces its own topics when the node's addresses change
+    lastAnnouncedAddrs: Map<string, string>;
     reprovideTimer: ReturnType<typeof setTimeout> | undefined;
+    reprovideRetries: number;
+    // The node is stopping: its datastore closes next, so nothing here may touch it or start a request again
+    stopped: boolean;
 };
 const nodeStates = new WeakMap<Libp2pJsClient, NodeState>();
 
@@ -73,10 +84,22 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
             flushTimer: undefined,
             flushing: undefined,
             treeLocks: new Map(),
-            lastAnnouncedAddrs: undefined,
-            reprovideTimer: undefined
+            lastAnnouncedAddrs: new Map(),
+            reprovideTimer: undefined,
+            reprovideRetries: 0,
+            stopped: false
         };
         nodeStates.set(client, state);
+        const createdState = state;
+        client._host.onStop.push(async () => {
+            createdState.stopped = true;
+            if (createdState.flushTimer) clearTimeout(createdState.flushTimer);
+            if (createdState.reprovideTimer) clearTimeout(createdState.reprovideTimer);
+        });
+        if (client._helia.libp2p.getMultiaddrs().length === 0)
+            community._log.error(
+                `The libp2p-js node of key ${client.key} hosts communities but listens on no address, so only peers it dials itself can reach them. Pass libp2pJsClientsOptions[].libp2pOptions.addresses.listen to let readers connect`
+            );
         scheduleFullReprovide({ client, state, log: community._log });
     }
     return { client, state };
@@ -89,10 +112,12 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
 // Returns the failed requests.
 async function announce({
     client,
+    state,
     cids,
     log
 }: {
     client: Libp2pJsClient;
+    state: NodeState;
     cids: CID[];
     log: Logger;
 }): Promise<{ routerUrl?: string; error: unknown }[]> {
@@ -100,7 +125,8 @@ async function announce({
     // The cids of one request fail with one error object
     const seen = new Set<unknown>();
     const onFailure = ({ routerUrl, error }: { routerUrl?: string; error: unknown }) => {
-        if (seen.has(error)) return;
+        // Stopping the node ends its requests: not a router's failure
+        if (state.stopped || seen.has(error)) return;
         seen.add(error);
         failures.push({ routerUrl, error });
         log.trace("Failed to announce cids to router", routerUrl, error);
@@ -108,7 +134,7 @@ async function announce({
     const options: ProvideToRoutersOptions = { onRouterFailure: onFailure };
     // One request per router at a time: sending a full reprovide's requests ten at once doubled the event loop's delay and
     // the memory it takes
-    for (let i = 0; i < cids.length; i += PROVIDE_BATCH_SIZE)
+    for (let i = 0; i < cids.length && !state.stopped; i += PROVIDE_BATCH_SIZE)
         await Promise.all(
             cids.slice(i, i + PROVIDE_BATCH_SIZE).map((cid) =>
                 // Throws only for a content router the caller added through libp2pOptions.services, which takes no onRouterFailure
@@ -127,7 +153,7 @@ async function flushProvideQueue({ client, state, log }: { client: Libp2pJsClien
     const cids = [...state.queued];
     state.queued.clear();
     state.flushing = (async () => {
-        await announce({ client, cids: cids.map((cid) => CID.parse(cid)), log });
+        await announce({ client, state, cids: cids.map((cid) => CID.parse(cid)), log });
     })().finally(() => {
         state.flushing = undefined;
     });
@@ -137,8 +163,10 @@ async function flushProvideQueue({ client, state, log }: { client: Libp2pJsClien
 async function provide({ community, cids, wait }: { community: LocalCommunity; cids: string[]; wait: boolean }) {
     const { client, state } = nodeStateOf(community);
     for (const cid of cids) state.queued.add(cid);
-    if (wait || state.queued.size >= PROVIDE_BATCH_SIZE) await flushProvideQueue({ client, state, log: community._log });
-    else if (!state.flushTimer)
+    if (wait) await flushProvideQueue({ client, state, log: community._log });
+    // A full request goes out now, but the caller does not wait for it. While one is on its way, the timer sends the rest
+    else if (state.queued.size >= PROVIDE_BATCH_SIZE && !state.flushing) void flushProvideQueue({ client, state, log: community._log });
+    else if (!state.flushTimer && !state.stopped)
         state.flushTimer = setTimeout(
             () => void flushProvideQueue({ client, state, log: community._log }),
             PROVIDE_BATCH_DELAY_MS
@@ -150,27 +178,46 @@ async function provide({ community, cids, wait }: { community: LocalCommunity; c
 // Announces every block the node owns, and remembers when (exported for the benchmarks)
 export async function reprovideOwnedBlocks({ community }: { community: LocalCommunity }) {
     const { client, state } = nodeStateOf(community);
-    return reprovideOwnedBlocksOfNode({ client, log: community._log });
+    return reprovideOwnedBlocksOfNode({ client, state, log: community._log });
 }
 
 // How many owned blocks one step of a full reprovide reads from the index and announces before it yields to the event
 // loop: ten requests of 100 per router, so a publish cycle running meanwhile waits at most one step
 const FULL_REPROVIDE_STEP = 1000;
 
-async function reprovideOwnedBlocksOfNode({ client, log }: { client: Libp2pJsClient & { _host: Libp2pJsClientHost }; log: Logger }) {
+async function reprovideOwnedBlocksOfNode({
+    client,
+    state,
+    log
+}: {
+    client: Libp2pJsClient & { _host: Libp2pJsClientHost };
+    state: NodeState;
+    log: Logger;
+}) {
     const startedAt = performance.now();
     let cids = 0;
     let failures = 0;
     // From the index of owned blocks, a page at a time: listing the blockstore itself would read every block back
     for (const page of client._host.storage.datastore.ownedBlocks.pages(FULL_REPROVIDE_STEP)) {
         // Announced by multihash, as Kubo's reprovider does (CIDv1 raw); routers match a cid of any codec to it
-        const failed = await announce({ client, cids: page.map((multihash) => CID.createV1(raw.code, Digest.decode(multihash))), log });
+        const failed = await announce({
+            client,
+            state,
+            cids: page.map((multihash) => CID.createV1(raw.code, Digest.decode(multihash))),
+            log
+        });
         cids += page.length;
         failures += failed.length;
         await new Promise((resolve) => setImmediate(resolve));
+        // Before the next page is read from a datastore that is about to close
+        if (state.stopped) return { cids, failures, ms: Math.round(performance.now() - startedAt) };
     }
-    client._host.storage.datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
+    if (failures === 0) recordFullReprovide(client);
     return { cids, failures, ms: Math.round(performance.now() - startedAt) };
+}
+
+function recordFullReprovide(client: Libp2pJsClient & { _host: Libp2pJsClientHost }) {
+    client._host.storage.datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
 }
 
 // When the next full reprovide is due. A node that never did one counts from its first start: every block was announced
@@ -191,15 +238,28 @@ function scheduleFullReprovide({
 }) {
     const datastore = client._host.storage.datastore;
     // First start: recorded as if it had just reprovided (see fullReprovideDueInMs)
-    if (!datastore.has(LAST_FULL_REPROVIDE_KEY)) datastore.put(LAST_FULL_REPROVIDE_KEY, textEncoder.encode(String(Date.now())));
+    if (!datastore.has(LAST_FULL_REPROVIDE_KEY)) recordFullReprovide(client);
     const lastFullReprovideAt = Number(new TextDecoder().decode(datastore.get(LAST_FULL_REPROVIDE_KEY)));
-    const dueInMs = fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
+    const dueInMs =
+        state.reprovideRetries > 0 ? FULL_REPROVIDE_RETRY_DELAY_MS : fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
     state.reprovideTimer = setTimeout(async () => {
+        if (state.stopped) return;
+        let complete = false;
         try {
-            const result = await reprovideOwnedBlocksOfNode({ client, log });
-            log(`Reprovided ${result.cids} owned blocks to the routers in ${result.ms} ms, ${result.failures} requests failed`);
+            const result = await reprovideOwnedBlocksOfNode({ client, state, log });
+            complete = result.failures === 0;
+            if (!state.stopped)
+                log(`Reprovided ${result.cids} owned blocks to the routers in ${result.ms} ms, ${result.failures} requests failed`);
         } catch (e) {
             log.error("Failed to reprovide the owned blocks", e);
+        }
+        if (state.stopped) return;
+        if (complete) state.reprovideRetries = 0;
+        else if (state.reprovideRetries < FULL_REPROVIDE_MAX_RETRIES) state.reprovideRetries++;
+        else {
+            log.error(`Requests of the full reprovide still fail after ${FULL_REPROVIDE_MAX_RETRIES} retries, the next one is in 22h`);
+            state.reprovideRetries = 0;
+            recordFullReprovide(client);
         }
         scheduleFullReprovide({ client, state, log });
     }, dueInMs);
@@ -273,9 +333,8 @@ function routingKeyOf(ipnsName: string): Uint8Array {
 
 // The IPNS-over-pubsub router answers @libp2p/fetch lookups from @helia/ipns's local store, which its put() does not
 // write. Reached through the router instance because @helia/ipns does not export that store.
-type IpnsLocalStore = { put(routingKey: Uint8Array, marshaledRecord: Uint8Array): Promise<void> };
-function ipnsLocalStoreOf(host: Libp2pJsClientHost): IpnsLocalStore {
-    const localStore = (host.ipnsPubsubRouter as unknown as { localStore?: IpnsLocalStore }).localStore;
+function ipnsLocalStoreOf(host: Libp2pJsClientHost): IpnsPubsubLocalStore {
+    const localStore = (host.ipnsPubsubRouter as unknown as { localStore?: IpnsPubsubLocalStore }).localStore;
     if (!localStore || typeof localStore.put !== "function")
         throw Error("The IPNS-over-pubsub router has no local store to serve records from");
     return localStore;
@@ -284,15 +343,17 @@ function ipnsLocalStoreOf(host: Libp2pJsClientHost): IpnsLocalStore {
 async function storeAndServeIpnsRecord({
     community,
     ipnsName,
+    datastoreKey,
     marshaledRecord
 }: {
     community: LocalCommunity;
     ipnsName: string;
+    datastoreKey: Key;
     marshaledRecord: Uint8Array;
 }) {
     const { client } = nodeStateOf(community);
     const host = client._host;
-    host.storage.datastore.put(ipnsDatastoreKey(ipnsName), marshaledRecord);
+    host.storage.datastore.put(datastoreKey, marshaledRecord);
     const routingKey = routingKeyOf(ipnsName);
     await ipnsLocalStoreOf(host).put(routingKey, marshaledRecord);
     // In the topic's mesh, so a reader that subscribes is answered by fetch and gets each new record pushed
@@ -367,12 +428,10 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     async reprovideOnAddressChangeIfDue({ community }) {
         const { client, state } = nodeStateOf(community);
         const addrs = client._helia.libp2p.getMultiaddrs().map(String).sort().join(",");
-        if (state.lastAnnouncedAddrs === undefined) {
-            state.lastAnnouncedAddrs = addrs;
-            return;
-        }
-        if (addrs === state.lastAnnouncedAddrs) return;
-        state.lastAnnouncedAddrs = addrs;
+        const lastAnnounced = state.lastAnnouncedAddrs.get(community.address);
+        state.lastAnnouncedAddrs.set(community.address, addrs);
+        // The first call only notes the addresses: start() has just announced these cids with them
+        if (lastAnnounced === undefined || lastAnnounced === addrs) return;
         await provide({ community, cids: connectionCriticalCids(community), wait: true });
     },
 
@@ -400,7 +459,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
         // path, and readers would see another updateCid than the one the community published
         const value = path.startsWith("/") ? path : `/ipfs/${path}`;
         const record = await createIPNSRecord(privateKey, value, sequence, IPNS_RECORD_LIFETIME_MS, { ttlNs: parseTtlNs(ttl) });
-        await storeAndServeIpnsRecord({ community, ipnsName, marshaledRecord: marshalIPNSRecord(record) });
+        await storeAndServeIpnsRecord({ community, ipnsName, datastoreKey, marshaledRecord: marshalIPNSRecord(record) });
         return { name: ipnsName, value };
     },
 
@@ -408,18 +467,28 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
         const { client } = nodeStateOf(community);
         const datastoreKey = ipnsDatastoreKey(ipnsName);
         if (client._host.storage.datastore.has(datastoreKey)) return unmarshalIPNSRecord(client._host.storage.datastore.get(datastoreKey));
-        // Not ours: ask the routers the node resolves names with (an anchor record)
-        const routingKey = routingKeyOf(ipnsName);
-        for (const router of client._heliaIpnsRouter.routers) {
-            try {
-                return unmarshalIPNSRecord(await router.get(routingKey, { signal: AbortSignal.timeout(30_000) }));
-            } catch {}
+        // Not ours (an anchor record). Resolving the name puts the newest record the network has in the local store, where
+        // it is compared with the one this node serves for its owner, if any
+        try {
+            for await (const _value of client.heliaWithKuboRpcClientFunctions.name.resolve(ipnsName, {
+                nocache: true,
+                signal: AbortSignal.timeout(FOREIGN_RECORD_LOOKUP_TIMEOUT_MS)
+            }))
+                break;
+        } catch (e) {
+            community._log.trace("Did not resolve", ipnsName, "on the network", e);
         }
-        throw Error(`No IPNS record found for ${ipnsName}`);
+        const newest = await newestHeldForeignIpnsRecord({
+            localStore: ipnsLocalStoreOf(client._host),
+            routingKey: routingKeyOf(ipnsName),
+            foreignRecord: readForeignIpnsRecord(client._host.storage, ipnsName)
+        });
+        if (!newest) throw Error(`No IPNS record found for ${ipnsName}`);
+        return unmarshalIPNSRecord(newest);
     },
 
     async putForeignIpnsRecord({ community, ipnsName, recordBytes }) {
-        await storeAndServeIpnsRecord({ community, ipnsName, marshaledRecord: recordBytes });
+        await storeAndServeIpnsRecord({ community, ipnsName, datastoreKey: foreignIpnsRecordKey(ipnsName), marshaledRecord: recordBytes });
     },
 
     async cancelIpnsPubsubSubscriptions({ community, ipnsNames }) {
@@ -505,6 +574,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
                     });
                     for (const block of newBlocks) await host.blockstore.putOwned(block.cid, block.bytes);
                     tree.buckets[bucket] = cid.toString();
+                    await provide({ community, cids: newBlocks.map((block) => block.cid.toString()), wait: false });
                 }
                 writeTree(host, community.address, tree);
             }

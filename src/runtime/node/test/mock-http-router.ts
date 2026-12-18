@@ -126,9 +126,9 @@ export class MockHttpRouter {
     rejectProviderPublishes = false;
     private _verifySignatures: boolean;
     private _rejectedProviderPublishCount = 0;
+    private _acceptedProviderPublishCount = 0;
     // Counted apart from the request log, which keeps only the last 200 requests: under load the log holds
     // nothing but provider lookups
-    private _providerPublishCount = 0;
     private _providerGetCount = 0;
 
     constructor(options: MockHttpRouterOptions = {}) {
@@ -212,7 +212,7 @@ export class MockHttpRouter {
 
     // Provider PUTs that were accepted
     get acceptedProviderPublishCount(): number {
-        return this._providerPublishCount - this._rejectedProviderPublishCount;
+        return this._acceptedProviderPublishCount;
     }
 
     // Provider lookups (GET /routing/v1/providers/<cid>) received
@@ -258,7 +258,6 @@ export class MockHttpRouter {
 
         const requestUrl = this._buildUrl(req);
         if (req.method === "PUT" && this._isProvidersPublishPath(requestUrl.pathname)) {
-            this._providerPublishCount++;
             if (this._verifySignatures) {
                 const refusal = await this._verifyProviderPublish(body.toString("utf8"));
                 if (refusal) {
@@ -323,13 +322,15 @@ export class MockHttpRouter {
 
     // Why the request is refused, or undefined when every record in it verifies
     private async _verifyProviderPublish(body: string): Promise<string | undefined> {
-        let parsed: { Providers?: { Signature?: unknown; Payload?: { ID?: unknown; Timestamp?: unknown } }[] };
+        let parsed: { Providers?: { Signature?: unknown; Payload?: { ID?: unknown; Timestamp?: unknown } }[] } | null;
         try {
             parsed = JSON.parse(body);
         } catch {
             return "invalid_json";
         }
-        const providers = parsed.Providers ?? [];
+        // Not a provider publish at all: _handleProviderPublish answers 400
+        if (!parsed || !Array.isArray(parsed.Providers)) return undefined;
+        const providers = parsed.Providers;
         const rawPayloads = extractRawProviderPayloads(body);
         if (rawPayloads.length !== providers.length) return "payload_count_mismatch";
         for (const [index, provider] of providers.entries()) {
@@ -389,6 +390,7 @@ export class MockHttpRouter {
             }
         }
 
+        this._acceptedProviderPublishCount++;
         res.writeHead(200, { ...corsHeaders, "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true, stored: storedCount }));
     }

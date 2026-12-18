@@ -1092,6 +1092,31 @@ export async function cacheIpnsRecordInPubsubLocalStore({
     await localStore.put(routingKey, marshalledRecord);
 }
 
+// The newest valid record this node holds for a name it serves for someone else (an anchor, issue #708): the one it was
+// given, or a newer one that gossip or a fetch has brought since. Undefined when it holds none that is still valid.
+export async function newestHeldForeignIpnsRecord({
+    localStore,
+    routingKey,
+    foreignRecord
+}: {
+    localStore: IpnsPubsubLocalStore;
+    routingKey: Uint8Array;
+    foreignRecord: Uint8Array | undefined;
+}): Promise<Uint8Array | undefined> {
+    const held = [foreignRecord, (await localStore.has(routingKey)) ? (await localStore.get(routingKey)).record : undefined];
+    const valid: Uint8Array[] = [];
+    for (const record of held) {
+        if (!record) continue;
+        try {
+            await ipnsValidator(routingKey, record);
+            valid.push(record);
+        } catch {
+            // expired
+        }
+    }
+    return valid.length === 0 ? undefined : valid[ipnsSelector(routingKey, valid)];
+}
+
 // When a cached record carries no ttl field, fall back to pkc's own publish cadence: communities
 // publish their IPNS records with ttl = publishInterval * 1 (20s by default, see
 // ipns-publishing.ts and issue #328), so this matches what a well-formed community record would

@@ -141,7 +141,8 @@ function spawnReaders(count) {
         env: { ...process.env, BENCH_ROUTER: router.url, BENCH_READERS_IN_PROCESS: String(count) },
         stdio: ["pipe", "pipe", "inherit"]
     });
-    const waiters = [];
+    const waiters = []; // { resolve, reject } of each line still awaited, in order
+    let ended;
     let buffer = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -150,20 +151,36 @@ function spawnReaders(count) {
         while ((index = buffer.indexOf("\n")) >= 0) {
             const line = buffer.slice(0, index);
             buffer = buffer.slice(index + 1);
-            if (line.startsWith("{")) waiters.shift()?.(JSON.parse(line));
+            if (line.startsWith("{")) waiters.shift()?.resolve(JSON.parse(line));
         }
     });
-    const exited = new Promise((resolve) => child.on("exit", resolve));
-    const next = () => new Promise((resolve) => waiters.push(resolve));
+    // A reader that dies answers nothing more: fail what waits for it, or the benchmark would never end
+    const end = (reason) => {
+        ended ??= new Error(`A reader process ended: ${reason}`);
+        for (const waiter of waiters.splice(0)) waiter.reject(ended);
+    };
+    child.on("error", (error) => end(error.message));
+    child.stdin.on("error", (error) => end(error.message));
+    const exited = new Promise((resolve) =>
+        child.on("exit", (code, signal) => {
+            end(`code ${code}, signal ${signal}`);
+            resolve();
+        })
+    );
+    const next = () => new Promise((resolve, reject) => (ended ? reject(ended) : waiters.push({ resolve, reject })));
     const ready = next();
+    ready.catch(() => {}); // awaited later, by whoever spawned it
     return {
         ready,
         request: (message) => {
             const reply = next();
-            child.stdin.write(JSON.stringify(message) + "\n");
+            if (!ended) child.stdin.write(JSON.stringify(message) + "\n");
             return reply;
         },
-        stop: () => (child.stdin.write(JSON.stringify({ cmd: "stop" }) + "\n"), exited)
+        stop: () => {
+            if (!ended) child.stdin.write(JSON.stringify({ cmd: "stop" }) + "\n");
+            return exited;
+        }
     };
 }
 const stats = (values) =>
@@ -185,17 +202,34 @@ try {
     await community.start();
     const publishers = Array.from({ length: 4 }, () => spawnReaders(1));
     await Promise.all(publishers.map((p) => p.ready));
-    const perPublisher = Math.ceil(postCount / publishers.length);
     const publishReplies = await Promise.all(
-        publishers.map((p) => p.request({ cmd: "publish", community: community.address, count: perPublisher }))
+        publishers.map((p, i) =>
+            p.request({
+                cmd: "publish",
+                community: community.address,
+                // postCount in all: the first publishers take the remainder
+                count: Math.floor(postCount / publishers.length) + (i < postCount % publishers.length ? 1 : 0)
+            })
+        )
     );
     await Promise.all(publishers.map((p) => p.stop()));
     const published = publishReplies.reduce((sum, reply) => sum + (reply.published ?? 0), 0);
-    // Every post in the published record's pages before any reader comes
-    await new Promise((resolve) => {
+    const publishErrors = publishReplies.map((reply) => reply.error).filter(Boolean);
+    if (publishErrors.length > 0 || published !== postCount)
+        throw new Error(`Published ${published} of ${postCount} posts: ${publishErrors.join("; ") || "the rest failed the challenge"}`);
+    // The posts the readers load are in the record's first page before any reader comes. That page holds what fits in the
+    // 1 MiB record, so a BENCH_LOAD_POSTS above it can never be satisfied
+    const setupDeadline = Date.now() + 5 * 60 * 1000;
+    await new Promise((resolve, reject) => {
         const check = () => {
             const page = community.posts.pages?.hot ?? Object.values(community.posts.pages ?? {})[0];
             if ((page?.comments?.length ?? 0) >= Math.min(published, loadPosts)) resolve();
+            else if (Date.now() > setupDeadline)
+                reject(
+                    new Error(
+                        `The first page holds ${page?.comments?.length ?? 0} posts after 5 minutes, not the ${Math.min(published, loadPosts)} the readers load`
+                    )
+                );
             else setTimeout(check, 500);
         };
         check();

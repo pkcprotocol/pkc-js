@@ -26,6 +26,8 @@ export type Libp2pJsClientHost = {
     storage: HeliaHostStorage;
     blockstore: TieredBlockstore;
     ipnsPubsubRouter: ReturnType<typeof pubSubIPNSRouting>;
+    // Run when the node stops, before its storage closes: what hosts communities on it ends its timers and requests here
+    onStop: (() => Promise<void>)[];
 };
 
 export class Libp2pJsClient {

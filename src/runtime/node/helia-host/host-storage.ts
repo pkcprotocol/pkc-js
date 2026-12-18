@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import { FsBlockstore } from "blockstore-fs";
 import { Key } from "interface-datastore";
@@ -10,35 +9,32 @@ import { SqliteDatastore } from "./sqlite-datastore.js";
 
 // What a PKC's Helia node needs to host communities (issue #708), on Node with a dataPath: a blockstore for the blocks
 // its communities publish (never evicted), a persistent datastore, a peer key that survives restarts (provider records
-// and later AutoTLS certificates are tied to it), and an address to listen on. In the browser there is none of this
+// and later AutoTLS certificates are tied to it). In the browser there is none of this
 // (runtime/browser/helia-host/host-storage.ts), and the node stays a reader.
 export interface HeliaHostStorage {
     owned: FsBlockstore;
     datastore: SqliteDatastore;
     privateKey: PrivateKey;
-    listenAddrs: string[];
     close: () => Promise<void>;
 }
 
 const PEER_KEY = new Key("/pkc/libp2p-private-key");
 
-// The IPNS records the node publishes for its communities, or serves for others (an anchor's)
+// The IPNS records the node signs for its communities. Nobody can have a newer one
 export const hostIpnsRecordKey = (ipnsName: string) => new Key("/pkc/ipns-record/" + ipnsName);
+// The records it serves for others (an anchor's). Their owner may have published a newer one elsewhere since
+export const foreignIpnsRecordKey = (ipnsName: string) => new Key("/pkc/foreign-ipns-record/" + ipnsName);
 
-// A record the node itself holds for ipnsName, which it answers with as Kubo's namesys does, before any network
+// A record this node signed for ipnsName, which it answers with as Kubo's namesys does, before any network
 export function readHostIpnsRecord(storage: HeliaHostStorage, ipnsName: string): Uint8Array | undefined {
     const key = hostIpnsRecordKey(ipnsName);
     return storage.datastore.has(key) ? storage.datastore.get(key) : undefined;
 }
-export const DEFAULT_HOST_LISTEN_PORT = 4002; // not Kubo's 4001, so both can run on one machine
 
-// 4002 when it is free, else a port the OS picks: two PKCs on one machine (or in one test process) must not fail on it
-async function pickListenPort(preferred: number): Promise<number> {
-    return new Promise((resolve) => {
-        const server = net.createServer();
-        server.once("error", () => resolve(0));
-        server.listen(preferred, "0.0.0.0", () => server.close(() => resolve(preferred)));
-    });
+// A record this node serves for someone else: a lower bound, never the answer on its own
+export function readForeignIpnsRecord(storage: HeliaHostStorage, ipnsName: string): Uint8Array | undefined {
+    const key = foreignIpnsRecordKey(ipnsName);
+    return storage.datastore.has(key) ? storage.datastore.get(key) : undefined;
 }
 
 async function loadOrCreatePeerKey(datastore: SqliteDatastore): Promise<PrivateKey> {
@@ -60,20 +56,18 @@ export async function createHeliaHostStorage({
     if (!dataPath) return undefined;
     // The key is any string the caller chose (slashes included), so it is encoded before it names files
     const fileName = encodeURIComponent(key);
-    const owned = new FsBlockstore(path.join(dataPath, "blockstore", `${fileName}-owned`));
+    const hostDir = path.join(dataPath, "helia");
+    fs.mkdirSync(hostDir, { recursive: true });
+    // Not under <dataPath>/blockstore, where every client's evicting cache has a directory named after its key: no key may
+    // make a cache out of these blocks
+    const owned = new FsBlockstore(path.join(hostDir, `${fileName}-owned-blocks`));
     await owned.open();
-    const datastoreDir = path.join(dataPath, "helia");
-    fs.mkdirSync(datastoreDir, { recursive: true });
-    const datastore = new SqliteDatastore(path.join(datastoreDir, `${fileName}.sqlite`));
+    const datastore = new SqliteDatastore(path.join(hostDir, `${fileName}.sqlite`), log);
     const privateKey = await loadOrCreatePeerKey(datastore);
-    const port = await pickListenPort(DEFAULT_HOST_LISTEN_PORT);
-    if (port !== DEFAULT_HOST_LISTEN_PORT)
-        log(`Port ${DEFAULT_HOST_LISTEN_PORT} is taken, the libp2p-js node of key ${key} listens on a port the OS picks`);
     return {
         owned,
         datastore,
         privateKey,
-        listenAddrs: [`/ip4/0.0.0.0/tcp/${port}`],
         close: async () => {
             await owned.close();
             datastore.close();
