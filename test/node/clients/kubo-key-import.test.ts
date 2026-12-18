@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { createKuboRpcClient, importSignerIntoKuboNode as importInNode } from "../../../dist/node/runtime/node/util.js";
@@ -91,5 +91,15 @@ describe("importSignerIntoKuboNode", () => {
         const result = await importInNode({ ipnsKeyName: "my-key", ipfsKey, kuboRpcClient, log });
         expect(result).to.deep.equal({ id: "12D3KooWTest", name: "my-key" });
         expect(requests).to.have.length(2);
+    });
+
+    it("rejects an empty key at once in node, without retrying", async () => {
+        const errorLog = vi.fn();
+        const spiedLog = Object.assign(() => {}, { trace: () => {}, error: errorLog }) as unknown as Log;
+        await expect(importInNode({ ipnsKeyName: "my-key", ipfsKey: new Uint8Array(), kuboRpcClient, log: spiedLog })).rejects.toThrow(
+            "ipfsKey needs to be defined"
+        );
+        expect(errorLog).not.toHaveBeenCalled(); // logged once per failed attempt
+        expect(requests).to.have.length(0);
     });
 });

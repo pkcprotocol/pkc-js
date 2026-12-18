@@ -7,7 +7,7 @@ import assert from "assert";
 import scraper from "open-graph-scraper";
 import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
 import { PKCError } from "../../pkc-error.js";
-import { importKeyIntoKuboNodeOnce, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
+import { importKeyIntoKuboNodeOnce, throwIfKeyImportArgsAreInvalid, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
 import probe from "probe-image-size";
 import { PKC } from "../../pkc/pkc.js";
 import { STORAGE_KEYS } from "../../constants.js";
@@ -327,6 +327,7 @@ export async function importSignerIntoKuboNode({
     log,
     ...importOptions
 }: ImportSignerIntoKuboNodeOptions & { log: Logger }): Promise<{ id: string; name: string } | undefined> {
+    throwIfKeyImportArgsAreInvalid(importOptions);
     const numOfRetries = 3;
     return new Promise((resolve, reject) => {
         const operation = retry.operation({ retries: numOfRetries, factor: 2, minTimeout: 2000 });

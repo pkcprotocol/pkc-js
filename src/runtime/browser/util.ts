@@ -3,7 +3,7 @@ import { default as browserNativeFunctions } from "./native-functions.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 // kubo-rpc-client is dynamic-imported inside createKuboRpcClient (below) so it stays off the eager
 // import path; only a PKC that actually constructs a kubo client pays for it.
-import { importKeyIntoKuboNodeOnce, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
+import { importKeyIntoKuboNodeOnce, throwIfKeyImportArgsAreInvalid, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
 
 // Functions should not be called in browser
 export const getDefaultDataPath = () => undefined;
@@ -44,6 +44,7 @@ export async function importSignerIntoKuboNode({
     log,
     ...importOptions
 }: ImportSignerIntoKuboNodeOptions & { log: Logger }): Promise<{ id: string; name: string } | undefined> {
+    throwIfKeyImportArgsAreInvalid(importOptions);
     const importedKey = await importKeyIntoKuboNodeOnce(importOptions);
     if (importedKey) log("importSignerIntoKuboNode: Imported IPNS' signer", importedKey, "into kubo node", importOptions.kuboRpcClient.url);
     return importedKey;

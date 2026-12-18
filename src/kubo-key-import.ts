@@ -7,6 +7,12 @@ export type ImportSignerIntoKuboNodeOptions = {
     kuboRpcClient: Pick<KuboRpcClient, "_client" | "url">;
 };
 
+export function throwIfKeyImportArgsAreInvalid({ ipnsKeyName, ipfsKey }: Pick<ImportSignerIntoKuboNodeOptions, "ipnsKeyName" | "ipfsKey">) {
+    if (typeof ipnsKeyName !== "string") throw Error("ipnsKeyName needs to be defined before importing key into IPFS node");
+    if (!ipfsKey || ipfsKey.constructor?.name !== "Uint8Array" || ipfsKey.byteLength <= 0)
+        throw Error("ipfsKey needs to be defined before importing key into IPFS node");
+}
+
 // Asks the Kubo node once to import the key. Returns undefined when the node already has a key with that name.
 // Throws ERR_FAILED_TO_IMPORT_IPFS_KEY when Kubo refuses the key, and the client's own error when Kubo gave no answer.
 export async function importKeyIntoKuboNodeOnce({
@@ -14,10 +20,6 @@ export async function importKeyIntoKuboNodeOnce({
     ipfsKey,
     kuboRpcClient
 }: ImportSignerIntoKuboNodeOptions): Promise<{ id: string; name: string } | undefined> {
-    if (typeof ipnsKeyName !== "string") throw Error("ipnsKeyName needs to be defined before importing key into IPFS node");
-    if (!ipfsKey || ipfsKey.constructor?.name !== "Uint8Array" || ipfsKey.byteLength <= 0)
-        throw Error("ipfsKey needs to be defined before importing key into IPFS node");
-
     try {
         const { id, name } = await kuboRpcClient._client.key.import(ipnsKeyName, ipfsKey, { ipnsBase: "b58mh" });
         return { id, name };
