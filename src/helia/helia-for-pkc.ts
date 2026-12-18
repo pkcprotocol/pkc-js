@@ -347,7 +347,10 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // many it may announce in one message (see GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER).
                     pubsub: gossipsub({
                         maxTopicBytesPerPeer: GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER,
-                        decodeRpcLimits: GOSSIPSUB_DECODE_RPC_LIMITS
+                        decodeRpcLimits: GOSSIPSUB_DECODE_RPC_LIMITS,
+                        // By default, more than 13 peers behind one IP address are all ignored: readers on one mobile
+                        // network, or every reader of a host behind a reverse proxy. Kubo scores nobody (issue #708)
+                        scoreParams: { IPColocationFactorWeight: 0 }
                     }),
                     // powers @helia/ipns pubsub fast-path: fetch latest record from new topic peers (PR ipfs/helia#906)
                     fetch: libp2pFetch(),
