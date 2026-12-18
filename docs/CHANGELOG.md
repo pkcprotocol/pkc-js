@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.191](https://github.com/pkcprotocol/pkc-js/compare/v0.0.190...v0.0.191) (2026-12-18)
+
+### Bug Fixes
+
+* **kubo:** release uploads on the node when they time out or are aborted ([#732](https://github.com/pkcprotocol/pkc-js/issues/732)) ([ea2c605](https://github.com/pkcprotocol/pkc-js/commit/ea2c60515c57c7e2ead9f73a1b055a7583bf7e08))
+
 ## [0.0.190](https://github.com/pkcprotocol/pkc-js/compare/v0.0.189...v0.0.190) (2026-12-15)
 
 ### Bug Fixes
