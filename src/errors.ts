@@ -477,6 +477,8 @@ export enum messages {
     ERR_EXPORT_PATH_NOT_SUPPORTED_OVER_RPC = "exportPath is only supported in embedded mode; download from the record's url instead",
     ERR_EXPORT_PATH_TARGETS_LIVE_DB = "exportPath resolves to the live community database; refusing to overwrite it",
     ERR_EXPORT_CANCELLED = "Community export was cancelled via AbortSignal",
+    ERR_EXPORT_COMMUNITY_DELETED = "Community export was cancelled because the community was deleted",
+    ERR_EXPORT_SETTINGS_CHANGED = "Community export was cancelled because the RPC server's settings were changed. Export again",
     ERR_EXPORT_BACKUP_FAILED = "Community export failed during the sqlite backup",
     ERR_DOWNLOAD_EXPORT_ID_NOT_FOUND = "No export with that exportId exists on this RPC server",
 

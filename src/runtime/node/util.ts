@@ -381,7 +381,8 @@ export async function importSignerIntoKuboNode(
 }
 
 export type BackupCommunityDbOptions = {
-    sourcePath: string;
+    // `release` closes the connection. It is called as soon as the copy is made, before the copy is hashed
+    openSource: () => Promise<{ db: Database.Database; release: () => void }>;
     destPath: string;
     includePrivateKey: boolean;
     onProgress?: (progress: number) => void;
@@ -398,7 +399,7 @@ export class BackupAbortError extends Error {
 }
 
 export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise<{ size: number; sha256: string }> {
-    const { sourcePath, destPath, includePrivateKey, onProgress, signal } = opts;
+    const { openSource, destPath, includePrivateKey, onProgress, signal } = opts;
     if (signal?.aborted) throw new BackupAbortError();
 
     await fsPromises.mkdir(path.dirname(destPath), { recursive: true });
@@ -410,11 +411,16 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
         // .partial may not exist; ignore
     }
 
-    let sourceDb: Database.Database | undefined;
+    let source: Awaited<ReturnType<typeof openSource>> | undefined;
     try {
-        sourceDb = new Database(sourcePath, { fileMustExist: true, readonly: true });
+        source = await openSource();
+        if (signal?.aborted) throw new BackupAbortError();
+        // SQLite starts a copy over when another connection writes to the DB before it is done, which a running
+        // community does all the time. Within a read transaction the source stays the snapshot of its first read
+        source.db.exec("BEGIN");
+        source.db.prepare("SELECT count(*) FROM sqlite_master").get();
 
-        await sourceDb.backup(partialPath, {
+        await source.db.backup(partialPath, {
             progress: ({ totalPages, remainingPages }) => {
                 if (signal?.aborted) throw new BackupAbortError();
                 if (onProgress && totalPages > 0) {
@@ -428,8 +434,7 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
             }
         });
 
-        sourceDb.close();
-        sourceDb = undefined;
+        source.release();
 
         if (signal?.aborted) throw new BackupAbortError();
 
@@ -438,7 +443,7 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
             if (signal?.aborted) throw new BackupAbortError();
         }
 
-        const { size, sha256 } = await statAndHashFile(partialPath);
+        const { size, sha256 } = await statAndHashFile(partialPath, signal);
         if (signal?.aborted) throw new BackupAbortError();
 
         await fsPromises.rename(partialPath, destPath);
@@ -446,7 +451,7 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
         return { size, sha256 };
     } catch (err) {
         try {
-            sourceDb?.close();
+            source?.release();
         } catch {
             // already closed
         }
@@ -491,11 +496,11 @@ async function scrubPrivateKeyFromBackup(dbPath: string): Promise<void> {
     }
 }
 
-async function statAndHashFile(filePath: string): Promise<{ size: number; sha256: string }> {
+async function statAndHashFile(filePath: string, signal?: AbortSignal): Promise<{ size: number; sha256: string }> {
     const stat = await fsPromises.stat(filePath);
     const hash = createHash("sha256");
     await new Promise<void>((resolve, reject) => {
-        const stream = createReadStream(filePath);
+        const stream = createReadStream(filePath, { signal });
         stream.on("data", (chunk) => hash.update(chunk));
         stream.on("end", resolve);
         stream.on("error", reject);

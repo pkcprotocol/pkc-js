@@ -17,7 +17,6 @@ import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-c
 
 interface ServerInternals {
     _startedCommunities: Record<string, "pending" | LocalCommunity>;
-    _exportCommunityInstances: Map<string, LocalCommunity>;
 }
 const ATTEMPTS = 3;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -88,27 +87,32 @@ describe("leak: RPC server state after disconnects, deletes and aborted download
         }
     );
 
-    // Finding 5
-    it.fails(`create + load + delete a community ${ATTEMPTS} times leaves no instance in the export cache`, async () => {
-        const client = await newClient();
+    // Finding 5. The server kept an instance of every community for its exports; it keeps only what clients listen to now
+    it(`${ATTEMPTS} clients that followed a community's exports leave nothing on the server`, async () => {
+        const owner = await newClient();
+        const created = (await owner.createCommunity({})) as RpcLocalCommunity;
         try {
-            const before = server()._exportCommunityInstances.size;
+            const onServer = (await serverPKC.createCommunity({ address: created.address })) as LocalCommunity;
+            const listeners = (onServer._getExportsState() as unknown as { _listeners: Set<unknown> })._listeners;
             for (let i = 0; i < ATTEMPTS; i++) {
-                const created = (await client.createCommunity({})) as RpcLocalCommunity;
+                const client = await newClient();
                 const loaded = (await client.createCommunity({ address: created.address })) as RpcLocalCommunity;
-                await sleep(300); // the eager exports snapshot of both instances has landed
-                await loaded.delete();
+                loaded.on("exportschange", () => {});
+                await pollUntil(() => listeners.size > 0, { timeoutMs: 10_000 });
+                expect(listeners.size, "the client follows the exports").toBe(1);
+                await client.destroy();
+                await pollUntil(() => listeners.size === 0, { timeoutMs: 10_000 });
+                expect(listeners.size, "listeners left on the server").toBe(0);
             }
-            await sleep(500);
-            expect({ exportInstancesAdded: server()._exportCommunityInstances.size - before }).toEqual({ exportInstancesAdded: 0 });
         } finally {
-            await client.destroy();
+            await created.delete();
+            await owner.destroy();
         }
     });
 
     // Finding 6b
     // Linux only: the leak is read from /proc/self/fd
-    it.runIf(process.platform === "linux").fails(
+    it.runIf(process.platform === "linux")(
         `aborting GET /exports/<id> mid-stream ${ATTEMPTS} times leaves no file descriptor open`,
         async () => {
             const client = await newClient();

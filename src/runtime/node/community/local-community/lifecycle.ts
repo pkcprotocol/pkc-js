@@ -2,6 +2,7 @@ import { clone, keys } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { LRUCache } from "../../../../lru-cache.js";
 import { PKCError } from "../../../../pkc-error.js";
+import { messages } from "../../../../errors.js";
 import env from "../../../../version.js";
 import { pubsubTopicToDhtKey, removeMfsFilesSafely, sleepUntilTimeoutOrAbort } from "../../../../util.js";
 import { iterateOverPageCidsToFindAllCids } from "../../../../pages/util.js";
@@ -23,6 +24,7 @@ import {
 import { LocalCommunity } from "../local-community.js";
 import { classifyDbFault, MAX_CONSECUTIVE_IO_ERRORS } from "./db-fault.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
+import { exportsStateOf, loadExportsFromKeyv } from "./export.js";
 import { syncPageSortsWithRegistry } from "./registry-sync.js";
 import { communityChallengePubsubTopic } from "./comment-updates.js";
 import {
@@ -390,7 +392,7 @@ async function startCommunity({ community, giveUpKind }: { community: LocalCommu
         await community._dbHandler.initDbIfNeeded();
         await community._dbHandler.createOrMigrateTablesIfNeeded();
         await updateInstanceStateWithDbState(community); // sync in-memory state after potential migration
-        await community._loadExportsFromKeyv();
+        loadExportsFromKeyv(community);
 
         await setChallengesToDefaultIfNotDefined(community, log);
         // A challenge that cannot be loaded (its package uninstalled, its path gone) can never run, so the community
@@ -866,6 +868,22 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
 
     if (community.state === "updating" || community.state === "started") await stopWithinOperation(community);
 
+    // Nobody may start an export of a community that goes away, and the DB can't be moved while one copies it. The
+    // backups made before stay on disk
+    const exportsState = exportsStateOf(community);
+    const exportsDeletion = exportsState?.beginDeletion();
+    let deleted = false;
+    try {
+        await exportsState?.cancelRunning({ code: "ERR_EXPORT_COMMUNITY_DELETED", message: messages.ERR_EXPORT_COMMUNITY_DELETED });
+        await deleteStoppedCommunity(community);
+        deleted = true;
+    } finally {
+        exportsDeletion?.end({ deleted });
+    }
+}
+
+async function deleteStoppedCommunity(community: LocalCommunity) {
+    const log = community._log;
     const kuboClient = community._clientsManager.getDefaultKuboRpcClient();
     if (!kuboClient) throw Error("Ipfs client is not defined");
 
@@ -905,7 +923,9 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
         // refuses writes, and the walk does not need the database
         cidsOfTheRecord.push(...Object.values(lastPosts.pageCids ?? {}));
         try {
-            cidsOfTheRecord.push(...(await iterateOverPageCidsToFindAllCids({ pages: lastPosts, clientManager: community._clientsManager })));
+            cidsOfTheRecord.push(
+                ...(await iterateOverPageCidsToFindAllCids({ pages: lastPosts, clientManager: community._clientsManager }))
+            );
         } catch (e) {
             log.error("delete: Failed to walk the pages of community.posts to find the cids to unpin", e);
         }
