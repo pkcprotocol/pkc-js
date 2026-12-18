@@ -2514,7 +2514,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // errors leave the record + file intact so the consumer can retry.
             if (streamErrored || !streamEnded || !res.writableEnded) return;
             // A backup the owner made at a path of their own choosing is theirs to remove
-            if (path.dirname(path.resolve(filePath)) !== path.resolve(this.pkc.dataPath!, "exports")) return;
+            if (exportsState && !exportsState.isInExportsDirectory(filePath)) return;
             if (exportsState) {
                 // Loaded community: prune the record and delete the file together.
                 exportsState.remove(exportId).catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export", exportId, e));

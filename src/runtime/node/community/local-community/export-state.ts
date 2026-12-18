@@ -74,6 +74,14 @@ export class CommunityExportsState {
         return path.join(this.dataPath, "communities", this._address);
     }
 
+    // Where a backup goes unless the caller chose a path. The same directory can be spelled in several ways
+    isInExportsDirectory(filePath: string): boolean {
+        return (
+            normalizeRegistryDataPath(path.dirname(path.resolve(filePath))) ===
+            normalizeRegistryDataPath(path.join(this.dataPath, "exports"))
+        );
+    }
+
     get isBeingDeleted(): boolean {
         return this._deletion !== "none";
     }

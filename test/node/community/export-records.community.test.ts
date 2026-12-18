@@ -1,14 +1,14 @@
 // The exports of a community are shared by all of its instances and stored once they are finished, whichever instance
 // ran them and whatever happens to the community meanwhile (#668, #632, #622). Every test runs its own PKC or its own
 // in-process RPC server, so it does not depend on the shared test server.
-import { afterEach, describe, expect, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import { existsSync, promises as fsPromises } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { backupCommunityDb } from "../../../dist/node/runtime/node/util.js";
-import { mockPKC, mockRpcServerPKC } from "../../../dist/node/test/test-util.js";
+import { isRpcFlagOn, mockPKC, mockRpcServerPKC } from "../../../dist/node/test/test-util.js";
 import { itSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { createInProcessRpcServer, uniqueTmpDataPath } from "../../helpers/rpc-server-harness.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -580,6 +580,24 @@ describe("export records", () => {
             expect(existsSync(exportPath)).to.equal(true);
             expect(onServer.exports.length).to.equal(1);
         });
+
+        // Windows: skipped, creating a symlink needs a privilege there
+        it.skipIf(isRpcFlagOn() || process.platform === "win32")(
+            "a download removes a backup made through another spelling of the data path",
+            async () => {
+                const { serverPKC, newClient } = await rpc();
+                const link = `${serverPKC.dataPath!}-link`;
+                await fsPromises.symlink(serverPKC.dataPath!, link);
+                cleanups.push(() => fsPromises.unlink(link));
+                const other = await embedded(link);
+                const onOther = (await other.createCommunity()) as LocalCommunity;
+                const { url: fileUrl } = await exportAndWait(onOther);
+                const client = (await (await newClient()).createCommunity({ address: onOther.address })) as RpcLocalCommunity;
+                await (await fetch(client.exports[0].url!)).arrayBuffer();
+                await pollUntil(() => onOther.exports.length === 0, "the record is removed", 5_000);
+                expect(existsSync(fileURLToPath(fileUrl!))).to.equal(false);
+            }
+        );
 
         itSkipIfRpc("a download of a deleted community's backup removes its record from who still follows it", async () => {
             const { newClient } = await rpc();
