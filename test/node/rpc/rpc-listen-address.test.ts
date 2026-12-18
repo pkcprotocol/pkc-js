@@ -2,7 +2,7 @@
 // "localhost" resolves to 127.0.0.1 or ::1 depending on the machine, so the default has to answer on both.
 import { describe, it, expect, afterEach } from "vitest";
 import { createServer, type Server } from "node:net";
-import type { Server as HTTPServer } from "node:http";
+import { get as httpGet, type Server as HTTPServer, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { networkInterfaces } from "node:os";
 import WebSocket from "ws";
@@ -112,6 +112,42 @@ describe("RPC server listen address", () => {
         if (hasIpv6Loopback) expect(await connect("[::1]", port)).toBe("ECONNREFUSED");
         rpcServer = undefined;
     });
+
+    // An export download is a plain HTTP request. The sockets accepted on ::1 are not httpServer's own, so
+    // httpServer.close() alone does not wait for them and leaves ::1 listening
+    it.each(hasIpv6Loopback ? ["127.0.0.1", "::1"] : ["127.0.0.1"])(
+        "destroy() waits for a request in progress on %s and accepts no new connection meanwhile",
+        async (host) => {
+            const port = await start();
+            if (host === "::1") expect(await pollConnect("[::1]", port)).toBe("open");
+            let response: ServerResponse | undefined;
+            (
+                rpcServer as unknown as { _handleExportsHttpRequest: (req: unknown, res: ServerResponse) => Promise<void> }
+            )._handleExportsHttpRequest = async (_req, res) => void (response = res);
+            const requestDone = new Promise<string>((resolve, reject) => {
+                httpGet({ host, port, path: "/exports/in-progress", agent: false }, (res) => {
+                    let body = "";
+                    res.on("data", (chunk) => (body += chunk));
+                    res.on("end", () => resolve(body));
+                }).on("error", reject);
+            });
+            await pollUntil(() => response !== undefined);
+
+            let destroyed = false;
+            const destroying = rpcServer!.destroy().then(() => (destroyed = true));
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            const whileDraining = { destroyed, ipv4: await connect("127.0.0.1", port), ipv6: await connect("[::1]", port) };
+            response!.end("complete");
+            expect(await requestDone).toBe("complete");
+            await destroying;
+            rpcServer = undefined;
+            expect(whileDraining).toEqual({
+                destroyed: false,
+                ipv4: "ECONNREFUSED",
+                ipv6: hasIpv6Loopback ? "ECONNREFUSED" : expect.any(String)
+            });
+        }
+    );
 
     it("destroy() right after creation releases both addresses", async () => {
         serverPKC = await PKC({ dataPath: uniqueTmpDataPath("pkc-rpc-listen-address"), httpRoutersOptions: [] });

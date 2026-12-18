@@ -18,7 +18,7 @@ import {
     generateSubscriptionId,
     isOriginTrustedWithoutAuthKey
 } from "./utils.js";
-import { DEFAULT_LISTEN_ADDRESS, listenOnLoopback } from "./listen.js";
+import { DEFAULT_LISTEN_ADDRESS, listenOnLoopback } from "../../runtime/node/listen-on-loopback.js";
 import type {
     PKCWsServerClassOptions,
     JsonRpcSendNotificationOptions,
@@ -248,6 +248,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     // http server underlies the WS.
     private _httpServer: HTTPServer | HTTPSServer | undefined;
     private _ownsHttpServer: boolean = false;
+    // Set with the default listen address, where a second server listens on ::1 for _httpServer
+    private _loopbackListener: { close: () => Promise<void> } | undefined;
     private _pendingDisconnectionCleanups: Set<Promise<void>> = new Set();
     // A child of the root of the PKC this server was constructed with (issue #493). setSettings passes that root to
     // every replacement instance, so the child, the buffer behind it and the host's listeners survive the swap.
@@ -289,7 +291,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             const address = listenAddress ?? DEFAULT_LISTEN_ADDRESS;
             if (typeof port === "number") {
                 if (address === DEFAULT_LISTEN_ADDRESS)
-                    listenOnLoopback({
+                    this._loopbackListener = listenOnLoopback({
                         httpServer: this._httpServer,
                         port,
                         onIpv6Unavailable: (error) =>
@@ -2621,7 +2623,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         }
         // Every client's "disconnection" has fired by now; wait for the cleanups they started
         await Promise.allSettled(this._pendingDisconnectionCleanups); // failures were already logged where they happened
-        if (this._ownsHttpServer && this._httpServer) await new Promise<void>((r) => this._httpServer!.close(() => r()));
+        if (this._loopbackListener) await this._loopbackListener.close();
+        else if (this._ownsHttpServer && this._httpServer) await new Promise<void>((r) => this._httpServer!.close(() => r()));
         const pkc = await this._getPKCInstance();
         await pkc.destroy(); // this will stop all started communities
         for (const communityAddress of keys(this._startedCommunities)) {
