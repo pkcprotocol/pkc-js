@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.193](https://github.com/pkcprotocol/pkc-js/compare/v0.0.192...v0.0.193) (2026-12-18)
+
+### ⚠ BREAKING CHANGES
+
+* **rpc:** PKCWsServer({ port }) only accepts connections from its own
+  machine. To accept them from other machines or from containers, pass
+  listenAddress, for example "0.0.0.0". Callers that pass their own server are
+  not affected.
+
+### Features
+
+* **rpc:** listen on loopback by default, add a listenAddress option ([#735](https://github.com/pkcprotocol/pkc-js/issues/735)) ([f630fc1](https://github.com/pkcprotocol/pkc-js/commit/f630fc19656b18b56611c3892dc28e4c9519cc13))
+
 ## [0.0.192](https://github.com/pkcprotocol/pkc-js/compare/v0.0.191...v0.0.192) (2026-12-18)
 
 ### Bug Fixes
