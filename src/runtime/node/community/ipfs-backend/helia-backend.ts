@@ -106,12 +106,15 @@ async function announce({
         log.trace("Failed to announce cids to router", routerUrl, error);
     };
     const options: ProvideToRoutersOptions = { onRouterFailure: onFailure };
-    await Promise.all(
-        cids.map((cid) =>
-            // Throws only for a content router the caller added through libp2pOptions.services, which takes no onRouterFailure
-            client._helia.libp2p.contentRouting.provide(cid, options).catch((error: unknown) => onFailure({ error }))
-        )
-    );
+    // One request per router at a time: sending a full reprovide's requests ten at once doubled the event loop's delay and
+    // the memory it takes
+    for (let i = 0; i < cids.length; i += PROVIDE_BATCH_SIZE)
+        await Promise.all(
+            cids.slice(i, i + PROVIDE_BATCH_SIZE).map((cid) =>
+                // Throws only for a content router the caller added through libp2pOptions.services, which takes no onRouterFailure
+                client._helia.libp2p.contentRouting.provide(cid, options).catch((error: unknown) => onFailure({ error }))
+            )
+        );
     return failures;
 }
 
