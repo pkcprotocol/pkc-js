@@ -23,6 +23,7 @@ import {
     readHostIpnsRecord,
     type HeliaHostStorage
 } from "../runtime/node/helia-host/host-storage.js";
+import { afterAutoTlsNodeStarted, autoTlsIsWanted, autoTlsLibp2pOptions } from "../runtime/node/helia-host/auto-tls.js";
 import { TieredBlockstore } from "./tiered-blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
 import { delegatedRoutingV1HttpApiClientContentRouting } from "@pkcprotocol/delegated-routing-v1-http-api-client";
@@ -301,13 +302,17 @@ export async function createLibp2pJsClientOrUseExistingOne(
             }
         }
 
+        // Needs the persistent datastore of a host: without one, every start would ask for a new certificate
+        const addressesOption = pkcOptions.libp2pOptions?.addresses ?? {};
+        const autoTlsOptions = hostStorage && autoTlsIsWanted(addressesOption) ? autoTlsLibp2pOptions(addressesOption) : undefined;
+
         const heliaLibp2pDefaults = libp2pDefaults();
         const mergedHeliaInit = {
             libp2p: {
                 // Listens on nothing, a node that can host communities included: opening a port is the caller's choice,
                 // made with libp2pOptions.addresses, which is spread below.
                 addresses: { listen: [] },
-                peerDiscovery: undefined,
+                peerDiscovery: autoTlsOptions?.peerDiscovery,
                 // helia merges shallowly: setting `transports` overrides defaults entirely, so we re-spread helia's per-environment defaults and append per-runtime extras
                 transports: [...(heliaLibp2pDefaults.transports ?? []), ...extraLibp2pTransports],
                 // libp2p's ConnectionMonitor pings every peer every 10s; on ping-timeout it
@@ -334,7 +339,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // defaults. Spreading all of those in is wrong for a client-side node — we'd be
                     // hosting a circuit relay, doing external TLS issuance, port-forwarding, and
                     // querying the public IPFS network in addition to the routers the user configured.
-                    // Keep the service map narrow and explicit. (See review notes 2026-05-08.)
+                    // Keep the service map narrow and explicit. (See review notes 2026-05-08.) A host that listens for
+                    // WebSockets gets autoTLS and what it depends on (runtime/node/helia-host/auto-tls.ts).
                     identify: identify(),
                     // Both limits are per connected peer: how many of ITS topic subscriptions we remember, and how
                     // many it may announce in one message (see GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER).
@@ -345,6 +351,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // powers @helia/ipns pubsub fast-path: fetch latest record from new topic peers (PR ipfs/helia#906)
                     fetch: libp2pFetch(),
                     ...getDelegatedRoutingFields(pkcOptions.httpRoutersOptions, log),
+                    ...autoTlsOptions?.services,
                     ...pkcOptions.libp2pOptions?.services
                 }
             },
@@ -417,6 +424,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // half-started and must still be stopped by the catch below.
         startedHelia = helia;
         await helia.start();
+        if (autoTlsOptions) afterAutoTlsNodeStarted({ libp2p: helia.libp2p, addresses: addressesOption, log });
 
         log("Initialized libp2pjs helia with key", pkcOptions.key, "peer id", helia.libp2p.peerId.toString());
 

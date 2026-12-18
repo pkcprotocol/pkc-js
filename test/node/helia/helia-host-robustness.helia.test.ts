@@ -122,17 +122,30 @@ describeSkipIfRpc("A Helia community host", () => {
         await expect(Promise.resolve(longTimers[0].run())).resolves.toBeUndefined();
     });
 
-    it("re-announces every community's topics when the node's addresses change, not only the first one's", async () => {
+    it("re-announces every running community's topics soon after the node's addresses change", async () => {
         const pkc = await makePkc();
-        const communities = [await newCommunity(pkc), await newCommunity(pkc)];
-        const topicCids = await Promise.all(communities.map(async (_, i) => (await rawCid(`address change topic ${i}`)).toString()));
-        communities.forEach((community, i) => (community.pubsubTopicRoutingCid = topicCids[i]));
-        for (const community of communities) await backend.reprovideOnAddressChangeIfDue({ community });
-        expect(topicCids.map((cid) => router.hasProvidersFor(cid))).toEqual([false, false]);
+        const { libp2p } = clientOf(pkc)._helia;
+        const communities = [await newCommunity(pkc), await newCommunity(pkc), await newCommunity(pkc)];
+        const topics = communities.map((_, i) => `address change topic ${i}`);
+        for (const [i, community] of communities.entries())
+            await backend.storePubsubTopicRoutingBlocks({ community, pubsubTopics: [topics[i]], log: community._log });
+        const stopped = communities[2];
+        await backend.cancelIpnsPubsubSubscriptions({ community: stopped, ipnsNames: [] }); // as stop() does
+        const addrsAnnouncedFor = (topic: string) =>
+            router.getProvidersFor(pubsubTopicToDhtKey(topic)).flatMap((provider) => provider.Addrs as string[]);
+        const newAddr = "/ip4/127.0.0.1/tcp/4555";
+        expect(topics.map((topic) => addrsAnnouncedFor(topic).includes(newAddr))).toEqual([false, false, false]);
 
-        vi.spyOn(clientOf(pkc)._helia.libp2p, "getMultiaddrs").mockReturnValue([multiaddr("/ip4/127.0.0.1/tcp/4555")]);
-        for (const community of communities) await backend.reprovideOnAddressChangeIfDue({ community });
-        expect(topicCids.map((cid) => router.hasProvidersFor(cid))).toEqual([true, true]);
+        vi.spyOn(libp2p, "getMultiaddrs").mockReturnValue([multiaddr(newAddr)]);
+        libp2p.dispatchEvent(new CustomEvent("self:peer:update"));
+        // the announcement itself takes its addresses from the node, which really listens elsewhere: count the announcements
+        const before = router.acceptedProviderPublishCount;
+        await vi.waitFor(() => expect(router.acceptedProviderPublishCount).toBe(before + 1), { timeout: 5_000 });
+        const keys = JSON.parse(router.requests.filter((request) => request.method === "PUT").at(-1)!.body).Providers[0].Payload.Keys;
+        expect(keys.sort()).toEqual(topics.slice(0, 2).map(pubsubTopicToDhtKey).sort());
+
+        for (const community of communities) await backend.reprovideOnAddressChangeIfDue({ community }); // nothing new to say
+        expect(router.acceptedProviderPublishCount).toBe(before + 1);
     });
 
     it("a full reprovide that reached no router is not recorded as done", async () => {
@@ -331,7 +344,6 @@ describeSkipIfRpc("A Helia community host", () => {
             await providePubsubTopicRoutingCidsIfNeeded(community, true); // as start() does
             expect(router.getProvidersFor(topicCid).map((p) => p.ID)).toEqual([clientOf(pkc)._helia.libp2p.peerId.toString()]);
 
-            await backend.reprovideOnAddressChangeIfDue({ community });
             vi.spyOn(clientOf(pkc)._helia.libp2p, "getMultiaddrs").mockReturnValue([multiaddr("/ip4/127.0.0.1/tcp/4556")]);
             const announcedBefore = router.acceptedProviderPublishCount;
             await backend.reprovideOnAddressChangeIfDue({ community });

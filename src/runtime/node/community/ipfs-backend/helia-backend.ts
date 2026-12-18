@@ -16,7 +16,6 @@ import { foreignIpnsRecordKey, hostIpnsRecordKey, readForeignIpnsRecord } from "
 import type { LocalCommunity } from "../local-community.js";
 import { readStoredIpnsSequence } from "../local-community/ipns-publishing.js";
 import { MFS_SHARD_SPLIT_THRESHOLD_BYTES, bucketOfPath, buildPostUpdateFiles } from "../local-community/post-updates-bucket.js";
-import { connectionCriticalCids } from "../local-community/reprovide-on-address-change.js";
 import { patchUnixFsDirectory } from "../local-community/unixfs-directory-patch.js";
 import type { CommunityIpfsBackend } from "./types.js";
 
@@ -50,6 +49,8 @@ const PROVIDE_BATCH_DELAY_MS = 1000;
 const PROVIDE_BATCH_SIZE = 100;
 // How often the blocks no community needs any more are looked for. Cheap when there are none
 const COLLECT_INTERVAL_MS = 10 * 60 * 1000;
+// How long the node's addresses have to settle before they are announced
+const ADDRS_CHANGE_DELAY_MS = 2000;
 // Kubo's default IPNS record lifetime (Ipns.RecordLifetime)
 const IPNS_RECORD_LIFETIME_MS = 48 * 60 * 60 * 1000;
 
@@ -63,8 +64,11 @@ type NodeState = {
     flushTimer: ReturnType<typeof setTimeout> | undefined;
     flushing: Promise<void> | undefined;
     treeLocks: Map<string, Promise<unknown>>;
-    // By community address: each community re-announces its own topics when the node's addresses change
-    lastAnnouncedAddrs: Map<string, string>;
+    // By community address, the cids readers find a running community through. Announced again when the node's addresses
+    // change: a browser can dial the host only at the address it gets with its certificate, some time after the start
+    topicCids: Map<string, string[]>;
+    lastAnnouncedAddrs: string | undefined;
+    addrsTimer: ReturnType<typeof setTimeout> | undefined;
     reprovideTimer: ReturnType<typeof setTimeout> | undefined;
     // How many full reprovides in a row had a failed request
     failedReprovides: number;
@@ -92,7 +96,9 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
             flushTimer: undefined,
             flushing: undefined,
             treeLocks: new Map(),
-            lastAnnouncedAddrs: new Map(),
+            topicCids: new Map(),
+            lastAnnouncedAddrs: undefined,
+            addrsTimer: undefined,
             reprovideTimer: undefined,
             failedReprovides: 0,
             lastCollectAt: Date.now(),
@@ -102,7 +108,18 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
         };
         nodeStates.set(client, state);
         const createdState = state;
+        const { libp2p } = client._helia;
+        // Several in a row when a node starts or gets its certificate
+        const onAddrsMayHaveChanged = () => {
+            createdState.addrsTimer ??= setTimeout(() => {
+                createdState.addrsTimer = undefined;
+                void announceTopicsIfAddrsChanged({ client, state: createdState, log: community._log });
+            }, ADDRS_CHANGE_DELAY_MS);
+        };
+        libp2p.addEventListener("self:peer:update", onAddrsMayHaveChanged);
         client._host.onStop.push(async () => {
+            libp2p.removeEventListener("self:peer:update", onAddrsMayHaveChanged);
+            if (createdState.addrsTimer) clearTimeout(createdState.addrsTimer);
             createdState.stopped = true;
             createdState.stopSignal.abort();
             if (createdState.flushTimer) clearTimeout(createdState.flushTimer);
@@ -155,6 +172,17 @@ async function announce({
             )
         );
     return failures;
+}
+
+const addrsOf = (client: Libp2pJsClient) => client._helia.libp2p.getMultiaddrs().map(String).sort().join(",");
+
+async function announceTopicsIfAddrsChanged({ client, state, log }: { client: Libp2pJsClient; state: NodeState; log: Logger }) {
+    const addrs = addrsOf(client);
+    // Nothing announced yet: the first announcement will have the current addresses
+    if (state.stopped || state.lastAnnouncedAddrs === undefined || addrs === state.lastAnnouncedAddrs) return;
+    state.lastAnnouncedAddrs = addrs;
+    for (const cid of [...state.topicCids.values()].flat()) state.queued.add(cid);
+    await flushProvideQueue({ client, state, log });
 }
 
 async function flushProvideQueue({ client, state, log }: { client: Libp2pJsClient; state: NodeState; log: Logger }): Promise<void> {
@@ -413,7 +441,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     },
 
     async storePubsubTopicRoutingBlocks({ community, pubsubTopics, log }) {
-        const { client } = nodeStateOf(community);
+        const { client, state } = nodeStateOf(community);
         const cids: string[] = [];
         for (const pubsubTopic of pubsubTopics) {
             try {
@@ -429,6 +457,8 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
                 });
             }
         }
+        state.topicCids.set(community.address, cids);
+        state.lastAnnouncedAddrs ??= addrsOf(client);
         await provide({ community, cids, wait: true });
     },
 
@@ -472,12 +502,8 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
 
     async reprovideOnAddressChangeIfDue({ community }) {
         const { client, state } = nodeStateOf(community);
-        const addrs = client._helia.libp2p.getMultiaddrs().map(String).sort().join(",");
-        const lastAnnounced = state.lastAnnouncedAddrs.get(community.address);
-        state.lastAnnouncedAddrs.set(community.address, addrs);
-        // The first call only notes the addresses: start() has just announced these cids with them
-        if (lastAnnounced === undefined || lastAnnounced === addrs) return;
-        await provide({ community, cids: connectionCriticalCids(community), wait: true });
+        // libp2p tells of a change when it happens (nodeStateOf). This is for one it did not tell of
+        await announceTopicsIfAddrsChanged({ client, state, log: community._log });
     },
 
     async ensureSignerKey() {},
@@ -537,7 +563,8 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     },
 
     async cancelIpnsPubsubSubscriptions({ community, ipnsNames }) {
-        const { client } = nodeStateOf(community);
+        const { client, state } = nodeStateOf(community);
+        state.topicCids.delete(community.address); // stopping: nothing of it to find here any more
         const pubsub = client._helia.libp2p.services.pubsub;
         for (const ipnsName of ipnsNames) {
             if (!ipnsName) continue;
