@@ -37,7 +37,9 @@ const fillStartedAt = performance.now();
 for (let i = 0; i < blockCount; i++) {
     const bytes = new Uint8Array(blockBytes);
     bytes.set(new TextEncoder().encode(`reprovide bench block ${i}`));
-    await host.blockstore.putOwned(CID.createV1(raw.code, await sha256.digest(bytes)), bytes);
+    const cid = CID.createV1(raw.code, await sha256.digest(bytes));
+    await host.blockstore.putOwned(cid, bytes);
+    host.storage.owned.hold({ owner: "bench", cid });
 }
 const fillMs = Math.round(performance.now() - fillStartedAt);
 

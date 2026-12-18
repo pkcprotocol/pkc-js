@@ -5,8 +5,8 @@ type AwaitIterable<T> = Iterable<T> | AsyncIterable<T>;
 
 // The blockstore of a Helia node that hosts communities (issue #708): two tiers.
 //
-//   owned  the blocks the node's communities published (records, pages, comments, CommentUpdates). Never evicted;
-//          written only through putOwned, by the host.
+//   owned  the blocks the node's communities published (records, pages, comments, CommentUpdates). Each stays while a
+//          community holds it or a block above it, and goes an hour after. Written only through putOwned, by the host.
 //   cache  everything the node fetched while reading, in the size-capped LRU (#240). Helia's own puts (bitswap
 //          fetches) land here.
 //
@@ -18,21 +18,9 @@ export class TieredBlockstore {
         putMany?: unknown;
     };
 
-    // Told of every block that enters or leaves the owned tier (the host keeps an index of them, see OwnedBlockIndex)
-    private readonly ownedIndex: { add(multihash: Uint8Array): void; delete(multihash: Uint8Array): void } | undefined;
-
-    constructor({
-        owned,
-        cache,
-        ownedIndex
-    }: {
-        owned: ChildBlockstore;
-        cache: ChildBlockstore;
-        ownedIndex?: { add(multihash: Uint8Array): void; delete(multihash: Uint8Array): void };
-    }) {
+    constructor({ owned, cache }: { owned: ChildBlockstore; cache: ChildBlockstore }) {
         this.owned = owned;
         this.cache = cache;
-        this.ownedIndex = ownedIndex;
     }
 
     async has(cid: BlockstoreCid, options?: AbortOptions): Promise<boolean> {
@@ -47,10 +35,9 @@ export class TieredBlockstore {
         return cid;
     }
 
-    // The host's writes: what its communities publish
+    // The host's writes: what its communities publish. Kept only once something is held: the block, or one that links to it
     async putOwned(cid: BlockstoreCid, bytes: Uint8Array, options?: AbortOptions) {
         await this.owned.put(cid, bytes, options);
-        this.ownedIndex?.add(cid.multihash.bytes);
         return cid;
     }
 
@@ -77,10 +64,7 @@ export class TieredBlockstore {
     }
 
     async delete(cid: BlockstoreCid, options?: AbortOptions): Promise<void> {
-        if (await this.owned.has(cid, options)) {
-            await this.owned.delete(cid, options);
-            this.ownedIndex?.delete(cid.multihash.bytes);
-        }
+        if (await this.owned.has(cid, options)) await this.owned.delete(cid, options);
         if (await this.cache.has(cid, options)) await this.cache.delete(cid, options);
     }
 

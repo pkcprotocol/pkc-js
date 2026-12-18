@@ -97,6 +97,7 @@
         "@pkcprotocol/delegated-routing-v1-http-api-client": "9.0.3-pkc.1",
         "@pkcprotocol/kubo-rpc-client": "7.1.0-pkc.11",
         "@pkcprotocol/pkc-logger": "0.3.1",
+        "@pkcprotocol/refcounted-blockstore": "0.0.1",
         "@types/better-sqlite3": "7.6.13",
         "assert": "2.1.0",
         "better-sqlite3": "12.9.0",

@@ -144,6 +144,7 @@ describeSkipIfRpc("A Helia community host", () => {
         const community = await newCommunity(pkc);
         const host = clientOf(pkc)._host!;
         await host.blockstore.putOwned(await rawCid("failed reprovide"), new TextEncoder().encode("failed reprovide"));
+        host.storage.owned.hold({ owner: "test", cid: await rawCid("failed reprovide") });
         await backend.isPinned({ community, cid: (await rawCid("any")).toString(), log: community._log });
         const lastKey = new Key("/pkc/last-full-reprovide-at");
         host.storage.datastore.put(lastKey, new TextEncoder().encode("1000"));
@@ -194,6 +195,109 @@ describeSkipIfRpc("A Helia community host", () => {
         const after = (await backend.calculatePostUpdates({ community }))!["86400"];
         expect(after).not.toBe(before);
         await vi.waitFor(() => expect(router.hasProvidersFor(after)).toBe(true), { timeout: 5_000 });
+    });
+
+    describe("deleting what its communities no longer need", () => {
+        const twoHours = 2 * 60 * 60 * 1000;
+        const collectLater = (pkc: PKCType) => clientOf(pkc)._host!.storage.owned.collect({ now: Date.now() + twoHours });
+        const add = async (community: LocalCommunity, content: string) =>
+            (await backend.addContent({ community, content, pin: true, provide: "background", log: community._log })).cid;
+        const isStored = (pkc: PKCType, cid: CID | string) =>
+            clientOf(pkc)._host!.blockstore.owned.has(typeof cid === "string" ? CID.parse(cid) : cid);
+        const read = async (pkc: PKCType, ipfsPath: string) => {
+            const chunks: Uint8Array[] = [];
+            for await (const chunk of clientOf(pkc).heliaWithKuboRpcClientFunctions.cat(ipfsPath)) chunks.push(chunk);
+            return Buffer.concat(chunks).toString();
+        };
+        const rows = (entries: Record<string, string>) =>
+            Object.entries(entries).map(([postCid, update]) => ({ postCid, updateFileBytes: new TextEncoder().encode(update) }));
+
+        it("deletes unpinned content after an hour, not before, and not what another community still has pinned", async () => {
+            const pkc = await makePkc();
+            const [one, two] = [await newCommunity(pkc), await newCommunity(pkc)];
+            const [old, current, shared] = [await add(one, "old record"), await add(one, "new record"), await add(one, "shared")];
+            await add(two, "shared");
+            for (const cid of [old, shared]) expect(await backend.unpin({ community: one, cid: cid.toString() })).toBe("unpinned");
+            expect(await backend.unpin({ community: one, cid: old.toString() })).toBe("not-pinned");
+            expect(await backend.isPinned({ community: one, cid: shared.toString(), log: one._log })).toBe(false);
+            expect(await backend.isPinned({ community: two, cid: shared.toString(), log: two._log })).toBe(true);
+
+            await clientOf(pkc)._host!.storage.owned.collect();
+            expect(await isStored(pkc, old)).toBe(true);
+            await collectLater(pkc);
+            expect(await Promise.all([old, current, shared].map((cid) => isStored(pkc, cid)))).toEqual([false, true, true]);
+        });
+
+        it("keeps the current postUpdates buckets whole, deletes superseded ones, also across a restart and a rename", async () => {
+            const [key, dataPath] = ["tree-retention", newDataPath()];
+            let pkc = await makePkc({ key, dataPath });
+            let community = await newCommunity(pkc);
+            const posts = (await Promise.all(["a", "b"].map(rawCid))).map(String);
+            community._postUpdatesBuckets = [86400];
+            const bucketPath = `/${community.address}/postUpdates/86400`;
+            const write = (entries: Record<string, string>) =>
+                backend.writePostUpdatesBucket({ community, bucketPath: `/${community.address}/postUpdates/86400`, posts: rows(entries) });
+            await write({ [posts[0]]: "a1", [posts[1]]: "b1" });
+            const first = (await backend.calculatePostUpdates({ community }))!["86400"];
+            await write({ [posts[0]]: "a2" });
+            const second = (await backend.calculatePostUpdates({ community }))!["86400"];
+            await collectLater(pkc);
+            expect([await isStored(pkc, first), await isStored(pkc, second)]).toEqual([false, true]);
+            expect(await read(pkc, `${second}/${posts[0]}/update`)).toBe("a2");
+            expect(await read(pkc, `${second}/${posts[1]}/update`)).toBe("b1"); // shared with the deleted version
+
+            const address = community.address;
+            await destroyPkc(pkc);
+            pkc = await makePkc({ key, dataPath });
+            community = (await pkc.createCommunity({ address })) as LocalCommunity;
+            community._postUpdatesBuckets = [86400];
+            await backend.moveCommunityTree({ community, oldAddress: address, newAddress: "renamed.bso" });
+            await collectLater(pkc);
+            expect(await read(pkc, `${second}/${posts[1]}/update`)).toBe("b1");
+            expect(bucketPath).toContain(address);
+        });
+
+        it("the publish cycle's clean up deletes in the background, and does nothing until it is due", async () => {
+            const pkc = await makePkc();
+            const community = await newCommunity(pkc);
+            const cid = await add(community, "long gone");
+            clientOf(pkc)._host!.storage.owned.release({
+                owner: `community:${community.signer.address}`,
+                cid,
+                now: Date.now() - twoHours
+            });
+            const realNow = Date.now.bind(Date);
+            vi.spyOn(Date, "now").mockImplementation(() => realNow() + twoHours); // the block itself was stored just now
+            await backend.cleanUpRepoIfDue({ community });
+            await vi.waitFor(async () => expect(await isStored(pkc, cid)).toBe(false));
+
+            const again = await add(community, "gone too");
+            await backend.unpin({ community, cid: again.toString() });
+            const collect = vi.spyOn(clientOf(pkc)._host!.storage.owned, "collect");
+            await backend.cleanUpRepoIfDue({ community });
+            expect(collect).not.toHaveBeenCalled(); // within 10 minutes of the last one
+            await backend.cleanUpRepoIfDue({ community, force: true });
+            expect(collect).toHaveBeenCalledOnce();
+        });
+
+        it("a deleted community leaves nothing behind, and nothing of another community goes with it", async () => {
+            const pkc = await makePkc();
+            const [going, staying] = [await newCommunity(pkc), await newCommunity(pkc)];
+            const post = (await rawCid("post")).toString();
+            for (const community of [going, staying]) {
+                await add(community, "the same content");
+                await backend.writePostUpdatesBucket({
+                    community,
+                    bucketPath: `/${community.address}/postUpdates/86400`,
+                    posts: rows({ [post]: "the same update" })
+                });
+            }
+            const onlyStaying = clientOf(pkc)._host!.storage.owned.stats().blocks;
+            await add(going, "only here");
+            await going.delete();
+            await collectLater(pkc);
+            expect(clientOf(pkc)._host!.storage.owned.stats()).toEqual({ blocks: onlyStaying, holds: 2, unreferencedBlocks: 0 });
+        });
     });
 
     describe("serving a record someone else signed (an anchor)", () => {

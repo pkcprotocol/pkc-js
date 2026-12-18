@@ -5,14 +5,15 @@ import { Key } from "interface-datastore";
 import { generateKeyPair, privateKeyFromProtobuf, privateKeyToProtobuf } from "@libp2p/crypto/keys";
 import type { PrivateKey } from "@libp2p/interface";
 import type { Logger } from "@pkcprotocol/pkc-logger";
+import { RefCountedBlockstore } from "@pkcprotocol/refcounted-blockstore";
 import { SqliteDatastore } from "./sqlite-datastore.js";
 
 // What a PKC's Helia node needs to host communities (issue #708), on Node with a dataPath: a blockstore for the blocks
-// its communities publish (never evicted), a persistent datastore, a peer key that survives restarts (provider records
+// its communities publish (kept while a community holds them, deleted an hour after), a persistent datastore, a peer key that survives restarts (provider records
 // and later AutoTLS certificates are tied to it). In the browser there is none of this
 // (runtime/browser/helia-host/host-storage.ts), and the node stays a reader.
 export interface HeliaHostStorage {
-    owned: FsBlockstore;
+    owned: RefCountedBlockstore;
     datastore: SqliteDatastore;
     privateKey: PrivateKey;
     close: () => Promise<void>;
@@ -60,9 +61,14 @@ export async function createHeliaHostStorage({
     fs.mkdirSync(hostDir, { recursive: true });
     // Not under <dataPath>/blockstore, where every client's evicting cache has a directory named after its key: no key may
     // make a cache out of these blocks
-    const owned = new FsBlockstore(path.join(hostDir, `${fileName}-owned-blocks`));
-    await owned.open();
-    const datastore = new SqliteDatastore(path.join(hostDir, `${fileName}.sqlite`), log);
+    const ownedFiles = new FsBlockstore(path.join(hostDir, `${fileName}-owned-blocks`));
+    await ownedFiles.open();
+    const datastore = new SqliteDatastore(path.join(hostDir, `${fileName}.sqlite`));
+    const owned = new RefCountedBlockstore({
+        blockstore: ownedFiles,
+        index: datastore.db,
+        onError: (message, error) => log.error(message, error)
+    });
     const privateKey = await loadOrCreatePeerKey(datastore);
     return {
         owned,
@@ -70,6 +76,7 @@ export async function createHeliaHostStorage({
         privateKey,
         close: async () => {
             await owned.close();
+            await ownedFiles.close();
             datastore.close();
         }
     };

@@ -49,6 +49,7 @@ describeSkipIfRpc("Full reprovide of the blocks a Helia host owns", () => {
             const bytes = new TextEncoder().encode(`owned block ${i}`);
             const cid = CID.createV1(raw.code, await sha256.digest(bytes));
             await hostOf(pkc).blockstore.putOwned(cid, bytes);
+            hostOf(pkc).storage.owned.hold({ owner: "test", cid });
             cids.push(cid);
         }
     });
@@ -61,7 +62,7 @@ describeSkipIfRpc("Full reprovide of the blocks a Helia host owns", () => {
     });
 
     it("announces every owned block, 100 per request, from the index", async () => {
-        expect(hostOf(pkc).storage.datastore.ownedBlocks.count()).toBe(blockCount);
+        expect(hostOf(pkc).storage.owned.stats().blocks).toBe(blockCount);
         const result = await reprovideOwnedBlocks({ community });
         expect(result).toMatchObject({ cids: blockCount, failures: 0 });
         const keysPerRequest = router.requests
@@ -74,7 +75,7 @@ describeSkipIfRpc("Full reprovide of the blocks a Helia host owns", () => {
 
     it("a block deleted from the owned tier leaves the index", async () => {
         await hostOf(pkc).blockstore.delete(cids[0]);
-        expect(hostOf(pkc).storage.datastore.ownedBlocks.count()).toBe(blockCount - 1);
+        expect(hostOf(pkc).storage.owned.stats().blocks).toBe(blockCount - 1);
         expect((await reprovideOwnedBlocks({ community })).cids).toBe(blockCount - 1);
     });
 
@@ -82,7 +83,7 @@ describeSkipIfRpc("Full reprovide of the blocks a Helia host owns", () => {
         await pkc.destroy();
         pkc = await makePkc();
         community = (await pkc.createCommunity({ address: community.address })) as LocalCommunity;
-        expect(hostOf(pkc).storage.datastore.ownedBlocks.count()).toBe(blockCount - 1);
+        expect(hostOf(pkc).storage.owned.stats().blocks).toBe(blockCount - 1);
     });
 });
 

@@ -10,6 +10,8 @@ import {
 } from "../../../dist/node/test/test-util.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
+import { unpinStaleCids } from "../../../dist/node/runtime/node/community/local-community/cleanup.js";
+import { CID } from "multiformats/cid";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
@@ -101,5 +103,59 @@ describeSkipIfRpc("A community hosted on Helia, no Kubo", () => {
         const post = await publishRandomPost({ communityAddress: community.address, pkc: readerPKC });
         expect(post.cid).toBeTypeOf("string");
         await waitTillPostInCommunityPages({ cid: post.cid!, communityAddress: community.address }, hostPKC);
+    });
+
+    it("deletes superseded versions as it publishes, and a new reader still loads every post", async () => {
+        const { owned } = Object.values(hostPKC.clients.libp2pJsClients)[0]._host!.storage;
+        // As if the hour after which an unneeded block goes had passed
+        const deleteOldVersions = () => owned.collect({ now: Date.now() + 2 * 60 * 60 * 1000 });
+        const publishedSince = async (updateCid: string | undefined) =>
+            resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.updateCid !== updateCid });
+
+        const posts = [];
+        for (let i = 0; i < 3; i++) posts.push(await publishRandomPost({ communityAddress: community.address, pkc: readerPKC }));
+        for (const post of posts) await waitTillPostInCommunityPages({ cid: post.cid!, communityAddress: community.address }, hostPKC);
+
+        const firstUpdateCid = community.updateCid!;
+        const blocksAfterDeleting: number[] = [];
+        for (let i = 0; i < 6; i++) {
+            const before = community.updateCid;
+            await community.edit({ title: `version ${i}`, description: "x".repeat(500) });
+            await publishedSince(before);
+            // what a cycle replaced is unpinned by pkc-js once its own grace period for readers is over
+            await unpinStaleCids(community, { bypassGracePeriod: true });
+            await deleteOldVersions();
+            blocksAfterDeleting.push(owned.stats().blocks);
+        }
+        expect(await owned.has(CID.parse(firstUpdateCid))).toBe(false);
+        expect(await owned.has(CID.parse(community.updateCid!))).toBe(true);
+        // six more versions, no more blocks
+        expect(Math.max(...blocksAfterDeleting.slice(1)) - blocksAfterDeleting[0]).toBeLessThanOrEqual(2);
+
+        const newReader = await mockPKCV2({
+            pkcOptions: {
+                kuboRpcClientsOptions: [],
+                pubsubKuboRpcClientsOptions: [],
+                pkcRpcClientsOptions: undefined,
+                httpRoutersOptions: [router.url],
+                libp2pJsClientsOptions: [{ key: `new-reader-${Date.now()}`, libp2pOptions: allowLoopbackDials }],
+                dataPath: undefined
+            }
+        });
+        try {
+            const loaded = (await newReader.createCommunity({ address: community.address })) as RemoteCommunity;
+            await loaded.update();
+            await resolveWhenConditionIsTrue({ toUpdate: loaded, predicate: async () => loaded.title === "version 5" });
+            await loaded.stop();
+            for (const { cid } of posts) {
+                const post = await newReader.createComment({ cid: cid! });
+                await post.update();
+                await resolveWhenConditionIsTrue({ toUpdate: post, predicate: async () => typeof post.updatedAt === "number" });
+                expect(post.content).toBeTypeOf("string");
+                await post.stop();
+            }
+        } finally {
+            await newReader.destroy();
+        }
     });
 });

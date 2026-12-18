@@ -23,14 +23,15 @@ import type { CommunityIpfsBackend } from "./types.js";
 // A community hosted on the PKC's own in-process Helia node (issue #708), instead of a Kubo daemon.
 //
 // What it keeps, and where:
-//   blocks       the host-owned tier of the node's blockstore (never evicted; the LRU tier holds what the node fetched)
+//   blocks       the host-owned tier of the node's blockstore (the LRU tier holds what the node fetched). Each community
+//                holds what it pins and the roots of its postUpdates buckets. A block nothing holds any more is deleted
+//                an hour later, from the publish cycle (cleanUpRepoIfDue)
 //   postUpdates  per community, the cid of each bucket directory, in the node's datastore. A bucket is patched in
 //                process with the same patcher the Kubo backend uses before its CAR import, so the cids are the same.
 //   IPNS         each record this node publishes or serves, in the datastore, and in @helia/ipns's local store so the
 //                IPNS-over-pubsub fetch lookup answers with it
 //
-// Nothing is unpinned or garbage collected during the #708 comparison: unpin() lets go of nothing. Purged content is
-// deleted outright (removeBlocks), as the purge promises.
+// Purged content is deleted outright (removeBlocks), as the purge promises.
 
 const TREE_KEY_PREFIX = "/pkc/post-updates-tree/";
 const LAST_FULL_REPROVIDE_KEY = new Key("/pkc/last-full-reprovide-at");
@@ -47,6 +48,8 @@ const FOREIGN_RECORD_LOOKUP_TIMEOUT_MS = 20 * 1000;
 // How long new cids wait to be announced together, and how many make a request on their own
 const PROVIDE_BATCH_DELAY_MS = 1000;
 const PROVIDE_BATCH_SIZE = 100;
+// How often the blocks no community needs any more are looked for. Cheap when there are none
+const COLLECT_INTERVAL_MS = 10 * 60 * 1000;
 // Kubo's default IPNS record lifetime (Ipns.RecordLifetime)
 const IPNS_RECORD_LIFETIME_MS = 48 * 60 * 60 * 1000;
 
@@ -65,6 +68,9 @@ type NodeState = {
     reprovideTimer: ReturnType<typeof setTimeout> | undefined;
     // How many full reprovides in a row had a failed request
     failedReprovides: number;
+    lastCollectAt: number;
+    collecting: Promise<void> | undefined;
+    stopSignal: AbortController;
     // The node is stopping: its datastore closes next, so nothing here may touch it or start a request again
     stopped: boolean;
 };
@@ -89,14 +95,19 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
             lastAnnouncedAddrs: new Map(),
             reprovideTimer: undefined,
             failedReprovides: 0,
+            lastCollectAt: Date.now(),
+            collecting: undefined,
+            stopSignal: new AbortController(),
             stopped: false
         };
         nodeStates.set(client, state);
         const createdState = state;
         client._host.onStop.push(async () => {
             createdState.stopped = true;
+            createdState.stopSignal.abort();
             if (createdState.flushTimer) clearTimeout(createdState.flushTimer);
             if (createdState.reprovideTimer) clearTimeout(createdState.reprovideTimer);
+            await createdState.collecting;
         });
         if (client._helia.libp2p.getMultiaddrs().length === 0)
             community._log.error(
@@ -200,7 +211,7 @@ async function reprovideOwnedBlocksOfNode({
     let cids = 0;
     let failures = 0;
     // From the index of owned blocks, a page at a time: listing the blockstore itself would read every block back
-    for (const page of client._host.storage.datastore.ownedBlocks.pages(FULL_REPROVIDE_STEP)) {
+    for (const page of client._host.storage.owned.referencedBlocks({ pageSize: FULL_REPROVIDE_STEP })) {
         // Announced by multihash, as Kubo's reprovider does (CIDv1 raw); routers match a cid of any codec to it
         const failed = await announce({
             client,
@@ -298,8 +309,21 @@ function readTree(host: Libp2pJsClientHost, address: string): TreeState | undefi
     return JSON.parse(new TextDecoder().decode(host.storage.datastore.get(key)));
 }
 
-function writeTree(host: Libp2pJsClientHost, address: string, tree: TreeState) {
-    host.storage.datastore.put(treeKey(address), textEncoder.encode(JSON.stringify(tree)));
+// Who holds a block in the owned tier. By the community's key and not its address, which changes when it is renamed
+const pinOwnerOf = (community: LocalCommunity) => `community:${community.signer.address}`;
+const treeOwnerOf = (community: LocalCommunity) => `community:${community.signer.address}:postUpdates`;
+
+// Writes the tree and holds exactly the buckets it names, in one transaction: a crash leaves the old tree with its blocks
+// or the new one with its own
+function writeTree({ host, community, tree }: { host: Libp2pJsClientHost; community: LocalCommunity; tree: TreeState }) {
+    const { owned, datastore } = host.storage;
+    const owner = treeOwnerOf(community);
+    const buckets = Object.values(tree.buckets);
+    owned.atomically(() => {
+        for (const bucket of buckets) owned.hold({ owner, cid: CID.parse(bucket) });
+        for (const held of [...owned.holds({ owner })]) if (!buckets.includes(held.toString())) owned.release({ owner, cid: held });
+        datastore.put(treeKey(community.address), textEncoder.encode(JSON.stringify(tree)));
+    });
 }
 
 // A community's tree changes one operation at a time: a write and a removal must not read the same bucket and both
@@ -380,9 +404,10 @@ function parseTtlNs(ttl: string): bigint {
 export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     kind: "helia",
 
-    async addContent({ community, content, provide: provideMode }) {
+    async addContent({ community, content, pin, provide: provideMode }) {
         const { client } = nodeStateOf(community);
         const cid = await addBytesToOwned(client._host, textEncoder.encode(content));
+        if (pin) client._host.storage.owned.hold({ owner: pinOwnerOf(community), cid });
         await provide({ community, cids: [cid.toString()], wait: provideMode === "await" });
         return { path: cid.toString(), cid };
     },
@@ -395,6 +420,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
                 const bytes = textEncoder.encode(`floodsub:${pubsubTopic}`);
                 const cid = CID.createV1(raw.code, await sha256.digest(bytes));
                 await client._host.blockstore.putOwned(cid, bytes);
+                client._host.storage.owned.hold({ owner: pinOwnerOf(community), cid });
                 cids.push(cid.toString());
             } catch (error) {
                 log.error("_providePubsubTopicRoutingCidsIfNeeded: Failed to store pubsub topic routing block", {
@@ -407,12 +433,12 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     },
 
     async isPinned({ community, cid }) {
-        return nodeStateOf(community).client._host.blockstore.owned.has(CID.parse(cid));
+        return nodeStateOf(community).client._host.storage.owned.isHeld({ owner: pinOwnerOf(community), cid: CID.parse(cid) });
     },
 
-    // Nothing is let go of during the #708 comparison; retention with reference counting comes before merge
-    async unpin() {
-        return "unpinned";
+    async unpin({ community, cid }) {
+        const { owned } = nodeStateOf(community).client._host.storage;
+        return owned.release({ owner: pinOwnerOf(community), cid: CID.parse(cid) }) ? "unpinned" : "not-pinned";
     },
 
     async removeBlocks({ community, cids }) {
@@ -426,7 +452,23 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
         return removed;
     },
 
-    async cleanUpRepoIfDue() {},
+    // Per node, not per community, and in the background: a publish cycle does not wait for files to be deleted
+    async cleanUpRepoIfDue({ community, force }) {
+        const { client, state } = nodeStateOf(community);
+        if (state.stopped || state.collecting || (!force && Date.now() - state.lastCollectAt < COLLECT_INTERVAL_MS)) return;
+        state.lastCollectAt = Date.now();
+        const log = community._log;
+        state.collecting = client._host.storage.owned
+            .collect({ signal: state.stopSignal.signal })
+            .then(({ deletedBlocks }) => {
+                if (deletedBlocks > 0 && !state.stopped)
+                    log(`Deleted ${deletedBlocks} blocks that no community on this node needs any more`);
+            })
+            .catch((e) => log.error("Failed to delete the blocks no community needs any more", e))
+            .finally(() => {
+                state.collecting = undefined;
+            });
+    },
 
     async reprovideOnAddressChangeIfDue({ community }) {
         const { client, state } = nodeStateOf(community);
@@ -531,7 +573,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
             });
             for (const block of newBlocks) await host.blockstore.putOwned(block.cid, block.bytes);
             tree.buckets[bucket] = cid.toString();
-            writeTree(host, community.address, tree);
+            writeTree({ host, community, tree });
             await provide({ community, cids: [...blocks, ...newBlocks].map((block) => block.cid.toString()), wait: false });
         });
     },
@@ -579,7 +621,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
                     tree.buckets[bucket] = cid.toString();
                     await provide({ community, cids: newBlocks.map((block) => block.cid.toString()), wait: false });
                 }
-                writeTree(host, community.address, tree);
+                writeTree({ host, community, tree });
             }
         });
         for (const path of paths) community._mfsPathsToRemove.delete(path);
@@ -595,13 +637,20 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
             const host = nodeStateOf(community).client._host;
             const tree = readTree(host, oldAddress);
             if (!tree) return;
-            writeTree(host, newAddress, tree);
+            // The buckets are held under the community's key, so only the name they are stored under changes
+            host.storage.datastore.put(treeKey(newAddress), textEncoder.encode(JSON.stringify(tree)));
             host.storage.datastore.delete(treeKey(oldAddress));
         });
     },
 
     async removeCommunityTree({ community }) {
-        nodeStateOf(community).client._host.storage.datastore.delete(treeKey(community.address));
+        const { owned, datastore } = nodeStateOf(community).client._host.storage;
+        owned.atomically(() => {
+            datastore.delete(treeKey(community.address));
+            owned.releaseAll({ owner: treeOwnerOf(community) });
+            // delete() also unpins everything its DB names. Here nothing can be forgotten: the community is going
+            owned.releaseAll({ owner: pinOwnerOf(community) });
+        });
     },
 
     async flushCommunityTree() {

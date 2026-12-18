@@ -292,8 +292,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                 const storageToClose = hostStorage;
                 hostBlockstore = new TieredBlockstore({
                     owned: hostStorage.owned,
-                    cache: lruBlockstore,
-                    ownedIndex: hostStorage.datastore.ownedBlocks
+                    cache: lruBlockstore
                 });
                 closeBlockstore = async () => {
                     await closeReaderBlockstore();
