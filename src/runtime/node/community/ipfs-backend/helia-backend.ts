@@ -8,7 +8,7 @@ import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { createIPNSRecord, marshalIPNSRecord, multihashToIPNSRoutingKey, unmarshalIPNSRecord, type IPNSRecord } from "ipns";
 import type { Logger } from "@pkcprotocol/pkc-logger";
-import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
 import type { ProvideToRoutersOptions } from "../../../../helia/helia-for-pkc.js";
 import { newestHeldForeignIpnsRecord, type IpnsPubsubLocalStore } from "../../../../helia/util.js";
@@ -37,10 +37,11 @@ const LAST_FULL_REPROVIDE_KEY = new Key("/pkc/last-full-reprovide-at");
 // Kubo's reprovide interval (Provide.DHT.Interval) and first-run delay, which the routers' 24h record lifetime needs
 const FULL_REPROVIDE_INTERVAL_MS = 22 * 60 * 60 * 1000;
 const FIRST_FULL_REPROVIDE_DELAY_MS = 60 * 1000;
-// A full reprovide in which a request failed is run again this much later, this many times. Then it counts as done, so a
-// router that is gone for good does not have every block announced to the others six times an hour
-const FULL_REPROVIDE_RETRY_DELAY_MS = 10 * 60 * 1000;
-const FULL_REPROVIDE_MAX_RETRIES = 3;
+// A full reprovide in which a request failed is run again after the first delay, doubled after each failure up to the last.
+// It goes on until every request succeeds: records from before the outage last 24h at most. At the longest delay, a router
+// that is gone for good costs the others four announcements of every block a day
+const FULL_REPROVIDE_FIRST_RETRY_MS = 10 * 60 * 1000;
+const FULL_REPROVIDE_LONGEST_RETRY_MS = 6 * 60 * 60 * 1000;
 // How long getIpnsRecord looks for a foreign record on the network before it settles for what the node holds
 const FOREIGN_RECORD_LOOKUP_TIMEOUT_MS = 20 * 1000;
 // How long new cids wait to be announced together, and how many make a request on their own
@@ -62,7 +63,8 @@ type NodeState = {
     // By community address: each community re-announces its own topics when the node's addresses change
     lastAnnouncedAddrs: Map<string, string>;
     reprovideTimer: ReturnType<typeof setTimeout> | undefined;
-    reprovideRetries: number;
+    // How many full reprovides in a row had a failed request
+    failedReprovides: number;
     // The node is stopping: its datastore closes next, so nothing here may touch it or start a request again
     stopped: boolean;
 };
@@ -86,7 +88,7 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
             treeLocks: new Map(),
             lastAnnouncedAddrs: new Map(),
             reprovideTimer: undefined,
-            reprovideRetries: 0,
+            failedReprovides: 0,
             stopped: false
         };
         nodeStates.set(client, state);
@@ -227,6 +229,11 @@ export function fullReprovideDueInMs({ lastFullReprovideAt, now }: { lastFullRep
     return Math.max(FIRST_FULL_REPROVIDE_DELAY_MS, lastFullReprovideAt + FULL_REPROVIDE_INTERVAL_MS - now);
 }
 
+// When to try again after `failedReprovides` full reprovides in a row had a failed request
+export function fullReprovideRetryInMs(failedReprovides: number): number {
+    return Math.min(FULL_REPROVIDE_LONGEST_RETRY_MS, FULL_REPROVIDE_FIRST_RETRY_MS * 2 ** (failedReprovides - 1));
+}
+
 function scheduleFullReprovide({
     client,
     state,
@@ -241,7 +248,9 @@ function scheduleFullReprovide({
     if (!datastore.has(LAST_FULL_REPROVIDE_KEY)) recordFullReprovide(client);
     const lastFullReprovideAt = Number(new TextDecoder().decode(datastore.get(LAST_FULL_REPROVIDE_KEY)));
     const dueInMs =
-        state.reprovideRetries > 0 ? FULL_REPROVIDE_RETRY_DELAY_MS : fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
+        state.failedReprovides > 0
+            ? fullReprovideRetryInMs(state.failedReprovides)
+            : fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
     state.reprovideTimer = setTimeout(async () => {
         if (state.stopped) return;
         let complete = false;
@@ -254,13 +263,7 @@ function scheduleFullReprovide({
             log.error("Failed to reprovide the owned blocks", e);
         }
         if (state.stopped) return;
-        if (complete) state.reprovideRetries = 0;
-        else if (state.reprovideRetries < FULL_REPROVIDE_MAX_RETRIES) state.reprovideRetries++;
-        else {
-            log.error(`Requests of the full reprovide still fail after ${FULL_REPROVIDE_MAX_RETRIES} retries, the next one is in 22h`);
-            state.reprovideRetries = 0;
-            recordFullReprovide(client);
-        }
+        state.failedReprovides = complete ? 0 : state.failedReprovides + 1;
         scheduleFullReprovide({ client, state, log });
     }, dueInMs);
     state.reprovideTimer.unref?.();
@@ -432,7 +435,12 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
         state.lastAnnouncedAddrs.set(community.address, addrs);
         // The first call only notes the addresses: start() has just announced these cids with them
         if (lastAnnounced === undefined || lastAnnounced === addrs) return;
-        await provide({ community, cids: connectionCriticalCids(community), wait: true });
+        const cids = connectionCriticalCids(community);
+        // Readers of a delegated community look up its anchor first, whose record this node serves (putForeignIpnsRecord)
+        const anchorName = community.anchor?.publicKey;
+        if (anchorName && readForeignIpnsRecord(client._host.storage, anchorName))
+            cids.push(pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(anchorName)));
+        await provide({ community, cids, wait: true });
     },
 
     async ensureSignerKey() {},
@@ -489,6 +497,13 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
 
     async putForeignIpnsRecord({ community, ipnsName, recordBytes }) {
         await storeAndServeIpnsRecord({ community, ipnsName, datastoreKey: foreignIpnsRecordKey(ipnsName), marshaledRecord: recordBytes });
+        // As Kubo does for a name it serves: readers find this node through the name's topic. The topics of the community's
+        // own name are announced by providePubsubTopicRoutingCidsIfNeeded, which knows nothing of this one
+        await this.storePubsubTopicRoutingBlocks({
+            community,
+            pubsubTopics: [ipnsNameToIpnsOverPubsubTopic(ipnsName)],
+            log: community._log
+        });
     },
 
     async cancelIpnsPubsubSubscriptions({ community, ipnsNames }) {

@@ -77,18 +77,22 @@ onStdinMessages(async (message) => {
             const pkc = readers[0];
             const signer = await pkc.createSigner();
             let published = 0;
-            for (let i = 0; i < message.count; i++) {
-                const post = await pkc.createComment({
-                    communityAddress: message.community,
-                    signer,
-                    title: `seed post ${i} ${randomUUID()}`,
-                    content: `seed content ${randomUUID()}`
-                });
-                const verified = new Promise((resolve) => post.once("challengeverification", resolve));
-                await post.publish();
-                const verification = await withTimeout(verified, "challengeverification");
-                if (verification.challengeSuccess) published++;
-                await post.stop();
+            try {
+                for (let i = 0; i < message.count; i++) {
+                    const post = await pkc.createComment({
+                        communityAddress: message.community,
+                        signer,
+                        title: `seed post ${i} ${randomUUID()}`,
+                        content: `seed content ${randomUUID()}`
+                    });
+                    const verified = new Promise((resolve) => post.once("challengeverification", resolve));
+                    await post.publish();
+                    const verification = await withTimeout(verified, "challengeverification");
+                    if (verification.challengeSuccess) published++;
+                    await post.stop();
+                }
+            } catch (error) {
+                return send({ published, error: String(error?.stack ?? error) });
             }
             send({ published });
         }

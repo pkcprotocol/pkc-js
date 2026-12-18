@@ -16,7 +16,7 @@ import {
     heliaCommunityIpfsBackend as backend,
     reprovideOwnedBlocks
 } from "../../../dist/node/runtime/node/community/ipfs-backend/helia-backend.js";
-import { ipnsNameToIpnsOverPubsubTopic } from "../../../dist/node/util.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../dist/node/util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { InputPKCOptions } from "../../../dist/node/types.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -215,6 +215,26 @@ describeSkipIfRpc("A Helia community host", () => {
             expect((await backend.getIpnsRecord({ community, ipnsName })).sequence).toBe(3n);
         });
 
+        it("announces the name's topic, again when the node's addresses change, so readers find this host", async () => {
+            const privateKey = await generateKeyPair("Ed25519");
+            const ipnsName = privateKey.publicKey.toString();
+            const topicCid = pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(ipnsName));
+            const pkc = await makePkc();
+            const community = (await pkc.createCommunity({ anchor: { publicKey: ipnsName } })) as LocalCommunity;
+            const recordBytes = await recordOf(privateKey, (await rawCid("anchored")).toString(), 0n);
+            await backend.putForeignIpnsRecord({ community, ipnsName, recordBytes });
+            expect(router.getProvidersFor(topicCid).map((p) => p.ID)).toEqual([clientOf(pkc)._helia.libp2p.peerId.toString()]);
+
+            await backend.reprovideOnAddressChangeIfDue({ community });
+            vi.spyOn(clientOf(pkc)._helia.libp2p, "getMultiaddrs").mockReturnValue([multiaddr("/ip4/127.0.0.1/tcp/4556")]);
+            const announcedBefore = router.acceptedProviderPublishCount;
+            await backend.reprovideOnAddressChangeIfDue({ community });
+            expect(router.acceptedProviderPublishCount).toBe(announcedBefore + 1);
+            expect(JSON.parse(router.requests.filter((r) => r.method === "PUT").at(-1)!.body).Providers[0].Payload.Keys).toContain(
+                topicCid
+            );
+        });
+
         it("finds the newer record another host serves, instead of answering with its own old copy", async () => {
             const privateKey = await generateKeyPair("Ed25519");
             const ipnsName = privateKey.publicKey.toString();
@@ -231,12 +251,6 @@ describeSkipIfRpc("A Helia community host", () => {
                 ipnsName,
                 recordBytes: await recordOf(privateKey, newTarget, 20n)
             });
-            await backend.storePubsubTopicRoutingBlocks({
-                community: currentCommunity,
-                pubsubTopics: [ipnsNameToIpnsOverPubsubTopic(ipnsName)],
-                log: currentCommunity._log
-            });
-
             expect(await resolveName(staleHost, ipnsName, true)).toBe(`/ipfs/${newTarget}`);
             expect((await backend.getIpnsRecord({ community: staleCommunity, ipnsName })).sequence).toBe(20n);
             // and the newer host is not talked back by the older one

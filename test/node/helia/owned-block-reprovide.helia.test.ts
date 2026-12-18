@@ -6,7 +6,11 @@ import { sha256 } from "multiformats/hashes/sha2";
 import * as raw from "multiformats/codecs/raw";
 import PKC from "../../../dist/node/index.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
-import { fullReprovideDueInMs, reprovideOwnedBlocks } from "../../../dist/node/runtime/node/community/ipfs-backend/helia-backend.js";
+import {
+    fullReprovideDueInMs,
+    fullReprovideRetryInMs,
+    reprovideOwnedBlocks
+} from "../../../dist/node/runtime/node/community/ipfs-backend/helia-backend.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
@@ -89,6 +93,11 @@ describe("fullReprovideDueInMs", () => {
     it("is due 22h after the last full reprovide (or the node's first start)", () => {
         expect(fullReprovideDueInMs({ lastFullReprovideAt: now, now })).toBe(22 * hour);
         expect(fullReprovideDueInMs({ lastFullReprovideAt: now - hour, now })).toBe(21 * hour);
+    });
+
+    it("after a failure is retried soon, then less and less often, but several times within the routers' 24h", () => {
+        const minutes = [1, 2, 3, 4, 5, 6, 7, 20].map((failed) => fullReprovideRetryInMs(failed) / 60_000);
+        expect(minutes).toEqual([10, 20, 40, 80, 160, 320, 360, 360]);
     });
 
     it("is never sooner than a minute after a start, however overdue", () => {
