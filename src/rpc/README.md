@@ -23,6 +23,7 @@ console.log(`test server pkc wss listening on port ${port}`)
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | port | `number` | | Port to listen on. `0` asks the OS for a free port |
+| listenAddress | `string` | `"localhost"` | Address `port` is bound on. The default accepts connections from this machine only, on `127.0.0.1` and `::1`. To accept connections from other machines, or from containers, set the address of one interface, or `0.0.0.0` (IPv4) or `::` (IPv6, and IPv4 on most systems) for all of them. Those connections need `authKey`. Has no effect with `server`, which the caller binds |
 | server | `http.Server` or `https.Server` | | An existing HTTP(S) server to attach to, in place of `port` |
 | pkcOptions | `PKCOptions` | | Options of the `PKC` instance the server creates |
 | authKey | `string` | `undefined` | Connections that do not come from localhost are rejected unless the request path is `/<authKey>`, e.g. `ws://host:port/<authKey>`. A connection through a proxy (one that sends `X-Forwarded-For`) does not count as localhost |

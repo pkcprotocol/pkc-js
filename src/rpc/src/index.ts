@@ -18,6 +18,7 @@ import {
     generateSubscriptionId,
     isOriginTrustedWithoutAuthKey
 } from "./utils.js";
+import { DEFAULT_LISTEN_ADDRESS, listenOnLoopback } from "./listen.js";
 import type {
     PKCWsServerClassOptions,
     JsonRpcSendNotificationOptions,
@@ -254,6 +255,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
     constructor({
         port,
+        listenAddress,
         server,
         pkc,
         authKey,
@@ -284,7 +286,17 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         } else {
             this._httpServer = http.createServer();
             this._ownsHttpServer = true;
-            if (typeof port === "number") this._httpServer.listen(port);
+            const address = listenAddress ?? DEFAULT_LISTEN_ADDRESS;
+            if (typeof port === "number") {
+                if (address === DEFAULT_LISTEN_ADDRESS)
+                    listenOnLoopback({
+                        httpServer: this._httpServer,
+                        port,
+                        onIpv6Unavailable: (error) =>
+                            this._log("pkc-ws-server: No IPv6 on this machine, listening on 127.0.0.1 only", error.code)
+                    });
+                else this._httpServer.listen(port, address);
+            }
         }
         this._httpServer.on("request", (req, res) => {
             // rpc-websockets does not register request listeners — any HTTP request reaching
@@ -2629,6 +2641,7 @@ const createPKCWsServer = async (options: CreatePKCWsServerOptions) => {
     const pkcWss = new PKCWsServer({
         pkc,
         port: parsedOptions.port,
+        listenAddress: parsedOptions.listenAddress,
         server: parsedOptions.server,
         authKey: parsedOptions.authKey,
         startStartedCommunitiesOnStartup: parsedOptions.startStartedCommunitiesOnStartup,
