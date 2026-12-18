@@ -1562,6 +1562,8 @@ await community.start()
 
 > Stop polling the network for new community updates started by community.update(). Also stop listening for new posts on the pubsub started by community.start(), and stop publishing them.
 
+Always `await` both `community.update()` and `community.stop()`. In particular, wait for `stop()` to finish before calling `update()` again on the same instance: an `update()` made while `stop()` is still running can be ignored or undone by it, which leaves the instance without updates.
+
 ### `community.update()`
 
 > Start polling the network for new posts published in the community, update itself and emit the 'update' event. Only usable if community.address exists.
@@ -1575,16 +1577,16 @@ const options = {
   address: '12D3KooW...'
 }
 const community = await pkc.createCommunity(options)
-community.on('update', (updatedCommunityInstance) => {
+community.on('update', async (updatedCommunityInstance) => {
   console.log(updatedCommunityInstance)
 
   // if you want to stop polling for new updates after only the first one
-  community.stop()
+  await community.stop()
 })
 community.on('error', (error) => {
   console.error(error)
 })
-community.update()
+await community.update()
 ```
 
 ### `community.export(options?)`
@@ -1701,7 +1703,7 @@ const options = {
 }
 const community = await pkc.createCommunity(options)
 community.on('update', (updatedCommunity) => console.log(updatedCommunity))
-community.update()
+await community.update()
 
 // stop updating in 10 minutes
 setTimeout(() => community.stop(), 600000)
@@ -1845,13 +1847,13 @@ await comment.publish()
 ```js
 const commentCid = 'Qm...'
 const comment = await pkc.getComment({cid: commentCid})
-comment.on('update', (updatedCommentInstance) => {
+comment.on('update', async (updatedCommentInstance) => {
   console.log(updatedCommentInstance)
 
   // if you want to stop polling for new updates after only the first one
-  comment.stop()
+  await comment.stop()
 })
-comment.update()
+await comment.update()
 
 // if you already fetched the comment and only want the updates
 const commentDataFetchedEarlier = {content, author, cid, ...comment}
@@ -1859,12 +1861,14 @@ const comment = await pkc.createComment(commentDataFetchedEarlier)
 comment.on('update', () => {
   console.log('the comment instance updated itself:', comment)
 })
-comment.update()
+await comment.update()
 ```
 
 ### `comment.stop()`
 
 > Stop polling the network for new comment updates started by comment.update().
+
+Always `await` both `comment.update()` and `comment.stop()`. In particular, wait for `stop()` to finish before calling `update()` again on the same instance: an `update()` made while `stop()` is still running can be ignored or undone by it, which leaves the instance without updates.
 
 ## Comment Events
 The comment events.
@@ -1892,7 +1896,7 @@ const comment = await pkc.getComment({cid: commentCid})
 comment.on('update', (updatedComment) => {
   console.log(updatedComment)
 })
-comment.update()
+await comment.update()
 
 // stop looking for updates after 10 minutes
 setTimeout(() => comment.stop(), 600000)
