@@ -8,7 +8,7 @@ import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { createIPNSRecord, marshalIPNSRecord, multihashToIPNSRoutingKey, unmarshalIPNSRecord, type IPNSRecord } from "ipns";
 import type { Logger } from "@pkcprotocol/pkc-logger";
-import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
 import type { ProvideToRoutersOptions } from "../../../../helia/helia-for-pkc.js";
 import { newestHeldForeignIpnsRecord, type IpnsPubsubLocalStore } from "../../../../helia/util.js";
@@ -435,12 +435,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
         state.lastAnnouncedAddrs.set(community.address, addrs);
         // The first call only notes the addresses: start() has just announced these cids with them
         if (lastAnnounced === undefined || lastAnnounced === addrs) return;
-        const cids = connectionCriticalCids(community);
-        // Readers of a delegated community look up its anchor first, whose record this node serves (putForeignIpnsRecord)
-        const anchorName = community.anchor?.publicKey;
-        if (anchorName && readForeignIpnsRecord(client._host.storage, anchorName))
-            cids.push(pubsubTopicToDhtKey(ipnsNameToIpnsOverPubsubTopic(anchorName)));
-        await provide({ community, cids, wait: true });
+        await provide({ community, cids: connectionCriticalCids(community), wait: true });
     },
 
     async ensureSignerKey() {},
@@ -497,13 +492,6 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
 
     async putForeignIpnsRecord({ community, ipnsName, recordBytes }) {
         await storeAndServeIpnsRecord({ community, ipnsName, datastoreKey: foreignIpnsRecordKey(ipnsName), marshaledRecord: recordBytes });
-        // As Kubo does for a name it serves: readers find this node through the name's topic. The topics of the community's
-        // own name are announced by providePubsubTopicRoutingCidsIfNeeded, which knows nothing of this one
-        await this.storePubsubTopicRoutingBlocks({
-            community,
-            pubsubTopics: [ipnsNameToIpnsOverPubsubTopic(ipnsName)],
-            log: community._log
-        });
     },
 
     async cancelIpnsPubsubSubscriptions({ community, ipnsNames }) {
