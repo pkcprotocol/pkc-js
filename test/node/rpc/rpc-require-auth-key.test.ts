@@ -92,10 +92,20 @@ describe.each([
 
 describe("RPC server with requireAuthKey and no usable authKey", () => {
     // A URL changes these, so no client could ever present them
-    it.each([["a b"], ["a#b"], ["é"], [".."]])("refuses to start with authKey: %j, which a URL changes", async (authKey) => {
+    it.each([["a b"], ["a#b"], ["a?b"], ["é"], [".."]])("refuses to start with authKey: %j, which a URL changes", async (authKey) => {
         await expect(PKCWsServer.PKCWsServer({ port: 0, authKey, requireAuthKey: true })).rejects.toMatchObject({
             code: "ERR_INVALID_CREATE_PKC_WS_SERVER_OPTIONS_SCHEMA"
         });
+    });
+
+    it("does not put the refused key in the error", async () => {
+        const authKey = "my secret key";
+        const error: Error & { details?: unknown } = await PKCWsServer.PKCWsServer({ port: 0, authKey, requireAuthKey: true }).then(
+            () => Promise.reject(new Error("should have refused the key")),
+            (e) => e
+        );
+        expect(error).toMatchObject({ code: "ERR_INVALID_CREATE_PKC_WS_SERVER_OPTIONS_SCHEMA" });
+        expect(`${error.stack}${JSON.stringify(error)}${JSON.stringify(error.details)}`).not.toContain(authKey);
     });
 
     it.each([[undefined], [""]])("refuses to start with authKey: %j", async (authKey) => {

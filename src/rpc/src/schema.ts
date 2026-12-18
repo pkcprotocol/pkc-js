@@ -50,11 +50,9 @@ export const CreatePKCWsServerOptionsSchema = z
         path: ["authKey"]
     });
 
-// The auth key is the path of the RPC URL, and a URL changes some characters of it: "a b" is sent as "/a%20b"
-const isUsableInRpcUrl = (authKey: string): boolean => {
-    const { pathname, search } = new URL(`ws://localhost/${authKey}`);
-    return `${pathname}${search}` === `/${authKey}`;
-};
+// The auth key is the path of the RPC URL, and a URL changes some characters of it: "a b" is sent as "/a%20b". A "?" ends
+// the path, and rpc-websockets finds the methods of a connection by its path alone
+const isUsableInRpcUrl = (authKey: string): boolean => new URL(`ws://localhost/${authKey}`).pathname === `/${authKey}`;
 
 // rpc WS
 
