@@ -7,6 +7,7 @@ import assert from "assert";
 import scraper from "open-graph-scraper";
 import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
 import { PKCError } from "../../pkc-error.js";
+import { importKeyIntoKuboNodeOnce, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
 import probe from "probe-image-size";
 import { PKC } from "../../pkc/pkc.js";
 import { STORAGE_KEYS } from "../../constants.js";
@@ -321,60 +322,27 @@ export function markLocalCommunityDbAsBeingWritten(pkc: PKC, communityAddress: s
     return markCommunityDbAsBeingWritten({ dataPath: pkc.dataPath!, communityAddress });
 }
 
-export async function importSignerIntoKuboNode(
-    ipnsKeyName: string,
-    ipfsKey: Uint8Array,
-    kuboRpcClientOptions: KuboRpcClient["_clientOptions"],
-    log: Logger
-): Promise<{ id: string; name: string } | undefined> {
-    if (typeof ipnsKeyName !== "string") throw Error("ipnsKeyName needs to be defined before importing key into IPFS node");
-    if (!ipfsKey || ipfsKey.constructor?.name !== "Uint8Array" || ipfsKey.byteLength <= 0)
-        throw Error("ipfsKey needs to be defined before importing key into IPFS node");
-
-    const normalizedKey = Uint8Array.from(ipfsKey);
-    const kuboRpcUrl = kuboRpcClientOptions.url;
-    if (!kuboRpcUrl) throw Error(`Can't figure out ipfs node URL from ipfsNode (${JSON.stringify(kuboRpcClientOptions)}`);
-    const url = `${kuboRpcUrl}/key/import?arg=${ipnsKeyName}&ipns-base=b58mh`;
-
+// Retries when Kubo gave no answer (a network error). An answer that refuses the key is final.
+export async function importSignerIntoKuboNode({
+    log,
+    ...importOptions
+}: ImportSignerIntoKuboNodeOptions & { log: Logger }): Promise<{ id: string; name: string } | undefined> {
     const numOfRetries = 3;
     return new Promise((resolve, reject) => {
         const operation = retry.operation({ retries: numOfRetries, factor: 2, minTimeout: 2000 });
         operation.attempt(async (currentAttempt) => {
-            let res: Response;
             try {
-                const data = new FormData();
-                data.append("file", new Blob([normalizedKey.buffer]));
-                res = await fetch(url, { method: "POST", body: data, headers: kuboRpcClientOptions.headers });
+                const importedKey = await importKeyIntoKuboNodeOnce(importOptions);
+                if (importedKey)
+                    log("importSignerIntoKuboNode: Imported IPNS' signer", importedKey, "into kubo node", importOptions.kuboRpcClient.url);
+                resolve(importedKey);
             } catch (error) {
                 log.error(
                     `importSignerIntoKuboNode: Failed attempt ${currentAttempt}/${numOfRetries + 1} to import key into kubo node:`,
                     error
                 );
-                if (operation.retry(error as Error)) return;
-                reject(operation.mainError() || error);
-                return;
-            }
-
-            if (res.status === 500) {
-                resolve(undefined); // key already imported
-                return;
-            }
-            if (res.status !== 200) {
-                reject(new PKCError("ERR_FAILED_TO_IMPORT_IPFS_KEY", { url, status: res.status, statusText: res.statusText, ipnsKeyName }));
-                return;
-            }
-
-            try {
-                const resJson = (await res.json()) as { Id: string; Name: string };
-                log("importSignerIntoKuboNode: Imported IPNS' signer into kubo node", resJson, " Onto kubo rpc URL", kuboRpcUrl);
-                resolve({ id: resJson.Id, name: resJson.Name });
-            } catch (error) {
-                log.error(
-                    `importSignerIntoKuboNode: Failed attempt ${currentAttempt}/${numOfRetries + 1} to parse kubo key/import response:`,
-                    error
-                );
-                if (operation.retry(error as Error)) return;
-                reject(operation.mainError() || error);
+                if (!(error instanceof PKCError) && operation.retry(error as Error)) return;
+                reject(error);
             }
         });
     });

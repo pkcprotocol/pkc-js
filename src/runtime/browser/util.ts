@@ -3,7 +3,7 @@ import { default as browserNativeFunctions } from "./native-functions.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 // kubo-rpc-client is dynamic-imported inside createKuboRpcClient (below) so it stays off the eager
 // import path; only a PKC that actually constructs a kubo client pays for it.
-import { PKCError } from "../../pkc-error.js";
+import { importKeyIntoKuboNodeOnce, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
 
 // Functions should not be called in browser
 export const getDefaultDataPath = () => undefined;
@@ -40,29 +40,13 @@ export const tryToDeleteCommunitiesThatFailedToBeDeletedBefore = () => {
     throw Error("tryToDeleteCommunitiesThatFailedToBeDeletedBefore should not be called in browser");
 };
 
-export async function importSignerIntoKuboNode(ipnsKeyName: string, ipfsKey: Uint8Array, ipfsNode: KuboRpcClient["_clientOptions"]) {
-    const data = new FormData();
-    if (typeof ipnsKeyName !== "string") throw Error("ipnsKeyName needs to be defined before importing key into IPFS node");
-    if (!ipfsKey || ipfsKey.constructor?.name !== "Uint8Array" || ipfsKey.byteLength <= 0)
-        throw Error("ipfsKey needs to be defined before importing key into IPFS node");
-
-    // create a fresh ArrayBuffer-backed view to avoid SharedArrayBuffer issues
-    const normalizedKey = Uint8Array.from(ipfsKey);
-    data.append("file", new Blob([normalizedKey.buffer]));
-    const nodeUrl = ipfsNode.url;
-    if (!nodeUrl) throw Error(`Can't figure out ipfs node URL from ipfsNode (${JSON.stringify(ipfsNode)}`);
-    const url = `${nodeUrl}/key/import?arg=${ipnsKeyName}&ipns-base=b58mh`;
-    const res = await fetch(url, {
-        method: "POST",
-        body: data,
-        headers: ipfsNode.headers
-    });
-
-    if (res.status !== 200)
-        throw new PKCError("ERR_FAILED_TO_IMPORT_IPFS_KEY", { url, status: res.status, statusText: res.statusText, ipnsKeyName });
-    const resJson = (await res.json()) as { Id: string; Name: string };
-
-    return { id: resJson.Id, name: resJson.Name };
+export async function importSignerIntoKuboNode({
+    log,
+    ...importOptions
+}: ImportSignerIntoKuboNodeOptions & { log: Logger }): Promise<{ id: string; name: string } | undefined> {
+    const importedKey = await importKeyIntoKuboNodeOnce(importOptions);
+    if (importedKey) log("importSignerIntoKuboNode: Imported IPNS' signer", importedKey, "into kubo node", importOptions.kuboRpcClient.url);
+    return importedKey;
 }
 
 export async function createKuboRpcClient(
