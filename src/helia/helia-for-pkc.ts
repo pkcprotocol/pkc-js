@@ -38,6 +38,7 @@ import { EventEmitter } from "events";
 import type { HeliaWithLibp2pPubsub, IpnsPushChannelState, IpnsRecordArrivalListener } from "./types.js";
 import { PKCError } from "../pkc-error.js";
 import { Libp2pJsClient } from "./libp2pjsClient.js";
+import { HostedTopics } from "./hosted-topics.js";
 import {
     BITSWAP_SESSION_STALLED_GET_FAILOVER_MS,
     cacheIpnsRecordInPubsubLocalStore,
@@ -816,6 +817,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
         const stopController = new AbortController();
         const WARMUP_MAX_PEERS = 4;
         const warmupPromisesByTopic = new Map<string, Promise<void>>();
+        const hostedTopics = new HostedTopics();
         const warmupForTopic = (topic: string, options?: { signal?: AbortSignal }): Promise<void> => {
             if (helia.libp2p.services.pubsub.getSubscribers(topic).length > 0) return Promise.resolve();
             const existing = warmupPromisesByTopic.get(topic);
@@ -824,10 +826,10 @@ export async function createLibp2pJsClientOrUseExistingOne(
             // caller signal (the IPNS resolver's, for a name nobody is subscribed to) otherwise waits out its
             // 10 s subscriber timeout on a stopped node, with its timer, poll interval and findProviders query.
             const p = (async () => {
-                // A node hosting a community stores and announces the routing block of each of its topics (issue
+                // A node hosting a community announces the routing cid of each of its topics (issue
                 // #708): readers find it and connect to it, so it needs no peers to subscribe, and the only provider
                 // it could dial is itself. Without this its own start() fails while nobody else is on the topic.
-                if (hostBlockstore && (await hostBlockstore.owned.has(pubsubTopicToDhtKeyCid(topic)))) return;
+                if (hostedTopics.has(pubsubTopicToDhtKeyCid(topic).toString())) return;
                 await connectToPubsubPeers({
                     helia,
                     pubsubTopic: topic,
@@ -1579,7 +1581,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
             ipnsPushChannel,
             host:
                 hostStorage && hostBlockstore
-                    ? { storage: hostStorage, blockstore: hostBlockstore, ipnsPubsubRouter, onStop: [] }
+                    ? { storage: hostStorage, blockstore: hostBlockstore, ipnsPubsubRouter, hostedTopics, onStop: [] }
                     : undefined
         };
 

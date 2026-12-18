@@ -64,9 +64,8 @@ type NodeState = {
     flushTimer: ReturnType<typeof setTimeout> | undefined;
     flushing: Promise<void> | undefined;
     treeLocks: Map<string, Promise<unknown>>;
-    // By community address, the cids readers find a running community through. Announced again when the node's addresses
-    // change: a browser can dial the host only at the address it gets with its certificate, some time after the start
-    topicCids: Map<string, string[]>;
+    // The addresses the running communities' topics were last announced with. They are announced again when these change: a
+    // browser can dial the host only at the address it gets with its certificate, some time after the start
     lastAnnouncedAddrs: string | undefined;
     addrsTimer: ReturnType<typeof setTimeout> | undefined;
     reprovideTimer: ReturnType<typeof setTimeout> | undefined;
@@ -96,7 +95,6 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
             flushTimer: undefined,
             flushing: undefined,
             treeLocks: new Map(),
-            topicCids: new Map(),
             lastAnnouncedAddrs: undefined,
             addrsTimer: undefined,
             reprovideTimer: undefined,
@@ -181,7 +179,7 @@ async function announceTopicsIfAddrsChanged({ client, state, log }: { client: Li
     // Nothing announced yet: the first announcement will have the current addresses
     if (state.stopped || state.lastAnnouncedAddrs === undefined || addrs === state.lastAnnouncedAddrs) return;
     state.lastAnnouncedAddrs = addrs;
-    for (const cid of [...state.topicCids.values()].flat()) state.queued.add(cid);
+    for (const cid of client._host!.hostedTopics.all()) state.queued.add(cid);
     await flushProvideQueue({ client, state, log });
 }
 
@@ -457,7 +455,7 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
                 });
             }
         }
-        state.topicCids.set(community.address, cids);
+        client._host.hostedTopics.set(community.address, cids);
         state.lastAnnouncedAddrs ??= addrsOf(client);
         await provide({ community, cids, wait: true });
     },
@@ -563,8 +561,8 @@ export const heliaCommunityIpfsBackend: CommunityIpfsBackend = {
     },
 
     async cancelIpnsPubsubSubscriptions({ community, ipnsNames }) {
-        const { client, state } = nodeStateOf(community);
-        state.topicCids.delete(community.address); // stopping: nothing of it to find here any more
+        const { client } = nodeStateOf(community);
+        client._host.hostedTopics.delete(community.address); // stopping: nothing of it to find here any more
         const pubsub = client._helia.libp2p.services.pubsub;
         for (const ipnsName of ipnsNames) {
             if (!ipnsName) continue;

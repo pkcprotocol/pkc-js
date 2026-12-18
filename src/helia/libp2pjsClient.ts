@@ -7,6 +7,7 @@ import type { ParsedPKCOptions } from "../types.js";
 import type { pubSubIPNSRouting } from "@helia/ipns";
 import type { HeliaHostStorage } from "../runtime/node/helia-host/host-storage.js";
 import type { TieredBlockstore } from "./tiered-blockstore.js";
+import type { HostedTopics } from "./hosted-topics.js";
 
 type Libp2pJsClientInit = {
     helia: HeliaWithLibp2pPubsub;
@@ -26,6 +27,8 @@ export type Libp2pJsClientHost = {
     storage: HeliaHostStorage;
     blockstore: TieredBlockstore;
     ipnsPubsubRouter: ReturnType<typeof pubSubIPNSRouting>;
+    // The topics of the communities running on this node. Their blocks stay stored after a community stops, so those do not tell
+    hostedTopics: HostedTopics;
     // Run when the node stops, before its storage closes: what hosts communities on it ends its timers and requests here
     onStop: (() => Promise<void>)[];
 };

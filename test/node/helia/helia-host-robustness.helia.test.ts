@@ -148,6 +148,32 @@ describeSkipIfRpc("A Helia community host", () => {
         expect(router.acceptedProviderPublishCount).toBe(before + 1);
     });
 
+    it("looks for a community's peers again once it no longer hosts it, as after a move to another node", async () => {
+        const [formerHost, newHost] = [await makePkc(), await makePkc()];
+        const [former, moved] = [await newCommunity(formerHost), await newCommunity(newHost)];
+        const topic = "moved community's challenge topic";
+        const store = (community: LocalCommunity) =>
+            backend.storePubsubTopicRoutingBlocks({ community, pubsubTopics: [topic], log: community._log });
+        const connectedToNewHost = () =>
+            clientOf(formerHost)
+                ._helia.libp2p.getPeers()
+                .some((peer) => peer.equals(clientOf(newHost)._helia.libp2p.peerId));
+        const { pubsub } = clientOf(formerHost).heliaWithKuboRpcClientFunctions;
+        const onMessage = () => {};
+
+        await store(former);
+        await store(moved);
+        clientOf(newHost)._helia.libp2p.services.pubsub.subscribe(topic);
+        await pubsub.subscribe(topic, onMessage);
+        expect(connectedToNewHost()).toBe(false); // hosting it: the only peers to look for would be itself
+        await pubsub.unsubscribe(topic, onMessage);
+
+        await backend.cancelIpnsPubsubSubscriptions({ community: former, ipnsNames: [] }); // as stop() does
+        await pubsub.subscribe(topic, onMessage);
+        await vi.waitFor(() => expect(connectedToNewHost()).toBe(true), { timeout: 10_000 });
+        await pubsub.unsubscribe(topic, onMessage);
+    });
+
     it("a full reprovide that reached no router is not recorded as done", async () => {
         const gone = new MockHttpRouter();
         await gone.start();
