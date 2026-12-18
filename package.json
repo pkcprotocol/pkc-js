@@ -95,6 +95,7 @@
         "@multiformats/murmur3": "2.2.5",
         "@noble/curves": "2.4.0",
         "@noble/hashes": "2.4.0",
+        "@pkcprotocol/http-router-provider": "0.0.1",
         "@pkcprotocol/kubo-rpc-client": "7.1.0-pkc.11",
         "@pkcprotocol/pkc-logger": "0.3.1",
         "@types/better-sqlite3": "7.6.13",

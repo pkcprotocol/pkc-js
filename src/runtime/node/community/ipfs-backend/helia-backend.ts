@@ -10,7 +10,7 @@ import { createIPNSRecord, marshalIPNSRecord, multihashToIPNSRoutingKey, unmarsh
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
-import { HttpRouterProvider } from "../../http-router-provider/index.js";
+import { HttpRouterProvider } from "@pkcprotocol/http-router-provider";
 import { hostIpnsRecordKey } from "../../helia-host/host-storage.js";
 import type { LocalCommunity } from "../local-community.js";
 import { readStoredIpnsSequence } from "../local-community/ipns-publishing.js";

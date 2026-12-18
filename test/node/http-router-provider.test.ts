@@ -4,15 +4,12 @@ import { peerIdFromPrivateKey } from "@libp2p/peer-id";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import * as raw from "multiformats/codecs/raw";
-import {
-    HttpRouterProvider,
-    addrsForProviderRecord,
-    buildSignedProvidersBody
-} from "../../dist/node/runtime/node/http-router-provider/index.js";
+import { HttpRouterProvider, addrsForProviderRecord, buildSignedProvidersBody } from "@pkcprotocol/http-router-provider";
 import { MockHttpRouter, extractRawProviderPayloads } from "../../dist/node/runtime/node/test/mock-http-router.js";
 
-// The provider announcer a Helia host uses instead of Kubo's (issue #708), against a router that verifies records the
-// way pkc-http-router does. No network beyond loopback, no test server.
+// The provider announcer a Helia host uses instead of Kubo's (issue #708), @pkcprotocol/http-router-provider, against
+// pkc-js's MockHttpRouter with signature verification on, the router the other Helia host tests announce to. The
+// package's own suite covers interop with the real pkc-http-router. No network beyond loopback, no test server.
 
 const makeCids = async (count: number) =>
     Promise.all(
