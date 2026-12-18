@@ -657,7 +657,7 @@ describeIfRpc("RPC subscriptions after the websocket auto-reconnects (#425)", ()
                 restore: () =>
                     new Promise<void>((resolve, reject) => {
                         httpServer.once("error", reject);
-                        httpServer.listen(address.port, () => {
+                        httpServer.listen(address.port, address.address, () => {
                             httpServer.removeListener("error", reject);
                             resolve();
                         });

@@ -38,6 +38,9 @@ export async function createInProcessRpcServer(opts: {
     allowPrivateKeyExport?: boolean;
     // Only for a test restarting a server at the address its clients already know; defaults to an OS-assigned port
     port?: number;
+    listenAddress?: string;
+    // Runs before the server is listening, for a test that listens to errors of the bind itself
+    onCreated?: (rpcServer: PKCWsServerType) => void;
 }): Promise<{
     rpcServer: PKCWsServerType;
     rpcUrl: string;
@@ -48,6 +51,7 @@ export async function createInProcessRpcServer(opts: {
     try {
         rpcServer = await PKCWsServer.PKCWsServer({
             port: opts.port ?? 0,
+            listenAddress: opts.listenAddress,
             authKey: opts.authKey,
             allowPrivateKeyExport: opts.allowPrivateKeyExport
         });
@@ -56,6 +60,7 @@ export async function createInProcessRpcServer(opts: {
         restorePKCJs();
     }
 
+    opts.onCreated?.(rpcServer);
     const httpServer = (rpcServer as unknown as { _httpServer: HTTPServer })._httpServer;
     try {
         // once() rejects if the server emits "error" before "listening" (EMFILE/EACCES) and

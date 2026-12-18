@@ -12,6 +12,9 @@ const WsServerClassOptions = z.object({
     // 0 asks the OS for an ephemeral port (no reserve-then-rebind race); read the bound port from
     // the server's http server after the "listening" event
     port: z.number().int().nonnegative().optional(),
+    // Address `port` is bound on, not used with `server`. Default "localhost": 127.0.0.1 and ::1, like Kubo's
+    // Addresses.API, which is loopback too. min(1) because Node reads an empty host as every interface.
+    listenAddress: z.string().min(1).optional(),
     server: z.custom<HTTPServer | HTTPSServer>().optional()
 });
 
