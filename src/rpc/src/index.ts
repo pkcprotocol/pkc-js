@@ -214,6 +214,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     } = {};
     private _setSettingsQueue: Promise<void> = Promise.resolve();
     authKey: string | undefined;
+    private _requireAuthKey: boolean;
     private _trackedCommunityListeners = new WeakMap<LocalCommunity, Map<keyof CommunityEvents, Set<(...args: any[]) => void>>>();
     private _getIpFromConnectionRequest = (req: IncomingMessage) => <string>req.socket.remoteAddress; // we set it up here so we can mock it in tests
 
@@ -261,6 +262,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         server,
         pkc,
         authKey,
+        requireAuthKey,
         startStartedCommunitiesOnStartup,
         autoStartConcurrency,
         allowPrivateKeyExport,
@@ -269,6 +271,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         super();
         this._log = pkc.logger.child({ namespace: "pkc-js-rpc:pkc-ws-server" });
         this.authKey = authKey;
+        this._requireAuthKey = requireAuthKey ?? false;
         this._autoStartOnBoot = startStartedCommunitiesOnStartup ?? true;
         // Clamp to at least 1 since pLimit(0) throws. 0 or 1 means sequential (no parallelism)
         this._autoStartConcurrency = Math.max(1, autoStartConcurrency ?? 5);
@@ -322,7 +325,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // block non-localhost requests without auth key for security
 
                 const requestOriginatorIp = this._getIpFromConnectionRequest(req);
-                this._log.trace("pkc-ws-server: Received new connection request from", requestOriginatorIp, "with url", req.url);
+                // req.url is never logged: it holds the auth key, or a mistyped one
+                this._log.trace("pkc-ws-server: Received new connection request from", requestOriginatorIp);
                 const xForwardedFor = Boolean(req.rawHeaders.find((item, i) => item.toLowerCase() === "x-forwarded-for" && i % 2 === 0));
 
                 // client is on localhost and server is not forwarded by a proxy
@@ -332,13 +336,18 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // the request path is the auth key, e.g. localhost:9138/some-random-auth-key (not secure on http)
                 const hasAuth = this.authKey && `/${this.authKey}` === req.url;
 
+                if (this._requireAuthKey && !hasAuth) {
+                    this._log("Rejecting RPC connection request from", requestOriginatorIp, "because requireAuthKey is on");
+                    callback(false, 403, "You need to set the auth key to connect");
+                    return;
+                }
+
                 // if isn't localhost and doesn't have auth, block access
                 if (!isLocalhost && !hasAuth) {
                     this._log(
                         `pkc-ws-server: Rejecting RPC connection request from`,
                         requestOriginatorIp,
-                        `rejected because there is no auth key, url:`,
-                        req.url
+                        `because it has no auth key or a wrong one`
                     );
                     callback(false, 403, "You need to set the auth key to connect remotely");
                     return;
@@ -347,12 +356,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 // a web page connects from localhost too, so a page from a remote origin also needs the auth key
                 const origin = req.headers.origin;
                 if (!hasAuth && !isOriginTrustedWithoutAuthKey(origin)) {
-                    this._log(
-                        `Rejecting RPC connection request from web page origin`,
-                        origin,
-                        `because there is no auth key, url:`,
-                        req.url
-                    );
+                    this._log(`Rejecting RPC connection request from web page origin`, origin, `because it has no auth key or a wrong one`);
                     callback(false, 403, "You need to set the auth key to connect from this web page origin");
                     return;
                 }
@@ -2651,6 +2655,7 @@ const createPKCWsServer = async (options: CreatePKCWsServerOptions) => {
         listenAddress: parsedOptions.listenAddress,
         server: parsedOptions.server,
         authKey: parsedOptions.authKey,
+        requireAuthKey: parsedOptions.requireAuthKey,
         startStartedCommunitiesOnStartup: parsedOptions.startStartedCommunitiesOnStartup,
         autoStartConcurrency: parsedOptions.autoStartConcurrency,
         allowPrivateKeyExport: parsedOptions.allowPrivateKeyExport,

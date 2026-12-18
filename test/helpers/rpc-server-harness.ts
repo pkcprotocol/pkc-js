@@ -35,6 +35,7 @@ export type PKCWsServerType = Awaited<ReturnType<typeof PKCWsServer.PKCWsServer>
 export async function createInProcessRpcServer(opts: {
     serverPKC: PKCType;
     authKey: string;
+    requireAuthKey?: boolean;
     allowPrivateKeyExport?: boolean;
     // Only for a test restarting a server at the address its clients already know; defaults to an OS-assigned port
     port?: number;
@@ -53,6 +54,7 @@ export async function createInProcessRpcServer(opts: {
             port: opts.port ?? 0,
             listenAddress: opts.listenAddress,
             authKey: opts.authKey,
+            requireAuthKey: opts.requireAuthKey,
             allowPrivateKeyExport: opts.allowPrivateKeyExport
         });
     } finally {

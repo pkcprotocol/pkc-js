@@ -1,3 +1,4 @@
+import { rpcUrlWithoutAuthKey } from "../clients/rpc-client/rpc-url.js";
 import { PKC, throwIfOptionsUseRawSubplebbitIpfs, withoutSignerSecrets } from "./pkc.js";
 import type { InputPKCOptions, GetCommunityArgs, GetCommentArgs } from "../types.js";
 import { parseCreateRpcCommunityFunctionArgumentSchemaWithPKCErrorIfItFails } from "../schema/schema-util.js";
@@ -54,10 +55,10 @@ export class PKCWithRpcClient extends PKC {
             const rpcClient = this.clients.pkcRpcClients[rpcUrl];
             rpcClient.on("error", (err) => this.emit("error", err));
             rpcClient.initalizeCommunitieschangeEvent().catch((err) => {
-                log.error("_init: Failed to initialize RPC", rpcUrl, "communitieschange event", err);
+                log.error("_init: Failed to initialize RPC", rpcUrlWithoutAuthKey(rpcUrl), "communitieschange event", err);
             });
             rpcClient.initalizeSettingschangeEvent().catch((err) => {
-                log.error("_init: Failed to initialize RPC", rpcUrl, "settingschange event", err);
+                log.error("_init: Failed to initialize RPC", rpcUrlWithoutAuthKey(rpcUrl), "settingschange event", err);
             });
         }
         // TODO merge different pkcRpcClient.communities

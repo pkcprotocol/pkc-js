@@ -22,6 +22,9 @@ export const CreatePKCWsServerOptionsSchema = z
     .object({
         pkcOptions: z.custom<InputPKCOptions>().optional(), // no need to validate here, will be validated with await PKC()
         authKey: z.string().optional(),
+        // Ask every connection for the auth key, also the ones from this machine. Off by default, like Kubo's
+        // API.Authorizations (issue #684)
+        requireAuthKey: z.boolean().optional(),
         startStartedCommunitiesOnStartup: z.boolean().optional(),
         // Controls how many communities are auto-started in parallel on boot.
         // 0 or 1 disables parallelism (sequential start). Default: 5
@@ -37,7 +40,19 @@ export const CreatePKCWsServerOptionsSchema = z
         exportFileMaxAgeMs: z.number().int().nonnegative().optional()
     })
     .merge(WsServerClassOptions)
-    .loose();
+    .loose()
+    .refine((options) => !options.requireAuthKey || Boolean(options.authKey), {
+        message: "requireAuthKey needs a non-empty authKey",
+        path: ["authKey"]
+    })
+    .refine((options) => !options.requireAuthKey || !options.authKey || isUsableInRpcUrl(options.authKey), {
+        message: "requireAuthKey needs an authKey that a URL path does not change: letters, digits, - and _ are safe",
+        path: ["authKey"]
+    });
+
+// The auth key is the path of the RPC URL, and a URL changes some characters of it: "a b" is sent as "/a%20b". A "?" ends
+// the path, and rpc-websockets finds the methods of a connection by its path alone
+const isUsableInRpcUrl = (authKey: string): boolean => new URL(`ws://localhost/${authKey}`).pathname === `/${authKey}`;
 
 // rpc WS
 

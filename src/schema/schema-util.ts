@@ -324,7 +324,8 @@ export function parseCreatePKCWsServerOptionsSchemaWithPKCErrorIfItFails(
     if (!parseRes.success)
         throw new PKCError("ERR_INVALID_CREATE_PKC_WS_SERVER_OPTIONS_SCHEMA", {
             zodError: parseRes.error,
-            challengeAnswers: options
+            // PKCError prints its details in the stack, so the auth key would end up in logs and crash output
+            options: { ...options, ...(options?.authKey ? { authKey: "[redacted]" } : {}) }
         });
     else return options;
 }
