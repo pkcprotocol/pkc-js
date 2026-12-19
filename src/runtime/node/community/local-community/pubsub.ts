@@ -1,4 +1,5 @@
-import { ipnsNameToIpnsOverPubsubTopic, retryKuboBlockPutPinAndProvidePubsubTopic } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
+import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import type { LocalCommunity } from "../local-community.js";
 import { challengeExchangePubsubTopic } from "./comment-updates.js";
 
@@ -73,16 +74,5 @@ export async function providePubsubTopicRoutingCidsIfNeeded(community: LocalComm
     if (topics.length === 0) return;
 
     community._lastPubsubTopicRoutingProvideAt = now;
-    const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-    for (const topic of topics) {
-        try {
-            await retryKuboBlockPutPinAndProvidePubsubTopic({
-                ipfsClient: kuboRpcClient,
-                log,
-                pubsubTopic: topic
-            });
-        } catch (error) {
-            log.error("_providePubsubTopicRoutingCidsIfNeeded: Failed to reprovide pubsub topic routing block", { topic, error });
-        }
-    }
+    await getCommunityIpfsBackend(community).storePubsubTopicRoutingBlocks({ community, log, pubsubTopics: topics });
 }

@@ -1,4 +1,5 @@
-import { hideClassPrivateProps, retryKuboIpfsAddAndProvide, timestamp } from "../../../util.js";
+import { hideClassPrivateProps, timestamp } from "../../../util.js";
+import { getCommunityIpfsBackend } from "./ipfs-backend/index.js";
 import { calculateIpfsCid } from "../../../ipfs-cid.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import v8 from "node:v8";
@@ -283,7 +284,6 @@ export class PageGenerator {
         chunks: ModQueueCommentInPage[][],
         sortName = "pendingApproval"
     ): Promise<{ pages: ModQueuePageIpfs[]; cids: string[] }> {
-        const ipfsClient = this._community._clientsManager.getDefaultKuboRpcClient();
         const listOfPage: ModQueuePageIpfs[] = new Array(chunks.length);
         const cids: string[] = new Array(chunks.length);
         for (let i = chunks.length - 1; i >= 0; i--) {
@@ -304,13 +304,12 @@ export class PageGenerator {
             // Not recorded as a pin about to be made, unlike a posts or replies page: the stored record names the
             // first mod queue page only, so a later page left behind by a failed cycle could not be told from one the
             // published queue still chains to, and unpinning that one is worse than keeping the other (issue #671)
-            const addRes = await retryKuboIpfsAddAndProvide({
-                ipfsClient: ipfsClient._client,
+            const addRes = await getCommunityIpfsBackend(this._community).addContent({
+                community: this._community,
                 log: this._log,
                 content,
-                addOptions: { pin: true },
-                provideOptions: { recursive: true },
-                provideInBackground: true
+                pin: true,
+                provide: "background"
             });
             cids[i] = addRes.path;
             listOfPage[i] = modQueuePageIpfs;
@@ -399,13 +398,12 @@ export class PageGenerator {
         // Before the pin: a cycle that fails or a process that dies before storing what names this page leaves the row
         // behind, and the next cycle unpins it (issue #671)
         this._community._dbHandler.recordPinsAboutToBeMade([await calculateIpfsCid(content)]);
-        const addRes = await retryKuboIpfsAddAndProvide({
-            ipfsClient: this._community._clientsManager.getDefaultKuboRpcClient()._client,
+        const addRes = await getCommunityIpfsBackend(this._community).addContent({
+            community: this._community,
             log: this._log,
             content,
-            addOptions: { pin: true },
-            provideOptions: { recursive: true },
-            provideInBackground: true
+            pin: true,
+            provide: "background"
         });
         return addRes.path;
     }
