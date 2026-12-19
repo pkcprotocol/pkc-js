@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, describe, it } from "vitest";
 import {
     mockPKC,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishWithExpectedResult,
     resolveWhenConditionIsTrue,
     publishToModQueueWithDepth,
@@ -32,7 +32,7 @@ interface TestContext {
 
 async function createTestContext({ retentionSeconds }: { retentionSeconds?: number } = {}): Promise<TestContext> {
     const pkc = await mockPKC();
-    const remotePKC = await mockGatewayPKC();
+    const remotePKC = await mockReaderOnAnotherNode();
     const community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
     community.setMaxListeners(100);
     await community.start();

@@ -9,7 +9,7 @@ import {
     resolveWhenConditionIsTrue,
     loadAllPages,
     getCommentWithCommentUpdateProps,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishRandomPost,
     forceLocalSubPagesToAlwaysGenerateMultipleChunks,
     publishToModQueueWithDepth,
@@ -50,7 +50,7 @@ for (const commentInPendingApprovalDepth of depthsToTest) {
 
         beforeAll(async () => {
             pkc = await mockPKC();
-            remotePKC = await mockGatewayPKC();
+            remotePKC = await mockReaderOnAnotherNode();
             community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
             community.setMaxListeners(100);
             modSigner = await pkc.createSigner();

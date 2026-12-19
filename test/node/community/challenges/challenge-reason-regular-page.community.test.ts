@@ -9,7 +9,7 @@
 
 import {
     mockPKC,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishRandomPost,
     publishWithExpectedResult,
     resolveWhenConditionIsTrue
@@ -49,7 +49,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate.reason on a regular comment"
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        remotePKC = await mockGatewayPKC();
+        remotePKC = await mockReaderOnAnotherNode();
         pkc.settings = { challenges: { "reason-challenge": createReasonChallengeFactory() } };
 
         community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;

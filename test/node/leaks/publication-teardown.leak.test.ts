@@ -1,10 +1,10 @@
 // Leak suite (#496): non-RPC publisher. Each test asserts the clean behaviour.
 import { mockPKC, mockGatewayPKC, generateMockPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { it, beforeAll, afterAll, expect } from "vitest";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { ChallengeFileInput, ChallengeInput, ChallengeResultInput } from "../../../dist/node/community/types.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
 // starts failing once the leak is fixed: remove the .fails then.
@@ -26,7 +26,8 @@ const waitFor = async (predicate: () => boolean, timeoutMs: number): Promise<boo
 };
 
 // Skipped under RPC: registers in-process challenge factories and drives a non-RPC publisher's watchdog
-describeSkipIfRpc("leak: publications that never leave pkc._publishingPublications", () => {
+// Not on a Helia host: the publisher's Kubo pubsub is an in-process mock, which the host's real gossipsub never hears
+describeOnKuboHostOnly("leak: publications that never leave pkc._publishingPublications", () => {
     let pkc: PKCType;
     let publisherPKC: PKCType;
     let silentCommunity: LocalCommunity;

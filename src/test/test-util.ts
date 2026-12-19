@@ -976,6 +976,12 @@ export async function mockGatewayPKC(opts?: MockPKCOptions) {
     return pkc;
 }
 
+// A reader with no IPFS node of the community's host to ask: through the test server's gateway when Kubo hosts. The test
+// server's gateway has no routers and cannot find a community on a Helia host, so there it is a libp2p-js node of its own
+export async function mockReaderOnAnotherNode(opts?: MockPKCOptions) {
+    return isHeliaHostTestMode() ? mockRemotePKC(opts) : mockGatewayPKC(opts);
+}
+
 export async function publishRandomReply({
     parentComment,
     pkc,
@@ -1889,6 +1895,8 @@ export function getAvailablePKCConfigsToTestAgainst(opts?: {
             ? ["remote-kubo-rpc", "remote-libp2pjs", "remote-ipfs-gateway"]
             : ["local-kubo-rpc", "remote-kubo-rpc", "remote-libp2pjs", "remote-ipfs-gateway"];
         if (!isBrowser && isRpcFlagOn()) pkcConfigCodes.push("remote-pkc-rpc");
+        // The test server's gateway has no routers, so it cannot find what a Helia host in this process publishes
+        if (isHeliaHostTestMode()) pkcConfigCodes.splice(pkcConfigCodes.indexOf("remote-ipfs-gateway"), 1);
         const availableConfigs = pick(testConfigCodeToPKCInstanceWithHumanName, pkcConfigCodes);
         if (opts.includeOnlyTheseTests?.length) {
             return Object.values(pick(availableConfigs, opts.includeOnlyTheseTests));
