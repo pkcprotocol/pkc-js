@@ -53,16 +53,27 @@ function padDb(pkc: PKCType, address: string, megabytes: number) {
 }
 
 const cleanups: (() => Promise<unknown>)[] = [];
+// Removed once the test is over and not by a cleanup: a test that restarts its server runs the cleanups halfway and
+// opens the same data path again. The padded databases and their backups add up to gigabytes over a few runs
+const dataPaths = new Set<string>();
 afterEach(async () => {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    try {
+        for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    } finally {
+        // retried, since Windows can keep a file busy for a moment after it is closed
+        for (const dataPath of dataPaths) await fsPromises.rm(dataPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        dataPaths.clear();
+    }
 });
 
 async function embedded(dataPath = uniqueTmpDataPath("export-records")) {
+    dataPaths.add(dataPath);
     const pkc = await mockPKC({ dataPath });
     cleanups.push(async () => pkc.destroyed || pkc.destroy());
     return pkc;
 }
 async function rpc(dataPath = uniqueTmpDataPath("export-records-rpc"), allowPrivateKeyExport?: boolean) {
+    dataPaths.add(dataPath);
     const serverPKC = await mockRpcServerPKC({ dataPath });
     const { rpcServer, rpcUrl } = await createInProcessRpcServer({ serverPKC, authKey: "export-records", allowPrivateKeyExport });
     cleanups.push(() => rpcServer.destroy());
