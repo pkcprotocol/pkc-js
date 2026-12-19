@@ -816,9 +816,11 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
     }
     try {
         if (abortError) throw abortError;
-        // One deadline covers both the RPC subscribe round trip and the first record.
-        // A timeout or abort detaches this caller even if other mirrors are still waiting.
+        // RPC startup can wait on a shared subscribe, so include it in the caller's
+        // deadline. Direct clients arm their own IPNS timeouts during update(). Let
+        // them start first so a failed fetch retains its per-provider errors.
         const startup = community.state === "started" ? undefined : community.update();
+        if (startup && !community._pkc._pkcRpcClient) await Promise.race([startup, abortPromise]);
         const loaded = Promise.all([startup, Promise.race([updatePromise, nonRetriableErrorPromise])]);
         await pTimeout(Promise.race([loaded, abortPromise]), {
             milliseconds: timeoutMs,
