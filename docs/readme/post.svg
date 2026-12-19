@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="132" viewBox="0 0 820 132" id="send" role="img" aria-labelledby="title">
+  <title id="title">An author signs a post, the community checks its rules, and readers verify the signature.</title>
+  <style>
+    svg { --bg: #f5f8ff; --ink: #162338; --blue: #1859e7; --link: #91addf; }
+    text { font: 600 21px system-ui, sans-serif; text-anchor: middle; fill: var(--ink); }
+    .packet { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      :target .packet { animation: travel 1s ease-in-out both; }
+      :target .second { animation-delay: 1.2s; }
+      :target .check { animation: verify .4s 2.2s backwards; }
+      @keyframes travel {
+        0% { transform: translateX(0); opacity: 0; }
+        15%, 85% { opacity: 1; }
+        100% { transform: translateX(180px); opacity: 0; }
+      }
+      @keyframes verify {
+        from { stroke-dashoffset: 34; }
+      }
+    }
+  </style>
+  <defs>
+    <g id="hop" stroke="var(--link)" fill="none" stroke-linecap="round" stroke-width="2">
+      <path d="M0 0H180m-7-6 7 6-7 6"/>
+      <path d="M0 0 54-22 93 0 121 20 180 0M54-22 121 20" opacity=".5"/>
+      <g fill="var(--bg)" stroke="var(--blue)">
+        <circle cx="54" cy="-22" r="4"/><circle cx="93" cy="0" r="6"/><circle cx="121" cy="20" r="4"/>
+      </g>
+    </g>
+  </defs>
+  <rect width="820" height="132" rx="14" fill="var(--bg)"/>
+  <g transform="translate(180 48)">
+    <use href="#hop"/>
+    <circle class="packet" r="6" fill="var(--blue)"/>
+  </g>
+  <g transform="translate(460 48)">
+    <use href="#hop"/>
+    <circle class="packet second" r="6" fill="var(--blue)"/>
+  </g>
+  <g fill="none" stroke="var(--blue)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <g transform="translate(130 48)">
+      <path d="M-7 14-20 18-16 5 9-20Q12-23 15-20L20-15Q23-12 20-9ZM5-16 16-5M-16 5-7 14M0 20H22"/>
+    </g>
+    <g transform="translate(410 48)">
+      <path d="M0-23Q10-16 20-15V-2Q20 14 0 23Q-20 14-20-2V-15Q-10-16 0-23Z"/>
+      <path d="M-9-1-3 5 9-7"/>
+    </g>
+    <g transform="translate(690 48)">
+      <circle cx="-5" cy="-5" r="18"/>
+      <path d="M8 8 22 22"/>
+      <path class="check" d="M-14-5-8 1 4-11" stroke-dasharray="34"/>
+    </g>
+  </g>
+  <text x="130" y="108">Author signs</text>
+  <text x="410" y="108">Community checks</text>
+  <text x="690" y="108">Readers verify</text>
+</svg>
