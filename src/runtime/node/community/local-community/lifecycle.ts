@@ -527,13 +527,13 @@ export async function initMirroringStartedOrUpdatingCommunity(community: LocalCo
     community._mirroredStartedOrUpdatingCommunity.community.on("challenge", community._mirroredStartedOrUpdatingCommunity.challenge);
 
     const clientKeys = keys(community.clients);
-    for (const clientType of clientKeys)
-        if (community.clients[clientType])
-            for (const clientUrl of Object.keys(community.clients[clientType]))
-                if (clientUrl in community._mirroredStartedOrUpdatingCommunity.community.clients[clientType])
-                    community.clients[clientType][clientUrl].mirror(
-                        community._mirroredStartedOrUpdatingCommunity.community.clients[clientType][clientUrl]
-                    );
+    for (const clientType of clientKeys) {
+        // The other PKC may have no clients of this type at all: one hosts on Kubo and the other on its libp2p-js node
+        const mirroredClients = community._mirroredStartedOrUpdatingCommunity.community.clients[clientType];
+        if (!community.clients[clientType] || !mirroredClients) continue;
+        for (const clientUrl of Object.keys(community.clients[clientType]))
+            if (clientUrl in mirroredClients) community.clients[clientType][clientUrl].mirror(mirroredClients[clientUrl]);
+    }
     if (startedCommunity.updateCid)
         await community.initInternalCommunityAfterFirstUpdateNoMerge(startedCommunity.toJSONInternalAfterFirstUpdate());
     else await community.initInternalCommunityBeforeFirstUpdateNoMerge(startedCommunity.toJSONInternalBeforeFirstUpdate());
