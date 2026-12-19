@@ -3,7 +3,7 @@ import { WebSocketServer, type WebSocket, type RawData } from "ws";
 import { EventEmitter } from "events";
 import PKC from "../../../dist/node/index.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
-import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
+import { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import { findUpdatingCommunity } from "../../../dist/node/pkc/tracked-instance-registry-util.js";
 import { pollUntil } from "../../helpers/rpc-server-harness.js";
 
@@ -82,6 +82,13 @@ class HoldingRpcServer {
         return this._respondWithSubscription(socket, request);
     }
 
+    reject(method: string) {
+        const index = this.held.findIndex(({ request }) => request.method === method);
+        if (index === -1) throw Error(`No held ${method} call to reject`);
+        const [{ socket, request }] = this.held.splice(index, 1);
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "subscribe failed" } }));
+    }
+
     private _handleMessage(socket: WebSocket, raw: RawData) {
         const request = JSON.parse(raw.toString()) as JsonRpcRequest;
         if (typeof request.id !== "number") return;
@@ -146,6 +153,118 @@ describe("RPC subscriptions answered after the community instance was stopped", 
     });
 
     const rpcClient = () => pkc.clients.pkcRpcClients[server.url];
+
+    for (const method of ["communityUpdateSubscribe", "commentUpdateSubscribe"]) {
+        const create = () =>
+            method === "communityUpdateSubscribe"
+                ? pkc.createCommunity({ publicKey: remoteCommunityPublicKey })
+                : pkc.createComment({ cid: "QmUFu8fzuT1th3jJYgR4oRgGpw3sgRALr4nbenA4pyoCav" });
+
+        it(`${method}: concurrent callers keep one subscription until the last listener stops`, async () => {
+            const [a, b] = await Promise.all([create(), create()]);
+            server.holdMethods.add(method);
+            const updates = Promise.all([a.update(), b.update()]);
+            await pollUntil(() => server.heldCount(method) > 0, { intervalMs: 10 });
+            await a.stop();
+            const id = server.release(method);
+            expect(server.callsOf(method)).to.have.length(1);
+            await updates;
+            expect(b.state).to.equal("updating");
+            expect(rpcClient().subscriptionActive(id)).to.be.true;
+            await b.stop();
+            expect(server.unsubscribed).to.deep.equal([id]);
+            expect(rpcClient().subscriptionActive(id)).to.be.false;
+            expect(pkc._updatingCommunities.size() + pkc._updatingComments.size()).to.equal(0);
+        });
+
+        it(`${method}: every mirror sees a subscribe failure and can retry`, async () => {
+            const [a, b, c] = await Promise.all([create(), create(), create()]);
+            server.holdMethods.add(method);
+            const updates = [a.update(), b.update()];
+            await pollUntil(() => server.heldCount(method) > 0, { intervalMs: 10 });
+            // Join both during creation and during the subscribe round trip.
+            updates.push(c.update());
+            const results = Promise.allSettled(updates);
+            expect(server.callsOf(method)).to.have.length(1);
+            server.holdMethods.delete(method);
+            server.reject(method);
+            expect((await results).map(({ status }) => status)).to.deep.equal(["rejected", "rejected", "rejected"]);
+            expect([a.state, b.state, c.state]).to.deep.equal(["stopped", "stopped", "stopped"]);
+            expect(pkc._updatingCommunities.size() + pkc._updatingComments.size()).to.equal(0);
+            await Promise.all([a.update(), b.update()]);
+            expect(server.callsOf(method)).to.have.length(2);
+            await Promise.all([a.stop(), b.stop()]);
+            expect(server.unsubscribed).to.deep.equal(server.subscriptionIdsOf(method));
+        });
+    }
+
+    it("a requested name and the same key alone keep their own server-side record checks", async () => {
+        const [byKey, byName] = await Promise.all([
+            pkc.createCommunity({ publicKey: remoteCommunityPublicKey }),
+            pkc.createCommunity({ name: "named.bso", publicKey: remoteCommunityPublicKey })
+        ]);
+        await Promise.all([byKey.update(), byName.update()]);
+        expect(server.callsOf("communityUpdateSubscribe").map(({ params }) => params[0])).to.have.deep.members([
+            { publicKey: remoteCommunityPublicKey },
+            { name: "named.bso", publicKey: remoteCommunityPublicKey }
+        ]);
+        await Promise.all([byKey.stop(), byName.stop()]);
+        expect(server.unsubscribed).to.have.members(server.subscriptionIdsOf("communityUpdateSubscribe"));
+    });
+
+    it("concurrent requests for one name with different key hints preserve each server request", async () => {
+        const name = "named.bso";
+        const keys = [remoteCommunityPublicKey, (await pkc.createSigner()).address];
+        const communities = await Promise.all(keys.map((publicKey) => pkc.createCommunity({ name, publicKey })));
+        await Promise.all(communities.map((community) => community.update()));
+        expect(communities.map((community) => community.publicKey)).to.deep.equal(keys);
+        expect(server.callsOf("communityUpdateSubscribe").map(({ params }) => params[0])).to.have.deep.members(
+            keys.map((publicKey) => ({ name, publicKey }))
+        );
+        await Promise.all(communities.map((community) => community.stop()));
+        expect(server.unsubscribed).to.have.members(server.subscriptionIdsOf("communityUpdateSubscribe"));
+    });
+
+    it("an aborted getCommunity detaches immediately while another caller's subscribe is pending", async () => {
+        const active = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
+        server.holdMethods.add("communityUpdateSubscribe");
+        const update = active.update();
+        await pollUntil(() => server.heldCount("communityUpdateSubscribe") === 1, { intervalMs: 10 });
+        const [primary] = pkc._updatingCommunities.values();
+        const controller = new AbortController();
+        const result = pkc.getCommunity({ publicKey: remoteCommunityPublicKey, abortSignal: controller.signal }).catch((e: unknown) => e);
+        await pollUntil(() => primary._numOfListenersForUpdatingInstance === 2, { intervalMs: 10 });
+        controller.abort();
+        try {
+            await pollUntil(() => primary._numOfListenersForUpdatingInstance === 1, { timeoutMs: 1000, intervalMs: 10 });
+            expect(primary._numOfListenersForUpdatingInstance).to.equal(1);
+            expect(await result).toMatchObject({ code: "ERR_GET_COMMUNITY_ABORTED" });
+        } finally {
+            server.release("communityUpdateSubscribe");
+            await update;
+        }
+        expect(active.state).to.equal("updating");
+        expect(server.unsubscribed).to.be.empty;
+        await active.stop();
+    });
+
+    it("a temporary hosted snapshot cannot replace the live subscription for the same key", async () => {
+        const active = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
+        await active.update();
+        const [primary] = pkc._updatingCommunities.values();
+        // createCommunity() on a hosted key subscribes itself and stops after one update.
+        const snapshot = new RpcLocalCommunity(pkc);
+        snapshot.setAddress(remoteCommunityPublicKey);
+        await snapshot._createAndSubscribeToNewUpdatingCommunity(snapshot);
+        snapshot.setAddress(remoteCommunityPublicKey); // snapshot hydration refreshes registry aliases
+        const next = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
+        await next.update();
+        await snapshot.stop();
+        expect(primary._numOfListenersForUpdatingInstance).to.equal(2);
+        expect(server.callsOf("communityUpdateSubscribe")).to.have.length(2);
+        await Promise.all([active.stop(), next.stop()]);
+        expect(pkc._updatingCommunities.size()).to.equal(0);
+    });
 
     it("update() then stop() before the server answers: the answered subscription is unsubscribed", async () => {
         const community = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
