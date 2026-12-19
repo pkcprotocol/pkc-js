@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.197](https://github.com/pkcprotocol/pkc-js/compare/v0.0.196...v0.0.197) (2026-12-19)
+
+### Bug Fixes
+
+* **defaults:** replace third-party gateways, pubsub provider and HTTP routers ([#740](https://github.com/pkcprotocol/pkc-js/issues/740)) ([d8cf153](https://github.com/pkcprotocol/pkc-js/commit/d8cf153345a8574b77ca7399e665abe05d06d781)), references [#729](https://github.com/pkcprotocol/pkc-js/issues/729)
+
 ## [0.0.196](https://github.com/pkcprotocol/pkc-js/compare/v0.0.195...v0.0.196) (2026-12-19)
 
 ### Bug Fixes
