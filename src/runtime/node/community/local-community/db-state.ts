@@ -53,15 +53,12 @@ export async function importCommunitySignerIntoIpfsIfNeeded(community: LocalComm
     if (!community.signer.ipnsKeyName) throw Error("community.signer.ipnsKeyName is not defined");
     if (!community.signer.ipfsKey) throw Error("community.signer.ipfsKey is not defined");
 
-    await importSignerIntoKuboNode(
-        community.signer.ipnsKeyName,
-        community.signer.ipfsKey,
-        {
-            url: community._pkc.kuboRpcClientsOptions![0].url!.toString(),
-            headers: community._pkc.kuboRpcClientsOptions![0].headers
-        },
-        community._log
-    );
+    await importSignerIntoKuboNode({
+        ipnsKeyName: community.signer.ipnsKeyName,
+        ipfsKey: community.signer.ipfsKey,
+        kuboRpcClient: community._clientsManager.getDefaultKuboRpcClient(),
+        log: community._log
+    });
 }
 
 export function getDbInternalState(
