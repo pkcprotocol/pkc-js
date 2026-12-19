@@ -1,0 +1,64 @@
+import { CID } from "multiformats/cid";
+import { unixfs } from "@helia/unixfs";
+import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
+import type { PKC } from "../../dist/node/pkc/pkc.js";
+import type { Libp2pJsClient } from "../../dist/node/helia/libp2pjsClient.js";
+import { isHeliaHostTestMode } from "../../dist/node/test/test-util.js";
+import { itSkipIfRpc, describeSkipIfRpc } from "./conditional-tests.js";
+
+// What a community's host holds, asked of the host itself: the test server's Kubo, or the PKC's own libp2p-js (Helia) node
+// under PKC_TEST_COMMUNITY_HOST=helia (issue #708). Not over RPC, where the host is in another process.
+
+// For a test about Kubo itself: its API, its MFS, its daemon. Say above each use why it has no counterpart on Helia
+export const itOnKuboHostOnly = isHeliaHostTestMode() ? itSkipIfRpc.skip : itSkipIfRpc;
+export const describeOnKuboHostOnly = isHeliaHostTestMode() ? describeSkipIfRpc.skip : describeSkipIfRpc;
+
+function heliaHostOf(pkc: PKC) {
+    const client: Libp2pJsClient | undefined = Object.values(pkc.clients.libp2pJsClients)[0];
+    return client?._host;
+}
+
+const kuboOf = (pkc: PKC) => Object.values(pkc.clients.kuboRpcClients)[0]._client;
+
+// Whether the host keeps the block of this cid, for any of its communities
+export async function isPinnedByHost({ pkc, cid }: { pkc: PKC; cid: string }): Promise<boolean> {
+    const heliaHost = heliaHostOf(pkc);
+    if (heliaHost) return heliaHost.storage.owned.isReferenced(CID.parse(cid));
+    try {
+        for await (const _ of kuboOf(pkc).pin.ls({ paths: cid })) return true;
+        return false;
+    } catch (e) {
+        if ((e as Error).message.includes("is not pinned")) return false;
+        throw e;
+    }
+}
+
+// The size of a file in the community's postUpdates tree ("/<address>/postUpdates/<bucket>/<post cid>/update"),
+// undefined when there is no such file
+export async function hostedPostUpdateSize({ community, path }: { community: LocalCommunity; path: string }): Promise<number | undefined> {
+    const heliaHost = heliaHostOf(community._pkc);
+    if (!heliaHost) {
+        try {
+            return (await kuboOf(community._pkc).files.stat(path)).size;
+        } catch (e) {
+            if ((e as Error).message === "file does not exist") return undefined;
+            throw e;
+        }
+    }
+    const [address, , bucket, ...pathInBucket] = path.split("/").filter(Boolean);
+    const { Key } = await import("interface-datastore");
+    const key = new Key("/pkc/post-updates-tree/" + address);
+    if (!heliaHost.storage.datastore.has(key)) return undefined;
+    const tree = JSON.parse(new TextDecoder().decode(heliaHost.storage.datastore.get(key))) as { buckets: Record<string, string> };
+    if (!tree.buckets[bucket]) return undefined;
+    let size = 0;
+    try {
+        const files = unixfs({ blockstore: heliaHost.storage.owned });
+        for await (const chunk of files.cat(CID.parse(tree.buckets[bucket]), { path: pathInBucket.join("/") })) size += chunk.byteLength;
+    } catch (e) {
+        // The directory has no such entry. A missing block is another NotFoundError, and a real failure
+        if ((e as Error).message.startsWith("No link ")) return undefined;
+        throw e;
+    }
+    return size;
+}
