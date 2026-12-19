@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.0.198](https://github.com/pkcprotocol/pkc-js/compare/v0.0.197...v0.0.198) (2026-12-19)
+
 ## [0.0.197](https://github.com/pkcprotocol/pkc-js/compare/v0.0.196...v0.0.197) (2026-12-19)
 
 ### Bug Fixes
