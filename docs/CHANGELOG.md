@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.0.195](https://github.com/pkcprotocol/pkc-js/compare/v0.0.194...v0.0.195) (2026-12-19)
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** pkc-js now requires Node ^22.23.5, ^24.22.3 or >=26.15.1. Upgrade Node before upgrading pkc-js; projects with engine-strict enabled will refuse other Node versions.
+
+### Bug Fixes
+
+* **kubo:** import signers with the kubo client, only ignore "key already exists" errors ([#725](https://github.com/pkcprotocol/pkc-js/issues/725)) ([#737](https://github.com/pkcprotocol/pkc-js/issues/737)) ([367187c](https://github.com/pkcprotocol/pkc-js/commit/367187ca01b07c2c27f6c9f3369b84e22c99b17b))
+
+### Build
+
+* **deps:** require Node 26.15.1 ([#738](https://github.com/pkcprotocol/pkc-js/issues/738)) ([d9f8bcf](https://github.com/pkcprotocol/pkc-js/commit/d9f8bcf93a171f32cfc50a662df7f623ab975b44))
+
 ## [0.0.194](https://github.com/pkcprotocol/pkc-js/compare/v0.0.193...v0.0.194) (2026-12-18)
 
 ### Features
