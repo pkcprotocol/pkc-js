@@ -816,10 +816,13 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
     }
     try {
         if (abortError) throw abortError;
-        if (community.state !== "started") await community.update();
-        if (abortError) throw abortError; // abort may have landed while update() was in flight
-        if (criticalError) throw criticalError; // Non-retriable error may have fired while update() was in flight
-        await pTimeout(Promise.race([updatePromise, nonRetriableErrorPromise, abortPromise]), {
+        // RPC startup can wait on a shared subscribe, so include it in the caller's
+        // deadline. Direct clients arm their own IPNS timeouts during update(). Let
+        // them start first so a failed fetch retains its per-provider errors.
+        const startup = community.state === "started" ? undefined : community.update();
+        if (startup && !community._pkc._pkcRpcClient) await Promise.race([startup, abortPromise]);
+        const loaded = Promise.all([startup, Promise.race([updatePromise, nonRetriableErrorPromise])]);
+        await pTimeout(Promise.race([loaded, abortPromise]), {
             milliseconds: timeoutMs,
             message:
                 criticalError ||
@@ -832,6 +835,7 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
                     community
                 })
         });
+        if (abortError) throw abortError;
         if (criticalError) throw criticalError;
     } catch (e) {
         // Abort wins over whatever else the community happened to emit: the caller cancelled on

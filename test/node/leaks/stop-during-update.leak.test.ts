@@ -9,9 +9,6 @@ import { getAvailablePKCConfigsToTestAgainst, publishStaticCommunityWithPostInPa
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 
-// it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
-// starts failing once the leak is fixed: remove the .fails then.
-
 type StaticFixture = Awaited<ReturnType<typeof publishStaticCommunityWithPostInPages>>;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 1000));
 
@@ -42,7 +39,7 @@ describeSkipIfRpc("leak: stop() during update()", () => {
                 await fixture?.ipnsObj.pkc.destroy();
             });
 
-            it.fails("community.update() then stop() in the same tick", () =>
+            it("community.update() then stop() in the same tick", () =>
                 withPkc(async () => {
                     const community = await pkc.createCommunity({ address: fixture.communityAddress });
                     const updating = community.update();
@@ -53,8 +50,7 @@ describeSkipIfRpc("leak: stop() during update()", () => {
                         state: "stopped",
                         updatingCommunities: 0
                     });
-                })
-            );
+                }));
 
             it("comment.update() then stop() in the same tick", () =>
                 withPkc(async () => {
@@ -70,7 +66,7 @@ describeSkipIfRpc("leak: stop() during update()", () => {
                     }).toEqual({ state: "stopped", updatingComments: 0, updatingCommunities: 0 });
                 }));
 
-            it.fails("two instances of one community calling update() together share one updating instance", () =>
+            it("two instances of one community calling update() together share one updating instance", () =>
                 withPkc(async () => {
                     const [a, b] = await Promise.all([
                         pkc.createCommunity({ address: fixture.communityAddress }),
@@ -82,10 +78,9 @@ describeSkipIfRpc("leak: stop() during update()", () => {
                     await b.stop();
                     await settle();
                     expect({ whileUpdating, afterStop: pkc._updatingCommunities.size() }).toEqual({ whileUpdating: 1, afterStop: 0 });
-                })
-            );
+                }));
 
-            it.fails("two instances of one comment calling update() together share one updating instance", () =>
+            it("two instances of one comment calling update() together share one updating instance", () =>
                 withPkc(async () => {
                     const [a, b] = await Promise.all([
                         pkc.createComment({ cid: fixture.commentCid }),
@@ -97,8 +92,7 @@ describeSkipIfRpc("leak: stop() during update()", () => {
                     await b.stop();
                     await settle();
                     expect({ whileUpdating, afterStop: pkc._updatingComments.size() }).toEqual({ whileUpdating: 1, afterStop: 0 });
-                })
-            );
+                }));
         });
     }
 });

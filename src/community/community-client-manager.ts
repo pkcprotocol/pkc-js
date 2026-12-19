@@ -1259,8 +1259,6 @@ export class CommunityClientsManager extends PKCClientsManager {
                 ? keys(this._pkc.clients.ipfsGateways)
                 : await this._pkc._stats.sortGatewaysAccordingToScore("ipns");
 
-        // need to handle
-        // if all gateways returned the same community.updateCid
         const gatewayFetches: CommunityGatewayFetch = {};
 
         const stopSignal = this._community._getStopAbortSignal();
@@ -1504,7 +1502,7 @@ export class CommunityClientsManager extends PKCClientsManager {
             return { community: winner.community, cid: winner.cid };
         };
 
-        const promisesToIterate = Object.values(gatewayFetches).map((gatewayFetch) => gatewayFetch.promise);
+        const requests = Object.values(gatewayFetches);
 
         // Collect the smallest remaining cache countdown any gateway reported this poll — from
         // a served body, an etag-aborted 200 (both stored on gatewayFetches[].ttl) or a 304's
@@ -1513,7 +1511,7 @@ export class CommunityClientsManager extends PKCClientsManager {
         // back to its flat interval.
         const recordGatewayMaxAgeForPacing = () => {
             const maxAges: number[] = [];
-            for (const gatewayFetch of Object.values(gatewayFetches)) {
+            for (const gatewayFetch of requests) {
                 if (typeof gatewayFetch.ttl === "number") maxAges.push(gatewayFetch.ttl);
                 const maxAgeFrom304 = this._parseMaxAgeSeconds(<string | undefined>gatewayFetch.error?.details?.responseCacheControl);
                 if (typeof maxAgeFrom304 === "number") maxAges.push(maxAgeFrom304);
@@ -1521,42 +1519,50 @@ export class CommunityClientsManager extends PKCClientsManager {
             this._gatewayMaxAgeSecondsFromLastPoll = maxAges.length > 0 ? Math.min(...maxAges) : undefined;
         };
 
-        let suitableCommunity: { community: CommunityIpfsType; cid: string };
+        let suitableCommunity: ResultOfFetchingCommunity;
         try {
-            suitableCommunity = await new Promise<typeof suitableCommunity>((resolve, reject) =>
-                promisesToIterate.map((gatewayPromise, i) =>
-                    gatewayPromise
-                        .then(async (res) => {
-                            if ("error" in res) Object.values(gatewayFetches)[i].error = res.error;
-                            const gatewaysWithError = keys(gatewayFetches).filter((gatewayUrl) => gatewayFetches[gatewayUrl].error);
-                            if (gatewaysWithError.length === gatewaysSorted.length)
-                                // All gateways failed
-                                reject("All gateways failed to fetch community record " + ipnsName);
-
+            suitableCommunity = await new Promise<ResultOfFetchingCommunity>((resolve, reject) => {
+                let pending = requests.length;
+                if (!pending) return resolve(undefined);
+                for (const gateway of requests) {
+                    gateway.promise
+                        .then((res) => {
+                            if (!pending) return; // A late response must not change the winner's ipnsHops.
+                            throwIfAbortSignalAborted(stopSignal);
+                            if ("error" in res) gateway.error = res.error;
                             const recentCommunity = _findRecentCommunity();
-                            if (recentCommunity) {
-                                cleanUp();
+                            // A verified older or same-timestamp record is neither an error nor a winner.
+                            // Let every remaining gateway try, then settle even if none was newer.
+                            pending--;
+                            if (recentCommunity || pending === 0) {
+                                pending = 0;
                                 resolve(recentCommunity);
                             }
                         })
-                        .catch((err) => reject("One of the gateway promise requests thrown an error, should not happens:" + err))
-                )
-            );
-        } catch {
-            cleanUp();
+                        .catch((err) => {
+                            pending = 0;
+                            reject(err);
+                        });
+                }
+            });
+        } catch (err) {
             throwIfAbortSignalAborted(stopSignal);
-            recordGatewayMaxAgeForPacing();
-            const gatewayToError = mapValues(gatewayFetches, (gatewayFetch) => gatewayFetch.error!);
-            const hasGatewayConfirmingCurrentRecord = Object.keys(gatewayFetches)
-                .map((gatewayUrl) => gatewayFetches[gatewayUrl].error!)
-                .some(
-                    (err) =>
-                        err.details?.status === 304 ||
-                        err.code === "ERR_GATEWAY_ABORTING_LOADING_COMMUNITY_BECAUSE_WE_ALREADY_LOADED_THIS_RECORD"
-                );
+            throw err;
+        } finally {
+            cleanUp();
+        }
+
+        throwIfAbortSignalAborted(stopSignal);
+        recordGatewayMaxAgeForPacing();
+        if (!suitableCommunity) {
+            const hasGatewayConfirmingCurrentRecord = requests.some(
+                ({ error }) =>
+                    error?.details?.status === 304 ||
+                    error?.code === "ERR_GATEWAY_ABORTING_LOADING_COMMUNITY_BECAUSE_WE_ALREADY_LOADED_THIS_RECORD"
+            );
             // A 304 echoes the entity-tag the gateway matched: keep it in the verbatim etag
             // memory so later polls keep 304ing even after the CID scrolls out of the header (#328)
-            for (const gatewayFetch of Object.values(gatewayFetches)) {
+            for (const gatewayFetch of requests) {
                 if (gatewayFetch.error?.details?.status !== 304) continue;
                 const etagFrom304 = <string | undefined>gatewayFetch.error.details?.responseEtag;
                 if (etagFrom304) this._gatewayEtagsOfLoadedRecords.add(etagFrom304.replace(/^W\//, ""));
@@ -1616,6 +1622,9 @@ export class CommunityClientsManager extends PKCClientsManager {
                 return undefined;
             }
 
+            if (requests.some((gateway) => gateway.communityRecord)) return undefined;
+
+            const gatewayToError = mapValues(gatewayFetches, (gatewayFetch) => gatewayFetch.error!);
             const combinedError = new FailedToFetchCommunityFromGatewaysError({
                 ipnsName,
                 gatewayToError,
@@ -1627,7 +1636,6 @@ export class CommunityClientsManager extends PKCClientsManager {
             throw combinedError;
         }
 
-        recordGatewayMaxAgeForPacing();
         // TODO add punishment for gateway that returns old ipns record
         // TODO add punishment for gateway that returns invalid community
         return suitableCommunity;

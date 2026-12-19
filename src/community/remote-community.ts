@@ -112,7 +112,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     protected _ipnsHops?: string[];
     protected _ipnsPubsubTopic?: string;
     protected _ipnsPubsubTopicRoutingCid?: string;
-    protected _stopAbortController?: AbortController;
+    protected _stopAbortController?: AbortController = undefined;
     // Set when construction-time warm start (issue #197) found the tracked instance holding a record
     // keyed to a different publicKey than the caller requested: a key migration the caller has not
     // observed. The announcement is deferred to update() because callers attach their "error"
@@ -744,6 +744,10 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         return { publicKey: this.publicKey, name: requestedName, preferName: Boolean(requestedName) };
     }
 
+    protected _findUpdatingCommunity(): RemoteCommunity | undefined {
+        return findUpdatingCommunity(this._pkc, this._registryLookup());
+    }
+
     // Each loader checks records against the name IT asked for, wherever a record is applied to it:
     // loaders of different identities share one updating instance (matched by public key or name), so
     // the shared instance only verifies the signing key, which holds for every loader alike.
@@ -768,7 +772,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
 
     _setCommunityIpfsPropsFromUpdatingCommunitiesIfPossible() {
         const log = this._log;
-        const updatingCommunity = findUpdatingCommunity(this._pkc, this._registryLookup());
+        const updatingCommunity = this._findUpdatingCommunity();
         if (updatingCommunity?.raw?.communityIpfs && (this.updatedAt || 0) < updatingCommunity.raw.communityIpfs.updatedAt) {
             // The caller asked for a specific publicKey and the tracked instance holds a record keyed
             // to a different one (its anchor for delegated communities — never signature.publicKey,
@@ -878,17 +882,31 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         };
     }
 
+    // A client's mirror() can emit its initial state synchronously, before it has finished
+    // installing the listener. Count this subscriber first. If that event stops it, undo the
+    // just-installed mirror too and leave the remaining clients untouched.
+    protected _mirrorCommunityClients(community: RemoteCommunity, stopped: () => boolean): boolean {
+        community._numOfListenersForUpdatingInstance++;
+        for (const clientType of keys(this.clients)) {
+            if (!this.clients[clientType] || !community.clients[clientType]) continue;
+            for (const clientUrl of Object.keys(this.clients[clientType])) {
+                const client = this.clients[clientType][clientUrl];
+                client.mirror(community.clients[clientType][clientUrl]);
+                if (stopped()) {
+                    client.unmirror();
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // Resolves to true when the attach-time replay below emitted an "update" for the record it
     // applied, so update() can avoid emitting a duplicate for the same record.
-    private async fetchLatestCommunityOrSubscribeToEvent(): Promise<boolean> {
+    private async fetchLatestCommunityOrSubscribeToEvent(signal: AbortSignal): Promise<boolean> {
         const log = this._log;
 
-        // The instance flows from a single find-or-create: after a key migration this instance's
-        // {publicKey, name} are the post-migration values while the fresh updating instance is
-        // tracked under the pre-migration address, so a second alias lookup here used to come up
-        // empty and throw "should be defined at this stage" even though the instance was tracked —
-        // which is how the RPC server's setSettings handler orphaned migrated subscriptions (#197).
-        let communityInstance = findUpdatingCommunity(this._pkc, this._registryLookup());
+        let communityInstance = this._findUpdatingCommunity();
         if (!communityInstance) {
             // Pass publicKey alongside name/address so the updating community can use publicKey fallback.
             // createOpts is deliberately keyed by the (immutable, possibly pre-migration) address: the
@@ -899,14 +917,25 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
                     ? { name: this.address, publicKey: this.publicKey }
                     : { address: this.address };
             const updatingCommunity = await this._pkc.createCommunity(createOpts);
+            if (signal.aborted) return false;
+            if (this._pkc.destroyed) throw new PKCError("ERR_PKC_IS_DESTROYED");
+
+            // A concurrent update() can have claimed this identity during createCommunity (#516).
+            // Join only a matching request, never a different name that happened to carry the same key.
+            // After tracking, keep the exact instance: a migrated key may have no lookup alias yet (#197).
+            const concurrent = this._findUpdatingCommunity();
             if (
-                this._nameToResolveBeforeFirstRecord &&
-                updatingCommunity instanceof RemoteCommunity &&
-                !updatingCommunity.raw.communityIpfs
+                concurrent &&
+                concurrent.address === this.address &&
+                (this.publicKey === undefined || concurrent.publicKey === this.publicKey)
             )
-                updatingCommunity._nameToResolveBeforeFirstRecord = this._nameToResolveBeforeFirstRecord;
-            communityInstance = trackUpdatingCommunity(this._pkc, updatingCommunity);
-            log("updateOnce: Creating a new entry for this._pkc._updatingCommunities", this.address);
+                communityInstance = concurrent;
+            else {
+                if (this._nameToResolveBeforeFirstRecord && !updatingCommunity.raw.communityIpfs)
+                    updatingCommunity._nameToResolveBeforeFirstRecord = this._nameToResolveBeforeFirstRecord;
+                communityInstance = trackUpdatingCommunity(this._pkc, updatingCommunity);
+                log("updateOnce: Creating a new entry for this._pkc._updatingCommunities", this.address);
+            }
         }
         if (communityInstance === this) {
             // Already tracking this instance; start the loop directly without mirroring to itself
@@ -931,14 +960,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         this._updatingCommunityInstanceWithListeners.community.on("error", this._updatingCommunityInstanceWithListeners.error);
         this._updatingCommunityInstanceWithListeners.community.on("statechange", this._updatingCommunityInstanceWithListeners.statechange);
 
-        const clientKeys = keys(this.clients);
-        for (const clientType of clientKeys)
-            if (this.clients[clientType])
-                for (const clientUrl of Object.keys(this.clients[clientType]))
-                    this.clients[clientType][clientUrl].mirror(
-                        this._updatingCommunityInstanceWithListeners.community.clients[clientType][clientUrl]
-                    );
-        this._updatingCommunityInstanceWithListeners.community._numOfListenersForUpdatingInstance++;
+        if (!this._mirrorCommunityClients(communityInstance, () => signal.aborted)) return false;
         if (this._updatingCommunityInstanceWithListeners.community.state === "stopped") {
             this._updatingCommunityInstanceWithListeners.community._setState("updating");
             this._updatingCommunityInstanceWithListeners.community._clientsManager
@@ -1010,16 +1032,26 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     async update() {
         if (this.state !== "stopped") return; // No need to do anything if community is already updating
 
+        // Capture this run before announcing it. A stop(), even followed by another update(),
+        // cancels this particular attach while it waits for createCommunity (#516).
+        const { signal } = this._createStopAbortController();
         this._setState("updating");
-
+        if (signal.aborted) return;
         this._announcePendingWarmStartKeyMigrationIfAny();
+        if (signal.aborted) return;
         // Only the construction-time warm start emits here. The attach-time replay reports whether
         // it already emitted for a record it applied (e.g. the tracked instance advanced past the
         // record we warm-started with), and on the cold path the record lands asynchronously after
         // this returns.
         const hadRecordBeforeFetch = Boolean(this.raw.communityIpfs);
-        const replayEmittedUpdate = await this.fetchLatestCommunityOrSubscribeToEvent();
-        if (this.raw.communityIpfs && hadRecordBeforeFetch && !replayEmittedUpdate) this.emit("update", this);
+        let replayEmittedUpdate: boolean;
+        try {
+            replayEmittedUpdate = await this.fetchLatestCommunityOrSubscribeToEvent(signal);
+        } catch (e) {
+            if (!signal.aborted) await this.stop();
+            throw e;
+        }
+        if (!signal.aborted && this.raw.communityIpfs && hadRecordBeforeFetch && !replayEmittedUpdate) this.emit("update", this);
     }
 
     private async _cleanUpUpdatingCommunityInstanceWithListeners() {
@@ -1084,8 +1116,12 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         // The next update() is a new run whose listeners have not been told about any refused record
         this._lastRefusedRecordUpdatedAt = undefined;
 
-        if (this._updatingCommunityInstanceWithListeners) await this._cleanUpUpdatingCommunityInstanceWithListeners();
-        else {
+        if (this._updatingCommunityInstanceWithListeners) {
+            await this._cleanUpUpdatingCommunityInstanceWithListeners();
+            // A mirror has no update loop to clear its stop signal. The cancelled attach
+            // still holds the old signal, but a later one-shot fetch must not inherit it.
+            this._clearStopAbortController();
+        } else {
             // this instance is pkc._updatingCommunity[address] itself. Untracked before the await (a no-op when the
             // caller already did), so an update() of another instance in that window starts a new updating instance
             // instead of attaching to this one and being stopped with it.
