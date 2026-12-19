@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.196](https://github.com/pkcprotocol/pkc-js/compare/v0.0.195...v0.0.196) (2026-12-19)
+
+### Bug Fixes
+
+* **community:** store every finished export and share exports between a community's instances ([#734](https://github.com/pkcprotocol/pkc-js/issues/734)) ([1b5cb7e](https://github.com/pkcprotocol/pkc-js/commit/1b5cb7ec802774806f389babe40d0e2f3d7d6f38)), closes [#668](https://github.com/pkcprotocol/pkc-js/issues/668) [#632](https://github.com/pkcprotocol/pkc-js/issues/632) [#622](https://github.com/pkcprotocol/pkc-js/issues/622)
+
 ## [0.0.195](https://github.com/pkcprotocol/pkc-js/compare/v0.0.194...v0.0.195) (2026-12-19)
 
 ### ⚠ BREAKING CHANGES
