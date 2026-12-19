@@ -33,6 +33,7 @@ import {
     queueCleanupOfCommentPurgedWithoutRemovingItsBlocks,
     UNPIN_GRACE_PERIOD_MS
 } from "./local-community/cleanup.js";
+import { exportsStateOf } from "./local-community/export.js";
 import { updateDbInternalState } from "./local-community/db-state.js";
 import { getPKCAddressFromPublicKey, getPKCAddressFromPublicKeySync } from "../../../signer/util.js";
 import { clone, entries as remedaEntries, firstBy, isPlainObject, keys, mapToObj, mapValues, omit, pick, sumBy, uniqueBy } from "remeda";
@@ -4280,6 +4281,9 @@ export class DbHandler {
         await fs.promises.mkdir(path.dirname(oldPathString), { recursive: true });
         await fs.promises.mkdir(path.dirname(newPathString), { recursive: true });
 
+        // An export recorded in the old file after it was copied would be lost with it
+        const exportsMove = await exportsStateOf(this._community)?.beginMove();
+        let hasMoved = false;
         // The copy at the new path is not a community until it is complete: the caller lists it then
         const doneWritingNewDbFile = markCommunityDbAsBeingWritten({ dataPath, communityAddress: newDbName });
         try {
@@ -4297,11 +4301,13 @@ export class DbHandler {
                 if (os.type() === "Windows_NT") await deleteOldCommunityInWindows(oldPathString, this._community._pkc);
                 else await fs.promises.rm(oldPathString, { force: true });
             }
+            hasMoved = true;
         } catch (error) {
             log.error(`changeDbFilename: Failed to backup/rename database from ${oldPathString} to ${newPathString}: `, error);
             throw error;
         } finally {
             doneWritingNewDbFile();
+            exportsMove?.end(hasMoved ? newDbName : oldDbName);
         }
         this._dbConfig = { ...this._dbConfig, filename: newPathString };
         log(`changeDbFilename: Changed db path from (${oldPathString}) to (${newPathString})`);

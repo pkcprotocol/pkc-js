@@ -1,3 +1,4 @@
+import type { EventEmitter } from "events";
 import { PKC } from "../../../pkc/pkc.js";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import type {
@@ -104,14 +105,9 @@ import type {
     ChallengeExchangeEndReason,
     ChallengeRequestBeingHandled
 } from "./local-community/exchange-end.js";
-import {
-    cancelExportEmbedded,
-    cloneExportRecord,
-    deleteExportRecord,
-    exportCommunityEmbedded,
-    loadAndPruneExportsFromKeyv
-} from "./local-community/export.js";
-import type { InternalExportHandle } from "./local-community/export.js";
+import { exportCommunityEmbedded, exportsStateOf } from "./local-community/export.js";
+import { backupHoldsPrivateKey } from "../util.js";
+import { findStateOfExport, type CommunityExportsState } from "./local-community/export-state.js";
 import type {
     CommunityExportRecord,
     ExportCommunityUserOptions,
@@ -252,12 +248,9 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     _blocksToRm: string[] = [];
     _postsAllPageCids: AllPageCids | undefined = undefined;
 
-    // Community export (issue #79). _exports is the public list surfaced through
-    // `community.exports`; _activeExports tracks in-flight backups so pkc.destroy() can cancel
-    // them; _exportQueue serializes back-to-back exports on the same community per spec.
-    _exports: CommunityExportRecord[] = [];
-    _activeExports: Map<string, InternalExportHandle> = new Map();
-    _exportQueue: Promise<void> = Promise.resolve();
+    // The community's exports, shared with its other instances in this process. Read it through exportsStateOf()
+    _exportsState?: CommunityExportsState = undefined;
+    private _stopListeningToExports?: () => void = undefined;
 
     protected override _logNamespace(): string {
         return "pkc-js:local-community";
@@ -289,6 +282,19 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
 
         //@ts-expect-error
         this._dbHandler = undefined;
+
+        // The shared exports state refers to this instance only while somebody listens to it here. A reference kept for
+        // the instance's whole life would keep every instance alive as long as one of them is (the leak of issue #490)
+        const emitter = this as unknown as EventEmitter;
+        emitter.on("newListener", (eventName: string | symbol) => {
+            if (eventName !== "exportschange" || this._stopListeningToExports) return;
+            this._stopListeningToExports = exportsStateOf(this)?.listen((records) => this.emit("exportschange", records));
+        });
+        emitter.on("removeListener", (eventName: string | symbol) => {
+            if (eventName !== "exportschange" || this.listenerCount("exportschange") > 0) return;
+            this._stopListeningToExports?.();
+            this._stopListeningToExports = undefined;
+        });
 
         hideClassPrivateProps(this);
     }
@@ -592,7 +598,20 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     }
 
     override get exports(): CommunityExportRecord[] {
-        return this._exports.map(cloneExportRecord);
+        return exportsStateOf(this)?.snapshot() ?? [];
+    }
+
+    // For the RPC server, which follows and downloads exports without an instance of the community
+    _getExportsState(): CommunityExportsState | undefined {
+        return exportsStateOf(this);
+    }
+
+    static _backupHoldsPrivateKey(filePath: string): boolean {
+        return backupHoldsPrivateKey(filePath);
+    }
+
+    static _findStateOfExport(opts: { dataPath: string; exportId: string }): CommunityExportsState | undefined {
+        return findStateOfExport(opts);
     }
 
     override async export(options?: ExportCommunityUserOptions): Promise<{ exportId: string }> {
@@ -611,18 +630,6 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
             if (this.state === "stopped" && !this._operations.has("start") && !this._operations.has("update"))
                 this._dbHandler.destoryConnection();
         }
-    }
-
-    async _cancelExport(exportId: string): Promise<void> {
-        return cancelExportEmbedded(this, exportId);
-    }
-
-    async _deleteExport(exportId: string): Promise<void> {
-        return deleteExportRecord(this, exportId);
-    }
-
-    async _loadExportsFromKeyv(): Promise<void> {
-        return loadAndPruneExportsFromKeyv(this);
     }
 
     // The three helpers below stay as methods (in addition to being free functions in their

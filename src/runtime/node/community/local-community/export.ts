@@ -1,259 +1,142 @@
 import path from "node:path";
-import { promises as fsPromises, existsSync } from "node:fs";
-import { pathToFileURL, fileURLToPath } from "node:url";
+import { pathToFileURL } from "node:url";
 import { v4 as uuidV4 } from "uuid";
-import { STORAGE_KEYS } from "../../../../constants.js";
 import { PKCError } from "../../../../pkc-error.js";
-import { backupCommunityDb, BackupAbortError } from "../../util.js";
+import { backupCommunityDb } from "../../util.js";
+import { guardDetached } from "../../../../detached-guard.js";
+import { communityIdentityPublicKey } from "./identity.js";
+import { normalizeRegistryDataPath } from "./registry.js";
+import { EXPORTS_KEY, getCommunityExportsState } from "./export-state.js";
+import type { CommunityExportsState, ExportEndReason } from "./export-state.js";
 import type { LocalCommunity } from "../local-community.js";
 import type { CommunityExportRecord, ExportCommunityUserOptions } from "../../../../community/types.js";
 
-// Internal handle for an in-flight export, held in LocalCommunity._activeExports.
-// `controller` is internal — user-supplied signals are wired to abort it via the listener stored
-// here so we can detach the listener on terminal transitions and avoid leaks.
-export interface InternalExportHandle {
-    exportId: string;
-    controller: AbortController;
-    detachUserSignal?: () => void;
-    donePromise: Promise<void>;
-}
-
-const EXPORTS_KEY = STORAGE_KEYS[STORAGE_KEYS.EXPORTS];
-
-function defaultExportPathFor(community: LocalCommunity, exportId: string): string {
-    if (typeof community._pkc.dataPath !== "string")
-        throw new PKCError("ERR_DATA_PATH_IS_NOT_DEFINED", { communityAddress: community.address });
-    return path.join(community._pkc.dataPath, "exports", `${exportId}.sqlite`);
-}
-
-function sourceDbPathFor(community: LocalCommunity): string {
-    if (typeof community._pkc.dataPath !== "string")
-        throw new PKCError("ERR_DATA_PATH_IS_NOT_DEFINED", { communityAddress: community.address });
-    return path.join(community._pkc.dataPath, "communities", community.address);
-}
-
-async function persistExports(community: LocalCommunity): Promise<void> {
-    if (!community._dbHandler) return;
-    try {
-        await community._dbHandler.keyvSet(EXPORTS_KEY, community._exports);
-    } catch (e) {
-        community._log.error("persistExports: Failed to persist exports to keyv", e);
-    }
-}
-
-export function cloneExportRecord(record: CommunityExportRecord): CommunityExportRecord {
-    return {
-        ...record,
-        ...(record.error ? { error: { ...record.error } } : {})
-    };
-}
-
-function snapshotExports(community: LocalCommunity): CommunityExportRecord[] {
-    return community._exports.map(cloneExportRecord);
-}
-
-function emitExportsChange(community: LocalCommunity): void {
-    community.emit("exportschange", snapshotExports(community));
-}
-
-async function updateRecord(community: LocalCommunity, exportId: string, patch: Partial<CommunityExportRecord>): Promise<void> {
-    const idx = community._exports.findIndex((r) => r.exportId === exportId);
-    if (idx === -1) return;
-    community._exports[idx] = { ...community._exports[idx], ...patch };
-    await persistExports(community);
-    emitExportsChange(community);
-}
-
-async function runExportTask(
+// The exports state this instance shares with the community's other instances. It is kept on the instance, which is
+// what keeps it alive. Undefined for a community that has no DB of its own to export.
+export function exportsStateOf(
     community: LocalCommunity,
-    exportId: string,
-    opts: { destPath: string; includePrivateKey: boolean; signal: AbortSignal }
-) {
-    const log = community._log;
-    const sourcePath = sourceDbPathFor(community);
+    { stored }: { stored?: CommunityExportRecord[] } = {}
+): CommunityExportsState | undefined {
+    if (community._exportsState && !stored) return community._exportsState;
+    const { dataPath } = community._pkc;
+    if (typeof dataPath !== "string" || !community.signer) return undefined;
+    community._exportsState = getCommunityExportsState({
+        dataPath,
+        publicKey: communityIdentityPublicKey(community),
+        address: community.address,
+        log: community._log,
+        stored
+    });
+    return community._exportsState;
+}
 
-    try {
-        if (opts.signal.aborted) throw new BackupAbortError();
-
-        let lastEmittedProgress = 0;
-        const { size, sha256 } = await backupCommunityDb({
-            sourcePath,
-            destPath: opts.destPath,
-            includePrivateKey: opts.includePrivateKey,
-            signal: opts.signal,
-            onProgress: (progress) => {
-                // Throttle emissions so we don't churn keyv/listeners on every step
-                if (progress - lastEmittedProgress < 0.05 && progress < 0.99) return;
-                lastEmittedProgress = progress;
-                void updateRecord(community, exportId, { progress });
-            }
-        });
-
-        await updateRecord(community, exportId, {
-            progress: 1,
-            size,
-            sha256,
-            url: pathToFileURL(opts.destPath).href
-        });
-        log.trace("run: Export complete for community", community.address, "exportId", exportId);
-    } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (err instanceof BackupAbortError || opts.signal.aborted) {
-            await updateRecord(community, exportId, {
-                error: { code: "ERR_EXPORT_CANCELLED", message: message || "Export was cancelled" }
-            });
-        } else {
-            log.error("run: Backup failed for community", community.address, "exportId", exportId, err);
-            await updateRecord(community, exportId, {
-                error: { code: "ERR_EXPORT_BACKUP_FAILED", message }
-            });
-        }
-    } finally {
-        community._activeExports.delete(exportId);
-    }
+function isInCommunitiesDirectory({ filePath, dataPath }: { filePath: string; dataPath: string }): boolean {
+    const communitiesDirectory = normalizeRegistryDataPath(path.join(dataPath, "communities"))!;
+    const relative = path.relative(communitiesDirectory, normalizeRegistryDataPath(path.dirname(path.resolve(filePath)))!);
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 export async function exportCommunityEmbedded(
     community: LocalCommunity,
     options: ExportCommunityUserOptions = {}
 ): Promise<{ exportId: string }> {
-    // Sync validation
-    if (options.signal?.aborted) {
-        const reason = (options.signal as AbortSignal).reason;
-        throw reason ?? new DOMException("The operation was aborted.", "AbortError");
-    }
+    // Nothing is awaited in here: the export is registered with its pkc in the same run the caller checked the pkc in
+    const { signal: userSignal } = options;
+    if (userSignal?.aborted) throw userSignal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+
+    const { _pkc: pkc, _log: log } = community;
+    if (pkc.destroyed) throw new PKCError("ERR_PKC_IS_DESTROYED");
+    if (typeof pkc.dataPath !== "string") throw new PKCError("ERR_DATA_PATH_IS_NOT_DEFINED", { communityAddress: community.address });
+    const state = exportsStateOf(community);
+    if (!state || !community.publicKey)
+        throw new PKCError("ERR_LOCAL_COMMUNITY_HAS_NO_SIGNER_IN_INTERNAL_STATE", { address: community.address });
+    if (state.isBeingDeleted) throw new PKCError("ERR_COMMUNITY_IS_BEING_DELETED", { address: community.address });
 
     const exportId = uuidV4();
-    const destPath = options.exportPath ? path.resolve(options.exportPath) : defaultExportPathFor(community, exportId);
+    const destPath = options.exportPath ? path.resolve(options.exportPath) : path.join(pkc.dataPath, "exports", `${exportId}.sqlite`);
     const includePrivateKey = options.includePrivateKey === true;
-
-    if (path.resolve(destPath) === path.resolve(sourceDbPathFor(community)))
+    // Any path below the directory of the live databases, not only this community's: a file there is the database of the
+    // community of that name, which may be another one, or this one after a rename that happens while the export waits
+    if (isInCommunitiesDirectory({ filePath: destPath, dataPath: pkc.dataPath }))
         throw new PKCError("ERR_EXPORT_PATH_TARGETS_LIVE_DB", { communityAddress: community.address, exportPath: destPath });
 
-    if (!community.publicKey) throw new PKCError("ERR_LOCAL_COMMUNITY_HAS_NO_SIGNER_IN_INTERNAL_STATE", { address: community.address });
+    const controller = new AbortController();
+    let endReason: ExportEndReason | undefined;
+    let hasStarted = false;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => (resolveDone = resolve));
 
-    const record: CommunityExportRecord = {
+    const finish = (patch: Partial<CommunityExportRecord>) => {
+        pkc._runningExports.delete(exportId);
+        state.running.delete(exportId);
+        userSignal?.removeEventListener("abort", onUserAbort);
+        state.update(exportId, patch);
+        resolveDone();
+    };
+    const cancel = async (reason: ExportEndReason) => {
+        if (!state.running.has(exportId)) return;
+        endReason ??= reason;
+        controller.abort();
+        // One that waits for its turn ends here. One that is copying ends once it has removed its partial file
+        if (!hasStarted) finish({ error: endReason });
+        await done;
+    };
+    const onUserAbort = guardDetached({
+        entryPoint: "export.userSignalAbort",
+        handler: () => cancel({ code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled" }),
+        onFailure: () => undefined, // logged by the guard, and the export still ends by itself
+        log
+    });
+
+    const run = async () => {
+        if (!state.running.has(exportId)) return; // cancelled while it waited
+        hasStarted = true;
+        let lastProgress = 0;
+        try {
+            const { size, sha256 } = await backupCommunityDb({
+                openSource: () => state.openForCopy(),
+                destPath,
+                includePrivateKey,
+                signal: controller.signal,
+                onProgress: (progress) => {
+                    // Steps of 5%, and 99% once: a large DB reports it for each of its last steps
+                    if (progress <= lastProgress || (progress - lastProgress < 0.05 && progress < 0.99)) return;
+                    lastProgress = progress;
+                    state.update(exportId, { progress });
+                }
+            });
+            finish({ progress: 1, size, sha256, url: pathToFileURL(destPath).href });
+            log.trace("export: Export complete for community", community.address, "exportId", exportId);
+        } catch (e) {
+            if (!endReason) log.error("export: Backup failed for community", community.address, "exportId", exportId, e);
+            finish({
+                error: endReason ?? { code: "ERR_EXPORT_BACKUP_FAILED", message: e instanceof Error ? e.message : String(e) }
+            });
+        }
+    };
+
+    pkc._runningExports.set(exportId, cancel);
+    state.running.set(exportId, cancel);
+    userSignal?.addEventListener("abort", onUserAbort, { once: true });
+    state.add({
         exportId,
         ...(community.name ? { name: community.name } : {}),
         publicKey: community.publicKey,
         includePrivateKey,
         progress: 0
-    };
-    community._exports.push(record);
-    await persistExports(community);
-    emitExportsChange(community);
-
-    const controller = new AbortController();
-    let detachUserSignal: (() => void) | undefined;
-    if (options.signal) {
-        const userSignal = options.signal;
-        const onAbort = () => controller.abort(userSignal.reason);
-        userSignal.addEventListener("abort", onAbort, { once: true });
-        detachUserSignal = () => userSignal.removeEventListener("abort", onAbort);
-    }
-
-    // Serialize per-community: each export waits for the prior queue entry before running.
-    // Using a chained Promise guarantees ordering even under high concurrency.
-    const previousQueue = community._exportQueue;
-    let resolveDone!: () => void;
-    const donePromise = new Promise<void>((res) => {
-        resolveDone = res;
     });
-    community._activeExports.set(exportId, { exportId, controller, detachUserSignal, donePromise });
-
-    community._exportQueue = previousQueue
-        .then(async () => {
-            // Skip the actual work if the record was already cancelled while queued
-            const current = community._exports.find((r) => r.exportId === exportId);
-            if (!current || current.error) return;
-            if (controller.signal.aborted) {
-                await updateRecord(community, exportId, {
-                    error: { code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled before it could start" }
-                });
-                return;
-            }
-            await runExportTask(community, exportId, { destPath, includePrivateKey, signal: controller.signal });
-        })
-        .catch(() => {
-            // runExportTask already records errors on the record; swallow so the queue stays alive
-        })
-        .finally(() => {
-            detachUserSignal?.();
-            resolveDone();
-        });
-
+    state.queue = state.queue.then(run).catch((e) => log.error("export: Failed to run export", exportId, e));
     return { exportId };
 }
 
-export async function cancelExportEmbedded(community: LocalCommunity, exportId: string): Promise<void> {
-    const handle = community._activeExports.get(exportId);
-    if (!handle) return;
-    handle.controller.abort();
+// Called when the community is loaded from its DB, which is open on its handler then
+export function loadExportsFromKeyv(community: LocalCommunity): void {
     try {
-        await handle.donePromise;
-    } catch {
-        // already recorded
-    }
-}
-
-// Removes an export record from `community._exports`, deletes its backing file (if it lives
-// under a file:// URL), persists to KeyV, and emits `exportschange`. Used by the RPC HTTP
-// download endpoint to clean up after a successful download.
-export async function deleteExportRecord(community: LocalCommunity, exportId: string): Promise<void> {
-    const idx = community._exports.findIndex((r) => r.exportId === exportId);
-    if (idx === -1) return;
-    const record = community._exports[idx];
-
-    if (record.url) {
-        try {
-            const parsed = new URL(record.url);
-            if (parsed.protocol === "file:") await fsPromises.unlink(fileURLToPath(parsed)).catch(() => {});
-        } catch {
-            // Malformed URL — ignore; we still drop the record.
-        }
-    }
-
-    community._exports.splice(idx, 1);
-    await persistExports(community);
-    emitExportsChange(community);
-}
-
-// Called on community load to:
-//   (a) hydrate community._exports from KeyV, and
-//   (b) prune records whose backing file no longer exists on disk (e.g. user deleted it).
-export async function loadAndPruneExportsFromKeyv(community: LocalCommunity): Promise<void> {
-    if (!community._dbHandler) return;
-    let stored: CommunityExportRecord[] | undefined;
-    try {
-        stored = community._dbHandler.keyvHas(EXPORTS_KEY) ? community._dbHandler.keyvGet<CommunityExportRecord[]>(EXPORTS_KEY) ?? [] : [];
+        const stored = community._dbHandler.keyvHas(EXPORTS_KEY)
+            ? community._dbHandler.keyvGet<CommunityExportRecord[]>(EXPORTS_KEY) ?? []
+            : [];
+        exportsStateOf(community, { stored });
     } catch (e) {
         community._log.error("loadExports: Failed to load exports from keyv", e);
-        return;
     }
-    const pruned: CommunityExportRecord[] = [];
-    let didPrune = false;
-    for (const record of stored) {
-        // Drop records that never reached completion (in-flight crashes) or whose file is missing
-        if (record.progress === 1 && record.url) {
-            try {
-                const parsed = new URL(record.url);
-                if (parsed.protocol === "file:" && !existsSync(fileURLToPath(parsed))) {
-                    didPrune = true;
-                    continue;
-                }
-            } catch {
-                didPrune = true;
-                continue;
-            }
-            pruned.push(record);
-        } else if (record.error) {
-            // Terminal failure record — keep so the user can inspect it
-            pruned.push(record);
-        } else {
-            // Was in-flight when the process exited; we can't resume, so drop
-            didPrune = true;
-        }
-    }
-    community._exports = pruned;
-    if (didPrune) await persistExports(community);
 }

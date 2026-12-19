@@ -40,6 +40,7 @@ import pTimeout from "p-timeout";
 import Publication from "../../publications/publication.js";
 import { PKCError } from "../../pkc-error.js";
 import { LocalCommunity } from "../../runtime/node/community/local-community.js";
+import { messages } from "../../errors.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
 import { isStringDomain } from "../../domain-util.js";
 import { omitEmptyLogTags } from "../../log-tags.js";
@@ -239,11 +240,6 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     private _allowPrivateKeyExport: boolean;
     // Max age (ms) for orphaned export sqlite files before the startup sweep deletes them.
     private _exportFileMaxAgeMs: number;
-    // Per-address cache of LocalCommunity instances loaded for export purposes when the
-    // community isn't currently in _startedCommunities. Keeps `_exports` and the
-    // `exportschange` event consistent across exportCommunity / exportsSubscribe / cancelExport
-    // calls for the same address.
-    private _exportCommunityInstances: Map<string, LocalCommunity> = new Map();
     // http.Server backing the WS — populated when caller passes neither `server` nor relies on
     // rpc-websockets to bind its own. We attach the GET /exports/<exportId> route to whichever
     // http server underlies the WS.
@@ -1466,19 +1462,10 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                         await this._moveStartSubscriptions({ from: community, to: replacement });
                         await replacement.start();
                         this._startedCommunities[filedAddress] = replacement;
-                        // Exports of a started community run on the started instance, which holds the database
-                        // connection, when the server took it for exports after the start. That instance is stopped
-                        // now. The replacement loaded the exports from the database when it started. An instance the
-                        // server created for exports before the community was started is left as it is (#632)
-                        if (this._exportCommunityInstances.get(filedAddress) === community)
-                            this._exportCommunityInstances.set(filedAddress, replacement);
                         this._followAddressChanges(replacement);
                         this._fileStartedCommunityUnderItsAddress(replacement);
                     } catch (error) {
                         delete this._startedCommunities[filedAddress];
-                        // the next export creates an instance of its own, as for any community that is not started
-                        if (this._exportCommunityInstances.get(filedAddress) === community)
-                            this._exportCommunityInstances.delete(filedAddress);
                         this._log.error(`Failed to restart community ${filedAddress} on the new pkc after setSettings`, error);
                         // tells the subscribers that their community is not started any more, and detaches them. It must
                         // not throw: setSettings has installed the new pkc by now and has to finish
@@ -1525,6 +1512,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 logger: { instance: this.pkc.logger }
             } as InputPKCOptions);
             this._initPKC(newPKC); // swap to new instance first so new RPC calls don't hit a destroyed pkc
+            // Now, not when the old pkc is destroyed a minute later. Their subscribers are told why
+            await oldPKC._cancelExports({ code: "ERR_EXPORT_SETTINGS_CHANGED", message: messages.ERR_EXPORT_SETTINGS_CHANGED });
 
             // Before the subscription handlers, so one re-subscribing to a started community finds it on the new pkc
             await this._moveStartedCommunitiesToPKC({ newPKC });
@@ -2291,32 +2280,30 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     }
 
     // community.export() — see src/rpc/EXPORT_COMMUNITY_SPEC.md
-    // Resolves to the canonical LocalCommunity instance for the given identifier so that
-    // exportCommunity / exportsSubscribe / cancelExport all share the same `_exports` array
-    // and `exportschange` event source. Cache-first ordering matters: once the first
-    // export-related call lands on an instance, every subsequent one must reuse it. Otherwise
-    // a subscription attached before community.start() would listen on a different
-    // LocalCommunity than the started instance picked up by a later exportCommunity call
-    // (pkc.createCommunity at src/pkc/pkc.ts:749 constructs a new LocalCommunity per call),
-    // and the export's `exportschange` would never reach the listener.
-    private async _resolveLocalCommunityForExport(parsedArgs: { name?: string; publicKey?: string }): Promise<LocalCommunity> {
-        const address = this._findCommunityAddress(parsedArgs);
-        if (!address) throw new PKCError("ERR_COMMUNITY_NOT_FOUND", { name: parsedArgs.name, publicKey: parsedArgs.publicKey });
-
-        const cached = this._exportCommunityInstances.get(address);
-        if (cached) return cached;
-
-        // No cache yet — prefer the started instance if one exists, otherwise load fresh.
-        const started = findStartedCommunity(this.pkc, parsedArgs);
-        if (started instanceof LocalCommunity) {
-            this._exportCommunityInstances.set(address, started);
-            return started;
+    // Any instance of the community will do, since its instances share their exports. The started one saves a load from
+    // the database
+    // `use` runs in the same turn as the check of the pkc, so setSettings can't replace the pkc in between
+    private async _withLocalCommunityForExport<Result>(
+        parsedArgs: { name?: string; publicKey?: string },
+        use: (community: LocalCommunity) => Result
+    ): Promise<Awaited<Result>> {
+        while (true) {
+            const pkc = await this._getPKCInstance();
+            const address = this._findCommunityAddress(parsedArgs);
+            if (!address) throw new PKCError("ERR_COMMUNITY_NOT_FOUND", { name: parsedArgs.name, publicKey: parsedArgs.publicKey });
+            const community =
+                findStartedCommunity(pkc, parsedArgs) ?? <LocalCommunity | RemoteCommunity>await pkc.createCommunity({ address });
+            // setSettings replaced the pkc meanwhile and has cancelled the exports of this one
+            if (pkc !== this.pkc) continue;
+            if (!(community instanceof LocalCommunity)) throw new PKCError("ERR_COMMUNITY_NOT_LOCAL", { address });
+            return await use(community);
         }
+    }
 
-        const community = <LocalCommunity | RemoteCommunity>await this.pkc.createCommunity({ address });
-        if (!(community instanceof LocalCommunity)) throw new PKCError("ERR_COMMUNITY_NOT_LOCAL", { address });
-        this._exportCommunityInstances.set(address, community);
-        return community;
+    // The exports of a community include those its owner made in this process without RPC. allowPrivateKeyExport: false
+    // promises that no client gets the key, so one that holds it is neither listed nor served
+    private _isExportHiddenFromClients(record: CommunityExportRecord): boolean {
+        return record.includePrivateKey && !this._allowPrivateKeyExport;
     }
 
     // Server-side records carry `file://` URLs (the embedded path). Over the wire we emit a
@@ -2330,8 +2317,9 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         const parsedArgs = parseRpcExportCommunityParam(params[0]);
         if (parsedArgs.includePrivateKey === true && !this._allowPrivateKeyExport)
             throw new PKCError("ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED", {});
-        const community = await this._resolveLocalCommunityForExport(parsedArgs);
-        return community.export({ includePrivateKey: parsedArgs.includePrivateKey });
+        return this._withLocalCommunityForExport(parsedArgs, (community) =>
+            community.export({ includePrivateKey: parsedArgs.includePrivateKey })
+        );
     }
 
     async exportCommunityModLogs(params: any): Promise<RpcExportCommunityModLogsResult> {
@@ -2367,7 +2355,10 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     async exportsSubscribe(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
         const parsedArgs = parseRpcCommunityIdentifierParam(params[0]);
         const subscriptionId = generateSubscriptionId();
-        let community = await this._resolveLocalCommunityForExport(parsedArgs);
+        // Only the shared exports are kept, not the instance they were reached through. They are the community's whatever
+        // happens to its instances: it can be started, stopped, renamed or moved to another pkc by setSettings
+        const exportsState = await this._withLocalCommunityForExport(parsedArgs, (community) => community._getExportsState());
+        if (!exportsState) throw new PKCError("ERR_COMMUNITY_NOT_LOCAL", { name: parsedArgs.name, publicKey: parsedArgs.publicKey });
 
         const sendEvent = (event: string, result: any) =>
             this.jsonRpcSendNotification({
@@ -2378,63 +2369,33 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 connectionId
             });
 
-        const exportschangeListener = (records: CommunityExportRecord[]) =>
-            sendEvent("exportschange", { records: records.map((r) => this._toWireExportRecord(r)) });
-        community.on("exportschange", exportschangeListener);
+        const sendRecords = (records: CommunityExportRecord[]) =>
+            sendEvent("exportschange", {
+                records: records.filter((r) => !this._isExportHiddenFromClients(r)).map((r) => this._toWireExportRecord(r))
+            });
 
-        const subscriptionCleanup = (this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
-            community.removeListener("exportschange", exportschangeListener);
-            if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
-        });
-
-        // setSettings replaces a started community with a new instance, and its exports then run on that one. Nothing
-        // is awaited between taking the listener off and putting it on, so an unsubscribe cannot land in between
-        this._onSettingsChange[connectionId][subscriptionId] = async () => {
-            const address = this._findCommunityAddress(parsedArgs);
-            let current = address ? this._exportCommunityInstances.get(address) : undefined;
-            if (!current) {
-                // The restart failed and the stopped instance was dropped from the cache. The next export creates a new
-                // one, which this subscription has to listen to, so create it now
-                current = await this._resolveLocalCommunityForExport(parsedArgs);
-                // the client may have ended the subscription while that was created
-                if (!this._isStillSubscribed({ connectionId, subscriptionId, cleanup: subscriptionCleanup })) return;
-            }
-            if (current === community) return;
-            community.removeListener("exportschange", exportschangeListener);
-            community = current;
-            community.on("exportschange", exportschangeListener);
-            sendEvent("exportschange", { records: community.exports.map((r) => this._toWireExportRecord(r)) });
-        };
+        const connectionCleanups = this.subscriptionCleanups[connectionId];
+        if (connectionCleanups) {
+            // gone if the client disconnected while the community was loaded, and nothing would stop the listening then
+            const stopListening = exportsState.listen(sendRecords);
+            connectionCleanups[subscriptionId] = async () => stopListening();
+        }
 
         // Initial notification carries the current exports array. Per spec, tearing down this
         // subscription does NOT cancel any in-flight exports — exports outlive client connections.
-        sendEvent("exportschange", { records: community.exports.map((r) => this._toWireExportRecord(r)) });
+        sendRecords(exportsState.snapshot());
 
         return { subscriptionId };
     }
 
     async cancelExport(params: any, connectionId: string): Promise<RpcSuccessResult> {
         const { exportId } = parseRpcCancelExportParam(params[0]);
-        for (const community of this._exportLoadedCommunities())
-            if (community._activeExports.has(exportId)) {
-                await community._cancelExport(exportId);
-                break;
-            }
+        // Through the shared exports, as exportsSubscribe lists them: another pkc of this process may have started it
+        const exportsState = this.pkc.dataPath ? LocalCommunity._findStateOfExport({ dataPath: this.pkc.dataPath, exportId }) : undefined;
+        const cancel = exportsState?.running.get(exportId);
+        await cancel?.({ code: "ERR_EXPORT_CANCELLED", message: "Export was cancelled" });
         // Idempotent: unknown exportId returns success without action (per spec).
         return { success: true };
-    }
-
-    private *_exportLoadedCommunities(): IterableIterator<LocalCommunity> {
-        for (const value of Object.values(this._startedCommunities)) if (value instanceof LocalCommunity) yield value;
-        for (const value of this._exportCommunityInstances.values()) yield value;
-    }
-
-    private _findCommunityOwningExport(exportId: string): { community: LocalCommunity; record: CommunityExportRecord } | undefined {
-        for (const community of this._exportLoadedCommunities()) {
-            const record = community._exports.find((r) => r.exportId === exportId);
-            if (record) return { community, record };
-        }
-        return undefined;
     }
 
     // GET /exports/<exportId> — streams the sqlite backup over HTTP on the same port as the WS.
@@ -2442,7 +2403,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     // Deletes export files older than `_exportFileMaxAgeMs` (default 24h, configurable via the
     // `exportFileMaxAgeMs` server option; 0 disables the sweep). Called once on server startup (per spec). Records
     // pointing to deleted files get pruned the next time the community loads via
-    // loadAndPruneExportsFromKeyv. We do not eagerly load every community here to avoid the
+    // loadExportsFromKeyv. We do not eagerly load every community here to avoid the
     // boot cost; the embedded loader handles cleanup lazily.
     async _sweepOldExportFiles(): Promise<void> {
         const MAX_AGE_MS = this._exportFileMaxAgeMs;
@@ -2492,7 +2453,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             return;
         }
         const exportId = match[1];
-        const owner = this._findCommunityOwningExport(exportId);
+        const exportsState = this.pkc.dataPath ? LocalCommunity._findStateOfExport({ dataPath: this.pkc.dataPath, exportId }) : undefined;
+        const record = exportsState?.find(exportId);
 
         // Resolve the file to stream. Prefer the in-memory record of a loaded community; otherwise
         // fall back to the persisted file on disk. The disk fallback is what keeps a download URL
@@ -2500,10 +2462,8 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         // memory yet: the export file survives at <dataPath>/exports/<id>.sqlite and exportId is an
         // unguessable capability. (The `.partial` suffix used for in-flight backups can't match this
         // exact `<id>.sqlite` route, so a partial is never served.)
-        const community = owner?.community;
         let candidatePath: string | undefined;
-        if (owner) {
-            const { record } = owner;
+        if (record) {
             if (record.progress === 1 && record.url)
                 try {
                     const parsed = new URL(record.url);
@@ -2532,6 +2492,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             return;
         }
 
+        if (!this._allowPrivateKeyExport && LocalCommunity._backupHoldsPrivateKey(filePath)) {
+            httpLog("exports-http: GET /exports — refused a backup that holds a private key", exportId);
+            res.statusCode = 404;
+            res.end();
+            return;
+        }
+
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/vnd.sqlite3");
         res.setHeader("Content-Length", String(size));
@@ -2549,18 +2516,19 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             res.end();
         });
         res.on("close", () => {
+            stream.destroy(); // an aborted download leaves the file open otherwise
             // Cleanup only on fully streamed + flushed responses. Client aborts and stream
             // errors leave the record + file intact so the consumer can retry.
             if (streamErrored || !streamEnded || !res.writableEnded) return;
-            if (community) {
+            // A backup the owner made at a path of their own choosing is theirs to remove
+            if (exportsState && !exportsState.isDefaultBackupPath({ filePath, exportId })) return;
+            if (exportsState) {
                 // Loaded community: prune the record and delete the file together.
-                community
-                    ._deleteExport(exportId)
-                    .catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export", exportId, e));
+                exportsState.remove(exportId).catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export", exportId, e));
             } else {
                 // Served from disk after a restart (no community loaded): just remove the file. The
                 // stale KeyV record is pruned lazily the next time that community loads, via
-                // loadAndPruneExportsFromKeyv (which drops records whose file is missing).
+                // loadExportsFromKeyv (which drops records whose file is missing).
                 fsPromises
                     .unlink(filePath)
                     .catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export file", exportId, e));
@@ -2638,7 +2606,6 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         for (const communityAddress of keys(this._startedCommunities)) {
             delete this._startedCommunities[communityAddress];
         }
-        this._exportCommunityInstances.clear();
         this._rpcStateDb?.close();
         this._rpcStateDb = undefined;
         this._onSettingsChange = {};

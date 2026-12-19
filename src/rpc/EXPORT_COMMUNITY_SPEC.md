@@ -113,17 +113,30 @@ There is no public `cancelExport(exportId)` method; the RPC client uses a wire-l
 
 ### Identifiers and URLs
 
-- `exportId` (UUIDv4) is the canonical identifier returned to the caller and used in URLs, filenames, log lines, and `_activeExports` map keys.
-- On-disk filename: `<exportId>.sqlite` under `<pkcDataPath>/exports/`. Caller-supplied `exportPath` (embedded only) overrides this; the embedded path validates that `exportPath` does not resolve to the live community DB and rejects with `ERR_EXPORT_PATH_TARGETS_LIVE_DB` if it does.
+- `exportId` (UUIDv4) is the canonical identifier returned to the caller and used in URLs, filenames, log lines, and `_runningExports` map keys.
+- On-disk filename: `<exportId>.sqlite` under `<pkcDataPath>/exports/`. Caller-supplied `exportPath` (embedded only) overrides this; the embedded path validates that `exportPath` is not in the directory of the live community DBs and rejects with `ERR_EXPORT_PATH_TARGETS_LIVE_DB` if it does.
 - Embedded mode (shipped) emits an absolute `file://` URL directly.
 - RPC download URL path: `/exports/<exportId>`. The wire-format `record.url` is a **relative URL** (`/exports/<exportId>`); the RPC client absolutizes via `new URL(wireUrl, rpcHttpOrigin).href` before exposing to the consumer, where `rpcHttpOrigin` is the WebSocket URL with `ws[s]://` swapped to `http[s]://` and any `authKey` path stripped.
 - Consumer code branches on `new URL(record.url).protocol === "file:"` and uses `fileURLToPath()` for `fs.*` calls; otherwise `fetch()` against the HTTP endpoint.
 
 ### Integration with `pkc.destroy()`
 
-Each `LocalCommunity` keeps a private `_activeExports: Map<string, InternalExportHandle>` keyed by `exportId`. Each enqueued export adds an entry; terminal transitions remove it. `pkc.destroy()` walks every community's `_activeExports` and cancels everything in flight before the existing teardown.
+Each `PKC` keeps `_runningExports`, the exports started through it that have not finished, keyed by `exportId`. `pkc.destroy()` cancels all of them before the existing teardown, whether or not their community is started, and `export()` on a destroyed `PKC` rejects with `ERR_PKC_IS_DESTROYED`. Exports that another `PKC` on the same data path started go on.
 
 On the RPC server side, `PKCWsServer.destroy()` likewise cancels per-connection subscriptions.
+
+### What ends or changes a running export
+
+Each of these reaches subscribers as an `exportschange`. A queued export ends at once, a running one once it has removed its `.partial` file.
+
+| Event | Effect on queued and running exports |
+|---|---|
+| The caller's signal, or `cancelExport` | `error.code = ERR_EXPORT_CANCELLED` |
+| `pkc.destroy()`, daemon shutdown | `error.code = ERR_EXPORT_CANCELLED` |
+| The community is deleted | `error.code = ERR_EXPORT_COMMUNITY_DELETED`. Backup files made before stay on disk |
+| `setSettings` with changed settings | `error.code = ERR_EXPORT_SETTINGS_CHANGED`. The same settings again change nothing |
+| The community is renamed | They go on, and `record.name` becomes the new name (absent when the name was dropped) |
+| The community is started or stopped | None |
 
 ## RPC Wire Protocol
 
@@ -174,7 +187,7 @@ On client disconnect, the server **does not** automatically cancel that client's
 Helper in `src/runtime/node/util.ts`:
 
 ```ts
-backupCommunityDb({ sourcePath, destPath, includePrivateKey, onProgress, signal }):
+backupCommunityDb({ openSource, destPath, includePrivateKey, onProgress, signal }):
     Promise<{ size: number; sha256: string }>
 ```
 
@@ -184,7 +197,7 @@ backupCommunityDb({ sourcePath, destPath, includePrivateKey, onProgress, signal 
 
 Steps:
 1. `mkdir -p path.dirname(destPath)`.
-2. Open source DB with `better-sqlite3` (read-only; `.backup()` is safe under WAL — already used by the deletion path).
+2. Open the source DB (read-only) and begin a read transaction on it. SQLite starts a copy over whenever another connection writes to the DB before it is done, which a running community does all the time; within the transaction the copy is made from the snapshot of the moment it began.
 3. Call `sourceDb.backup(destPath + ".partial", { progress: onProgress })` in chunks; check `signal.aborted` between chunks and throw `BackupAbortError` to cancel.
 4. On completion, open the `.partial` copy, scrub private key if requested, close; recheck `signal.aborted` afterwards.
 5. Compute sha256 of `.partial`; recheck `signal.aborted` afterwards.
@@ -192,6 +205,8 @@ Steps:
 7. On any error (including abort), `unlink(destPath + ".partial")` and rethrow.
 
 The hash is computed on the `.partial` file before the rename. Since the rename is a metadata-only operation on the same filesystem and is the very last step, the bytes hashed are the bytes that end up at `destPath`.
+
+The records of earlier exports are removed from every copy: they name files of the node that made it, and an `exportId` is a download capability.
 
 ### Private-key scrubbing (`includePrivateKey: false`)
 
@@ -203,11 +218,11 @@ The signer lives inside the `internalCommunity` KeyV record. With the backup DB 
 
 - Directory: `<pkcDataPath>/exports/` (sibling of `<pkcDataPath>/communities/`).
 - On-disk filename: `<exportId>.sqlite`. Embedded callers can override the entire path with `exportPath`.
-- Persistence: each community persists its `exports` array in its internal KeyV record so records survive process restart. On community load, the server prunes any records whose backing files no longer exist on disk, and any record that was still in progress when the process exited (`progress < 1` with no `error`), since an export cannot be resumed. Records that carry an `error` are kept.
+- Persistence: each community stores its **finished** exports (done, failed or cancelled) in its KeyV table, so they survive a process restart. Progress is only kept in memory and pushed with `exportschange`: an export can't be resumed after a restart, and storing its progress would write to the DB it is copying. Records are merged into the stored list one by one, so processes that share a data path do not overwrite each other's. When a community is loaded, records whose backing file no longer exists are pruned.
 
 ### Retention
 
-- **Embedded mode (shipped)**: no auto-deletion. The record stays in `community.exports` indefinitely. The user manages cleanup; deleting the file out-of-band causes the record to be pruned from `community.exports` on next community load (via `loadAndPruneExportsFromKeyv`).
+- **Embedded mode (shipped)**: no auto-deletion. The record stays in `community.exports` indefinitely. The user manages cleanup; deleting the file out-of-band causes the record to be pruned from `community.exports` on next community load (via `loadExportsFromKeyv`).
 - **After successful HTTP download**: the RPC server deletes the export file once it finishes streaming the HTTP response, removes the record from `community.exports`, and fires `exportschange`.
 - **Never-downloaded exports**: on RPC server startup, delete any files in `<pkcDataPath>/exports/` older than 24 hours. The matching records are pruned the next time the community is loaded. The age threshold is configurable via the `exportFileMaxAgeMs` server option (default `86_400_000` = 24h). Setting `exportFileMaxAgeMs: 0` disables the sweep entirely so export files are kept forever.
 
@@ -216,6 +231,7 @@ The signer lives inside the `internalCommunity` KeyV record. With the backup DB 
 - Attached to the **same port as the WebSocket RPC**, via the `server` option already accepted by `RpcWebsocketsServer`. Construct a plain `http.Server`, register a `request` listener for `GET /exports/<exportId>`, then pass the server to `RpcWebsocketsServer` so the `upgrade` event routes WS traffic correctly.
 - Returns `200` with `Content-Length` and `Content-Type: application/vnd.sqlite3`, streams file.
 - After streaming completes successfully, server deletes the file, removes the record from `community.exports`, and fires `exportschange`.
+- A backup made in the server's process at a custom `exportPath` is served, but its file and record are left alone: they are the owner's to remove.
 - Unknown `exportId`: `404`.
 - Any method other than `GET`: `405` with `Allow: GET`.
 - A file whose community is not loaded on the server (for example after a restart) is served straight from `<pkcDataPath>/exports/<exportId>.sqlite`. After that download only the file is deleted: no `exportschange` fires, and the record is pruned the next time the community is loaded.
@@ -229,6 +245,7 @@ The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it doubles as t
 
 - Config flag on the RPC server options: `allowPrivateKeyExport` (default `true` — matches private-RPC scope).
 - Server rejects any `includePrivateKey: true` request with `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` when `allowPrivateKeyExport` is `false`. The error message tells the operator to restart the RPC server with `allowPrivateKeyExport=true` to allow it.
+- With `allowPrivateKeyExport: false`, an export that holds the private key and was made in the server's process without RPC is not listed by `exportsSubscribe`, and the HTTP endpoint answers 404 for any file that holds the key, whatever its record says.
 - Embedded pkc-js (no RPC server) always honors `includePrivateKey`.
 
 ### Recommended settings per deployment
@@ -239,7 +256,8 @@ The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it doubles as t
 
 ## Concurrency
 
-- Per-community serialization. Each `LocalCommunity` instance keeps a private `_exportQueue: Promise<void>` chained per call. A second `community.export()` call for the same community immediately appends a record (`progress: 0`) and waits for the prior export to finish before stepping its own backup. The RPC server uses the same in-process serialization once it holds an instance for the community: an export-related call reuses the cached `LocalCommunity`. Two first calls for a community that is not started, arriving before either has cached its instance, each create their own. They are not serialized against each other, and the instance cached last replaces the other, so a later export can also overlap one still running on the replaced instance (#622).
+- Per-community serialization. All `LocalCommunity` instances of a community in a process (the started one, others the caller created, those an RPC server creates to answer a call) share one `CommunityExportsState` (`export-state.ts`), keyed by data path and public key. It holds the records, the queue and the listeners, so it does not matter which instance an export is made or followed on. A second `export()` immediately appends a record (`progress: 0`) and waits for the prior export to finish before stepping its own backup.
+- A rename copies the DB to its new filename. Until that is done no export starts to copy, and finished records are held back and stored in the new file.
 - Different communities export in parallel.
 
 ## File Format
@@ -255,13 +273,15 @@ Raw sqlite file (no wrapping).
 
 Sync errors (thrown from `community.export()`):
 - `ERR_COMMUNITY_NOT_LOCAL` — community doesn't correspond to a LocalCommunity on this daemon (shipped).
-- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` resolves to the live community DB; refusing to overwrite it (shipped).
+- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` is below `<pkcDataPath>/communities/`, where every file is the live DB of the community of that name (shipped).
 - `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` — server refused an `includePrivateKey: true` request because `allowPrivateKeyExport` is `false`; the message instructs the operator to restart with `allowPrivateKeyExport=true` (shipped).
 - `ERR_EXPORT_PATH_NOT_SUPPORTED_OVER_RPC` — caller used an RPC client and passed `exportPath` (shipped).
 - `ERR_COMMUNITY_NOT_FOUND` — over RPC, neither `name` nor `publicKey` matches a community on the server (shipped).
 
 Async errors (recorded in `record.error.code`):
-- `ERR_EXPORT_CANCELLED` — recorded when an `AbortSignal` aborts an in-progress record (or when `pkc.destroy()` cancels in-flight exports). The signal is honored throughout the backup pipeline, including the post-backup scrub, hash, and rename steps.
+- `ERR_EXPORT_CANCELLED` — recorded when an `AbortSignal` aborts an in-progress record (or when `pkc.destroy()` cancels in-flight exports). The signal is honored throughout the backup pipeline, including the post-backup scrub and hash. The final rename is the point of no return: a cancellation during it leaves a finished export.
+- `ERR_EXPORT_COMMUNITY_DELETED` — the community was deleted before the export finished.
+- `ERR_EXPORT_SETTINGS_CHANGED` — the RPC server's settings were changed with `setSettings` before the export finished; export again.
 - `ERR_EXPORT_BACKUP_FAILED` — generic catch-all for `better-sqlite3.backup()` failures (disk full, source DB corruption, etc.); inspect `error.message` for specifics.
 
 HTTP-only (shipped):

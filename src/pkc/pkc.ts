@@ -231,6 +231,9 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     // CommunityList instances mid-update(). Immutable records need no shared-instance registry;
     // destroy() only ever iterates these to stop them.
     _updatingCommunityLists = new Set<CommunityList>();
+    // The community exports started through this instance that have not finished, by exportId, with the function that
+    // cancels each. Whether their community is started does not matter
+    _runningExports = new Map<string, (reason: { code: string; message: string }) => Promise<void>>();
     private _communityFsWatchAbort?: AbortController;
     private _destroyAbortController?: AbortController;
 
@@ -1480,6 +1483,10 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         return { signal: linked.signal!, dispose: linked.dispose };
     }
 
+    async _cancelExports(reason: { code: string; message: string }): Promise<void> {
+        await Promise.all([...this._runningExports.values()].map((cancel) => cancel(reason)));
+    }
+
     async destroy() {
         const log = this._log;
         if (this.destroyed) return;
@@ -1491,18 +1498,10 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
 
         // Abort in-flight community exports before stopping — leaving them running would race
         // the dbHandler / RPC teardown and leak .partial files. See EXPORT_COMMUNITY_SPEC.md.
-        const exportDonePromises: Promise<unknown>[] = [];
-        for (const community of listStartedCommunities(this)) {
-            const activeExports = (
-                community as { _activeExports?: Map<string, { controller: AbortController; donePromise: Promise<void> }> }
-            )._activeExports;
-            if (!activeExports) continue;
-            for (const handle of activeExports.values()) {
-                handle.controller.abort();
-                exportDonePromises.push(handle.donePromise.catch((e) => log.error("destroy: Error during export teardown", e)));
-            }
-        }
-        if (exportDonePromises.length) await Promise.all(exportDonePromises);
+        await this._cancelExports({
+            code: "ERR_EXPORT_CANCELLED",
+            message: "Export was cancelled because the PKC instance it ran on was destroyed"
+        });
 
         // Stop publications before comments and communities: a publication left mid-exchange keeps
         // the challenge running and fires background community refreshes, which would re-create the

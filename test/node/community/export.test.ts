@@ -482,12 +482,8 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
     });
 });
 
-// Non-started community over RPC — keeps the _exportCommunityInstances cache honest. When the
-// community isn't in _startedCommunities, the server's _resolveLocalCommunityForExport falls
-// through to pkc.createCommunity, which constructs a fresh LocalCommunity per call. Without the
-// cache, exportCommunity and the eager exportsSubscribe would land on different instances and
-// the export's exportschange would never reach the subscription's listener — every poll-based
-// assertion here would time out.
+// Non-started community over RPC. The server creates an instance of the community for each call it answers, so the
+// export and the subscription that follows it run on different instances
 describeIfRpc(`community.export() — RPC, non-started`, async () => {
     let pkc: PKCType;
     let community: RpcLocalCommunity;
@@ -507,7 +503,7 @@ describeIfRpc(`community.export() — RPC, non-started`, async () => {
         await pkcA.destroy();
 
         // Fresh client. Do NOT call community.start() — every export call from this point hits
-        // the non-started branch of _resolveLocalCommunityForExport and uses the cache.
+        // the non-started branch of _getLocalCommunityForExport.
         pkc = await mockRpcRemotePKC();
         community = (await pkc.createCommunity({ address })) as RpcLocalCommunity;
     });
@@ -622,7 +618,7 @@ describe(`pkc.destroy() cancels in-flight exports`, async () => {
 
     // The RPC counterpart to this — surviving disconnect mid-export — lives in the RPC-only
     // suite below at "client disconnect mid-export". Under embedded the destroy cancels the
-    // export instead of letting it continue, so loadAndPruneExportsFromKeyv must keep the
+    // export instead of letting it continue, so loadExportsFromKeyv must keep the
     // resulting terminal-error record visible to a freshly constructed PKC on the same dataPath.
     itSkipIfRpc("a fresh PKC sees the in-flight record after destroy() persists its terminal state", async () => {
         const pkc = await mockPKC({});
@@ -820,7 +816,7 @@ describeIfRpc(`community.export() — RPC private-key policy`, () => {
 
 // Out-of-band file deletion — embedded retention has no auto-delete, but a record whose backing
 // file the user removed must be pruned from community.exports on the next community load (via
-// loadAndPruneExportsFromKeyv). RPC is skipped: the file lives on the server fs (not the client's)
+// loadExportsFromKeyv). RPC is skipped: the file lives on the server fs (not the client's)
 // and prune-on-load keys on file:// URLs.
 describe(`community.export() — out-of-band file deletion`, async () => {
     itSkipIfRpc("a completed export whose file is deleted out of band is pruned from community.exports on next load", async () => {
@@ -846,7 +842,7 @@ describe(`community.export() — out-of-band file deletion`, async () => {
         const pkc2 = await mockPKC({ dataPath });
         try {
             const reloaded = (await pkc2.createCommunity({ address })) as LocalCommunity;
-            // loadAndPruneExportsFromKeyv runs on community load and drops the record with a missing file.
+            // loadExportsFromKeyv runs on community load and drops the record with a missing file.
             expect(reloaded.exports.find((r) => r.exportId === exportId)).to.equal(undefined);
         } finally {
             await pkc2.destroy();
