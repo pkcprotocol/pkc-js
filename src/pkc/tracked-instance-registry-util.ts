@@ -165,7 +165,12 @@ function forgetUpdatingCommunityAliasesOfName(pkc: PKC, community: TrackedCommun
     pkc._updatingCommunities.removeAliases(community, aliasesToForget);
 }
 
+// RPC createCommunity() subscribes to a hosted community until the first snapshot.
+// destroy() must see it, but no live loader should attach to it or lose its aliases to it.
+const snapshotSubscriptions = new WeakSet<TrackedCommunity>();
+
 function syncUpdatingCommunityRegistryEntry(pkc: PKC, community: TrackedCommunity): TrackedCommunity {
+    if (snapshotSubscriptions.has(community)) return pkc._updatingCommunities.track({ value: community });
     const provenIdentity = withOnlyProvenUpdatingName(community);
     // The alias history is sticky, so a name that was proven and no longer is (a verdict that turned false or
     // was cleared) has to be taken out of it, not merely left out of this sync
@@ -202,7 +207,8 @@ function withoutUnprovenKeyOfAnotherInstance(pkc: PKC, community: TrackedCommuni
     return { name: identity.name, publicKey: undefined, signer: undefined };
 }
 
-export function trackUpdatingCommunity(pkc: PKC, community: TrackedCommunity): TrackedCommunity {
+export function trackUpdatingCommunity(pkc: PKC, community: TrackedCommunity, opts?: { snapshotOnly: boolean }): TrackedCommunity {
+    if (opts?.snapshotOnly) snapshotSubscriptions.add(community);
     return syncUpdatingCommunityRegistryEntry(pkc, community);
 }
 
@@ -216,6 +222,7 @@ export function trackUpdatingComment(pkc: PKC, comment: Comment): Comment {
 
 export function untrackUpdatingCommunity(pkc: PKC, community: TrackedCommunity): void {
     pkc._updatingCommunities.untrack(community);
+    snapshotSubscriptions.delete(community);
 }
 
 export function untrackStartedCommunity(pkc: PKC, community: StartedCommunity): void {

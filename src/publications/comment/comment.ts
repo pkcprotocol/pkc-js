@@ -7,6 +7,7 @@ import {
     ipnsNameToIpnsOverPubsubTopic,
     isAbortError,
     isIpns,
+    raceAgainstAbort,
     retryKuboIpfsAdd,
     shortifyCid
 } from "../../util.js";
@@ -65,6 +66,10 @@ import {
     trackUpdatingComment,
     untrackUpdatingComment
 } from "../../pkc/tracked-instance-registry-util.js";
+
+// Only the initial attachment, never record/page fetches. Each sibling still attaches its
+// own listeners to the tracked parent and releases them independently.
+const parentStarts = new WeakMap<PKC, Map<string, Promise<void>>>();
 
 export class Comment
     extends Publication
@@ -143,6 +148,7 @@ export class Comment
     private _commentIpfsloadingOperation?: RetryOperation = undefined;
     override _clientsManager!: CommentClientsManager;
     private _updateRpcSubscriptionId?: number = undefined;
+    private _rpcUpdateStartup?: Promise<void> = undefined;
     private _stopAbortController?: AbortController = undefined;
     override challengeRequest?: CreateCommentOptions["challengeRequest"];
 
@@ -892,8 +898,51 @@ export class Comment
         await this._commentIpfsloadingOperation.stop();
     }
 
-    async startCommentUpdateCommunitySubscription() {
-        if (this.state === "stopped") return; // we may have called stop() before reaching comment update subscription and after loading commentipfs
+    async startCommentUpdateCommunitySubscription(): Promise<void> {
+        if (this.state !== "updating") return;
+        const updateAttempt = this._updateAttempt;
+        // Concurrent posts/replies otherwise each create a private mirror and hydrate the
+        // same community or post on every update, even though their loop is shared (#516).
+        // Only coordinate cold starts by exact key or CID. Names are not key aliases here.
+        const key = this.depth === 0 ? this.communityPublicKey : this.postCid;
+        const alreadyTracked =
+            this.depth === 0
+                ? key && (findUpdatingCommunity(this._pkc, { publicKey: key }) || findStartedCommunity(this._pkc, { publicKey: key }))
+                : key && findUpdatingComment(this._pkc, { cid: key });
+
+        if (key && !alreadyTracked) {
+            let starts = parentStarts.get(this._pkc);
+            if (!starts) parentStarts.set(this._pkc, (starts = new Map()));
+            const identity = this.depth === 0 ? `community:${key}` : `post:${key}`;
+            const pending = starts.get(identity);
+            const signal = this._getStopAbortSignal();
+            if (pending) {
+                // A failed or stopped first caller leaves no parent. Recheck and let another
+                // caller start it, always using this caller's own cancellation and listeners.
+                await raceAgainstAbort(
+                    pending.catch(() => {}),
+                    signal
+                );
+                if (updateAttempt !== this._updateAttempt || this._pkc.destroyed) return;
+                await this._attachUpdateParent();
+            } else {
+                const startup = raceAgainstAbort(this._attachUpdateParent(), signal);
+                starts.set(identity, startup);
+                try {
+                    await startup;
+                } finally {
+                    starts.delete(identity);
+                }
+            }
+        } else await this._attachUpdateParent();
+
+        if (updateAttempt !== this._updateAttempt || this.state !== "updating") return;
+        if (this._communityForUpdating?.community.raw.communityIpfs)
+            await this._communityForUpdating.update(this._communityForUpdating.community);
+        else if (this._postForUpdating?.comment.raw.commentUpdate) await this._postForUpdating.update(this._postForUpdating.comment);
+    }
+
+    private async _attachUpdateParent() {
         if (this.depth === 0) {
             if (!this._communityForUpdating) {
                 const updateAttempt = this._updateAttempt;
@@ -908,12 +957,7 @@ export class Comment
             }
 
             if (this.state !== "updating") return; // there are cases where stop() is called in parallel
-            if (this._communityForUpdating.community.state === "stopped") {
-                await this._communityForUpdating!.community.update(); // BUG: calling this resets this._communityForUpdating to undefined
-            }
-            if (this.state !== "updating") return; // there are cases where stop() is called in parallel
-            if (this._communityForUpdating.community.raw.communityIpfs)
-                await this._communityForUpdating.update(this._communityForUpdating.community);
+            if (this._communityForUpdating.community.state === "stopped") await this._communityForUpdating.community.update();
         } else {
             if (!this._postForUpdating) {
                 const updateAttempt = this._updateAttempt;
@@ -927,11 +971,7 @@ export class Comment
                 this._postForUpdating = postForUpdating;
             }
             if (this.state !== "updating") return; // there are cases where stop() is called in parallel
-            if (this._postForUpdating!.comment.state === "stopped") {
-                await this._postForUpdating!.comment.update();
-            }
-            if (this.state !== "updating") return; // there are cases where stop() is called in parallel
-            if (this._postForUpdating!.comment.raw.commentUpdate) await this._postForUpdating!.update(this._postForUpdating!.comment);
+            if (this._postForUpdating!.comment.state === "stopped") await this._postForUpdating!.comment.update();
         }
     }
 
@@ -1119,6 +1159,18 @@ export class Comment
     }
 
     private async _updateViaRpc() {
+        // Mirrors attach synchronously for stop() accounting, but update() cannot report a
+        // successful subscription until the shared subscribe has succeeded.
+        const startup = this._subscribeViaRpc();
+        this._rpcUpdateStartup = startup;
+        try {
+            await startup;
+        } finally {
+            if (this._rpcUpdateStartup === startup) this._rpcUpdateStartup = undefined;
+        }
+    }
+
+    private async _subscribeViaRpc() {
         const log = this._log;
 
         const rpcUrl = this._pkc.pkcRpcClientsOptions![0];
@@ -1230,7 +1282,9 @@ export class Comment
 
     _useUpdatePropsFromUpdatingCommentIfPossible() {
         if (!this.cid) throw Error("should have cid at this point");
-        const updatingCommentInstance = findUpdatingComment(this._pkc, { cid: this.cid }) || this._updatingCommentInstance?.comment;
+        // An incompatible concurrent load may own the CID alias. Always read the instance
+        // whose event we received once a mirror is attached.
+        const updatingCommentInstance = this._updatingCommentInstance?.comment ?? findUpdatingComment(this._pkc, { cid: this.cid });
         if (updatingCommentInstance) {
             // TODO maybe we should just copy props with Object.assign? not sure
             if (!this.raw.comment && updatingCommentInstance.raw.comment) {
@@ -1338,7 +1392,25 @@ export class Comment
         // instance now would leave a stopped comment with a live update loop that nothing ever stops. After a stop() and
         // a new update(), it would orphan one of two shared instances, and the other update() would fail to mirror
         if (updateAttempt !== this._updateAttempt) return;
+        if (this._pkc.destroyed) throw new PKCError("ERR_PKC_IS_DESTROYED");
 
+        // createComment() yielded. Another caller may already have started this CID (#516).
+        // Check and attach without yielding again, so the last listener cannot stop it in between.
+        const concurrent = findUpdatingComment(this._pkc, { cid: this.cid });
+        // A stored record is input from the caller. A CID-only loader must still fetch and
+        // verify its own record, and a stored loader must not wait for an unrelated fetch.
+        if (
+            concurrent &&
+            concurrent.communityPublicKey === this.communityPublicKey &&
+            concurrent.communityName === this.communityName &&
+            concurrent.postCid === this.postCid &&
+            concurrent.parentCid === this.parentCid &&
+            isDeepEqual(concurrent.raw.comment, this.raw.comment) &&
+            isDeepEqual(concurrent.raw.commentUpdate, this.raw.commentUpdate)
+        ) {
+            this._useUpdatingCommentFromPKC(concurrent);
+            return concurrent._rpcUpdateStartup;
+        }
         trackUpdatingComment(this._pkc, updatingCommentInstance);
 
         this._useUpdatingCommentFromPKC(updatingCommentInstance);
@@ -1368,6 +1440,7 @@ export class Comment
         // would take the stop()'s attempt for its own and track, mirror and start an instance for the stopped comment
         if (updateAttempt !== this._updateAttempt) return;
 
+        const { comment, commentUpdate } = this.raw;
         const existingUpdatingComment = findUpdatingComment(this._pkc, { cid: this.cid });
         if (existingUpdatingComment) {
             if (existingUpdatingComment === this) {
@@ -1390,11 +1463,27 @@ export class Comment
                     "updatedAt",
                     existingUpdatingComment.updatedAt
                 );
-                this._useUpdatingCommentFromPKC(existingUpdatingComment); // this comment instance will be mirroring this._pkc._updatingComments[this.cid]
+                this._useUpdatingCommentFromPKC(existingUpdatingComment);
+                if (existingUpdatingComment._rpcUpdateStartup) await existingUpdatingComment._rpcUpdateStartup;
             }
-        } else await this._setUpNewUpdatingCommentInstance(); // Create a this._pkc._updatingComments[this.cid], then mirror it
+        } else {
+            try {
+                await this._setUpNewUpdatingCommentInstance();
+            } catch (e) {
+                if (updateAttempt === this._updateAttempt) await this.stop();
+                throw e;
+            }
+        }
 
-        if (this.raw.comment || this.raw.commentUpdate) this.emit("update", this);
+        // The mirror already announces records applied during attach. Only replay an
+        // unchanged record we had before starting.
+        if (
+            updateAttempt === this._updateAttempt &&
+            (comment || commentUpdate) &&
+            this.raw.comment === comment &&
+            this.raw.commentUpdate === commentUpdate
+        )
+            this.emit("update", this);
     }
 
     private async _stopUpdateLoop() {
