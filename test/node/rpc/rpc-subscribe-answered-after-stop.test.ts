@@ -1,8 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { WebSocketServer, type WebSocket, type RawData } from "ws";
 import { EventEmitter } from "events";
 import PKC from "../../../dist/node/index.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
+import { calculateIpfsCid } from "../../../dist/node/ipfs-cid.js";
+import { CommunityIpfsSchema } from "../../../dist/node/community/schema.js";
+import { RpcRemoteCommunity } from "../../../dist/node/community/rpc-remote-community.js";
+import communityFixture from "../../fixtures/signatures/community/valid_community_ipfs_new_format.json" with { type: "json" };
 import { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import { findUpdatingCommunity } from "../../../dist/node/pkc/tracked-instance-registry-util.js";
 import { pollUntil } from "../../helpers/rpc-server-harness.js";
@@ -148,6 +152,7 @@ describe("RPC subscriptions answered after the community instance was stopped", 
     });
 
     afterEach(async () => {
+        vi.restoreAllMocks();
         await pkc.destroy();
         await server.destroy();
     });
@@ -174,6 +179,32 @@ describe("RPC subscriptions answered after the community instance was stopped", 
             await b.stop();
             expect(server.unsubscribed).to.deep.equal([id]);
             expect(rpcClient().subscriptionActive(id)).to.be.false;
+            expect(pkc._updatingCommunities.size() + pkc._updatingComments.size()).to.equal(0);
+        });
+
+        it(`${method}: a detached caller stops waiting without hiding a later failure from active callers`, async () => {
+            const [a, b, c] = await Promise.all([create(), create(), create()]);
+            server.holdMethods.add(method);
+            const active = a.update();
+            const concurrent = b.update();
+            await pollUntil(() => server.heldCount(method) === 1, { intervalMs: 10 });
+            const joining = c.update();
+            const detached = Promise.allSettled([concurrent, joining]);
+            await Promise.all([b.stop(), c.stop()]);
+            let finished = false;
+            detached.then(() => {
+                finished = true;
+            });
+            try {
+                await pollUntil(() => finished, { timeoutMs: 1000, intervalMs: 10 });
+                expect(finished).to.be.true;
+                expect((await detached).map(({ status }) => status)).to.deep.equal(["fulfilled", "fulfilled"]);
+            } finally {
+                const results = Promise.allSettled([active, b.update()]);
+                server.reject(method);
+                expect((await results).map(({ status }) => status)).to.deep.equal(["rejected", "rejected"]);
+            }
+            expect(server.callsOf(method)).to.have.length(1);
             expect(pkc._updatingCommunities.size() + pkc._updatingComments.size()).to.equal(0);
         });
 
@@ -212,6 +243,61 @@ describe("RPC subscriptions answered after the community instance was stopped", 
         expect(server.unsubscribed).to.have.members(server.subscriptionIdsOf("communityUpdateSubscribe"));
     });
 
+    it("a caller joining from synchronous replay receives the same startup rejection", async () => {
+        // Remote loaders created before the key became hosted. The next createCommunity()
+        // returns a local snapshot whose record is replayed while attaching the first mirror.
+        const [first, second] = [new RpcRemoteCommunity(pkc), new RpcRemoteCommunity(pkc)];
+        for (const caller of [first, second]) {
+            caller.setAddress(localCommunityPublicKey);
+            caller.initRemoteCommunityPropsNoMerge({ publicKey: localCommunityPublicKey });
+        }
+        const snapshot = new RpcLocalCommunity(pkc);
+        snapshot.setAddress(localCommunityPublicKey);
+        snapshot.initCommunityIpfsPropsNoMerge(CommunityIpfsSchema.parse(communityFixture));
+        snapshot.updateCid = await calculateIpfsCid(JSON.stringify(communityFixture));
+        vi.spyOn(pkc, "createCommunity").mockResolvedValueOnce(snapshot);
+        server.holdMethods.add("communityUpdateSubscribe");
+        let joining: Promise<void> | undefined;
+        first.once("update", () => {
+            joining = second.update();
+        });
+        const active = first.update();
+        await pollUntil(() => server.heldCount("communityUpdateSubscribe") === 1, { intervalMs: 10 });
+        const results = Promise.allSettled([active, joining]);
+        server.reject("communityUpdateSubscribe");
+        expect((await results).map(({ status }) => status)).to.deep.equal(["rejected", "rejected"]);
+        expect(server.callsOf("communityUpdateSubscribe")).to.have.length(1);
+        expect(pkc._updatingCommunities.size()).to.equal(0);
+    });
+
+    it("a name-only subscribe joins the owner that learned its key while the second entry was being created", async () => {
+        const name = "warm.bso";
+        const [first, second] = await Promise.all([pkc.createCommunity({ name }), pkc.createCommunity({ name })]);
+        const create = pkc.createCommunity.bind(pkc);
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        vi.spyOn(pkc, "createCommunity").mockImplementationOnce(async (...args) => {
+            const pending = await create(...args);
+            await gate;
+            return pending;
+        });
+        const joining = second.update();
+        await first.update();
+        const [owner] = pkc._updatingCommunities.values();
+        owner.initRemoteCommunityPropsNoMerge({ name, publicKey: remoteCommunityPublicKey });
+        expect(owner.publicKey).to.equal(remoteCommunityPublicKey);
+        expect(owner.nameResolved).to.be.undefined;
+        release();
+        await joining;
+
+        expect(server.callsOf("communityUpdateSubscribe")).to.have.length(1);
+        await first.stop();
+        expect(server.unsubscribed).to.be.empty;
+        await second.stop();
+        expect(server.unsubscribed).to.deep.equal(server.subscriptionIdsOf("communityUpdateSubscribe"));
+        expect(pkc._updatingCommunities.size()).to.equal(0);
+    });
+
     it("concurrent requests for one name with different key hints preserve each server request", async () => {
         const name = "named.bso";
         const keys = [remoteCommunityPublicKey, (await pkc.createSigner()).address];
@@ -225,20 +311,21 @@ describe("RPC subscriptions answered after the community instance was stopped", 
         expect(server.unsubscribed).to.have.members(server.subscriptionIdsOf("communityUpdateSubscribe"));
     });
 
-    it("an aborted getCommunity detaches immediately while another caller's subscribe is pending", async () => {
+    it.each(["abort", "timeout"])("getCommunity detaches on %s while another caller's subscribe is pending", async (reason) => {
         const active = await pkc.createCommunity({ publicKey: remoteCommunityPublicKey });
         server.holdMethods.add("communityUpdateSubscribe");
         const update = active.update();
         await pollUntil(() => server.heldCount("communityUpdateSubscribe") === 1, { intervalMs: 10 });
         const [primary] = pkc._updatingCommunities.values();
         const controller = new AbortController();
+        if (reason === "timeout") pkc._timeouts["community-ipns"] = 200;
         const result = pkc.getCommunity({ publicKey: remoteCommunityPublicKey, abortSignal: controller.signal }).catch((e: unknown) => e);
         await pollUntil(() => primary._numOfListenersForUpdatingInstance === 2, { intervalMs: 10 });
-        controller.abort();
+        if (reason === "abort") controller.abort();
         try {
             await pollUntil(() => primary._numOfListenersForUpdatingInstance === 1, { timeoutMs: 1000, intervalMs: 10 });
             expect(primary._numOfListenersForUpdatingInstance).to.equal(1);
-            expect(await result).toMatchObject({ code: "ERR_GET_COMMUNITY_ABORTED" });
+            expect(await result).toMatchObject({ code: reason === "abort" ? "ERR_GET_COMMUNITY_ABORTED" : "ERR_GET_COMMUNITY_TIMED_OUT" });
         } finally {
             server.release("communityUpdateSubscribe");
             await update;

@@ -816,12 +816,11 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
     }
     try {
         if (abortError) throw abortError;
-        // An RPC mirror can join an in-flight subscribe. An abort must detach it now,
-        // independently of when the server answers the other subscribers.
-        if (community.state !== "started") await Promise.race([community.update(), abortPromise]);
-        if (abortError) throw abortError; // abort may have landed while update() was in flight
-        if (criticalError) throw criticalError; // Non-retriable error may have fired while update() was in flight
-        await pTimeout(Promise.race([updatePromise, nonRetriableErrorPromise, abortPromise]), {
+        // One deadline covers both the RPC subscribe round trip and the first record.
+        // A timeout or abort detaches this caller even if other mirrors are still waiting.
+        const startup = community.state === "started" ? undefined : community.update();
+        const loaded = Promise.all([startup, Promise.race([updatePromise, nonRetriableErrorPromise])]);
+        await pTimeout(Promise.race([loaded, abortPromise]), {
             milliseconds: timeoutMs,
             message:
                 criticalError ||
@@ -834,6 +833,7 @@ export async function waitForUpdateInCommunityInstanceWithErrorAndTimeout(opts: 
                     community
                 })
         });
+        if (abortError) throw abortError;
         if (criticalError) throw criticalError;
     } catch (e) {
         // Abort wins over whatever else the community happened to emit: the caller cancelled on

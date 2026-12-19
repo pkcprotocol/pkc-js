@@ -7,6 +7,9 @@ import { deepMergeRuntimeFields, hideClassPrivateProps } from "../util.js";
 import type { PKC } from "../pkc/pkc.js";
 import { RpcLocalCommunity } from "./rpc-local-community.js";
 import {
+    detachRpcStartup,
+    joinRpcStartup,
+    startRpcUpdate,
     findStartedCommunity,
     refreshTrackedCommunityAliases,
     trackUpdatingCommunity,
@@ -19,7 +22,6 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     }
 
     private _updateRpcSubscriptionId?: number = undefined;
-    private _rpcUpdateStartup?: Promise<void> = undefined;
     // Bumped by every stop(), so an update() still creating its updating entry, or a communityUpdate subscribe answered
     // after it, can tell its run was cancelled
     private _stopCount = 0;
@@ -339,21 +341,17 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         if (this._pkc.destroyed) throw new PKCError("ERR_PKC_IS_DESTROYED");
         if (updatingSub !== this) {
             const concurrent = this._findUpdatingCommunity() as RpcRemoteCommunity | undefined;
-            if (concurrent && concurrent.publicKey === this.publicKey && this._sharesRequestedIdentityWith(concurrent))
+            if (
+                concurrent &&
+                (this.publicKey === undefined || concurrent.publicKey === this.publicKey) &&
+                this._sharesRequestedIdentityWith(concurrent)
+            )
                 return this._subscribeOrMirror(concurrent);
         }
         trackUpdatingCommunity(this._pkc, updatingSub, { snapshotOnly: updatingSub === this });
         log("_createNewUpdatingCommunity: Creating a new entry for this._pkc._updatingCommunities", this.address);
 
-        // The owner and every mirror that joins during the subscribe round trip must all see
-        // the result of that same subscribe, including a rejection. Never await before attaching.
-        const startup = this._mirrorAndSubscribe(updatingSub);
-        updatingSub._rpcUpdateStartup = startup;
-        try {
-            await startup;
-        } finally {
-            if (updatingSub._rpcUpdateStartup === startup) updatingSub._rpcUpdateStartup = undefined;
-        }
+        return startRpcUpdate({ owner: updatingSub, mirror: this, subscribe: () => this._mirrorAndSubscribe(updatingSub) });
     }
 
     private async _mirrorAndSubscribe(updatingSub: RpcRemoteCommunity) {
@@ -373,9 +371,9 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         // The server checks records against the requested name. An incompatible loader must
         // keep its own subscription and leave the existing entry's aliases alone.
         if (existingSub === this || !this._sharesRequestedIdentityWith(existingSub)) return this._initRpcUpdateSubscription();
-        const startup = existingSub._rpcUpdateStartup;
+        const startup = joinRpcStartup(existingSub, this);
         await this._initMirroringUpdatingCommunity(existingSub);
-        if (startup) await startup;
+        return startup;
     }
 
     private _sharesRequestedIdentityWith(other: RpcRemoteCommunity): boolean {
@@ -414,6 +412,8 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     private async _cleanupMirroringUpdatingCommunity() {
         if (!this._updatingRpcCommunityInstanceWithListeners)
             throw Error("rpcRemoteCommunity.state is updating but no mirroring updating community");
+        const owner = this._updatingRpcCommunityInstanceWithListeners.community;
+        if (this._pkc._updatingCommunities.has(owner)) detachRpcStartup(owner, this);
         this._updatingRpcCommunityInstanceWithListeners.community.removeListener(
             "update",
             this._updatingRpcCommunityInstanceWithListeners.update

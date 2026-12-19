@@ -11,6 +11,55 @@ import { isStringDomain } from "../domain-util.js";
 type TrackedCommunity = RemoteCommunity | RpcRemoteCommunity | RpcLocalCommunity | LocalCommunity;
 type StartedCommunity = LocalCommunity | RpcLocalCommunity;
 
+// Register before attaching the first mirror: replay can synchronously start another
+// caller. A stopped mirror releases only its own wait, even if the RPC never answers.
+// A failed owner untracks before announcing "stopped", so that cleanup must leave the
+// active waits in place to receive the rejection.
+type RpcSubscriber = RpcRemoteCommunity | Comment;
+type RpcStartupWaiters = Map<RpcSubscriber, { resolve: () => void; reject: (error: unknown) => void }>;
+const rpcStartups = new WeakMap<RpcSubscriber, RpcStartupWaiters>();
+
+export function joinRpcStartup(owner: RpcSubscriber, mirror: RpcSubscriber): Promise<void> | undefined {
+    const waiters = rpcStartups.get(owner);
+    if (waiters) return new Promise<void>((resolve, reject) => waiters.set(mirror, { resolve, reject }));
+}
+
+export function detachRpcStartup(owner: RpcSubscriber, mirror: RpcSubscriber) {
+    // The last listener still owns cleanup of a late subscription ID. Only release
+    // a caller early when a different listener keeps the shared request alive.
+    if (owner._numOfListenersForUpdatingInstance <= 1 && owner.state === "updating") return;
+    const waiters = rpcStartups.get(owner);
+    waiters?.get(mirror)?.resolve();
+    waiters?.delete(mirror);
+}
+
+export function startRpcUpdate({
+    owner,
+    mirror,
+    subscribe
+}: {
+    owner: RpcSubscriber;
+    mirror: RpcSubscriber;
+    subscribe: () => Promise<void>;
+}) {
+    const waiters: RpcStartupWaiters = new Map();
+    rpcStartups.set(owner, waiters);
+    const result = joinRpcStartup(owner, mirror);
+    const clear = () => {
+        if (rpcStartups.get(owner) === waiters) rpcStartups.delete(owner);
+    };
+    void subscribe()
+        .then(() => {
+            clear();
+            for (const waiter of waiters.values()) waiter.resolve();
+        })
+        .catch((error: unknown) => {
+            clear();
+            for (const waiter of waiters.values()) waiter.reject(error);
+        });
+    return result;
+}
+
 type CommunityLookup = {
     name?: string;
     publicKey?: string;
@@ -169,6 +218,10 @@ function forgetUpdatingCommunityAliasesOfName(pkc: PKC, community: TrackedCommun
 // destroy() must see it, but no live loader should attach to it or lose its aliases to it.
 const snapshotSubscriptions = new WeakSet<TrackedCommunity>();
 
+// Once the first record arrives, publicKey alone cannot tell a key learned by resolving
+// the requested name from a fallback key supplied by another caller.
+const nameOnlySubscriptions = new WeakSet<TrackedCommunity>();
+
 function syncUpdatingCommunityRegistryEntry(pkc: PKC, community: TrackedCommunity): TrackedCommunity {
     if (snapshotSubscriptions.has(community)) return pkc._updatingCommunities.track({ value: community });
     const provenIdentity = withOnlyProvenUpdatingName(community);
@@ -209,6 +262,7 @@ function withoutUnprovenKeyOfAnotherInstance(pkc: PKC, community: TrackedCommuni
 
 export function trackUpdatingCommunity(pkc: PKC, community: TrackedCommunity, opts?: { snapshotOnly: boolean }): TrackedCommunity {
     if (opts?.snapshotOnly) snapshotSubscriptions.add(community);
+    if (!community.publicKey && isStringDomain(community.address)) nameOnlySubscriptions.add(community);
     return syncUpdatingCommunityRegistryEntry(pkc, community);
 }
 
@@ -223,6 +277,7 @@ export function trackUpdatingComment(pkc: PKC, comment: Comment): Comment {
 export function untrackUpdatingCommunity(pkc: PKC, community: TrackedCommunity): void {
     pkc._updatingCommunities.untrack(community);
     snapshotSubscriptions.delete(community);
+    nameOnlySubscriptions.delete(community);
 }
 
 export function untrackStartedCommunity(pkc: PKC, community: StartedCommunity): void {
@@ -260,8 +315,14 @@ export function findUpdatingCommunity(pkc: PKC, lookup: CommunityLookup): Tracke
     // through the key the caller passed alongside would pin the caller to that key, whether the contradicted
     // claim is the caller's name or another one. The caller opens an instance of its own instead, which
     // resolves the name it asked for and migrates.
-    if (found && lookup.preferName && lookup.name && !isStringDomain(found.address) && found.nameResolved === false && found.name)
-        return undefined;
+    if (!found || !lookup.preferName || !lookup.name) return found;
+    if (!isStringDomain(found.address) && found.nameResolved === false && found.name) return undefined;
+    // Different key hints never prove a migration (#197, #332). A second name-only
+    // loader can share the first one's lookup while its background verdict is pending,
+    // but must not inherit an unverified hint even if that key has delivered a record.
+    if (lookup.name === found.address && lookup.publicKey !== found.publicKey && found.nameResolved !== true) {
+        if (lookup.publicKey !== undefined || found.nameResolved === false || !nameOnlySubscriptions.has(found)) return undefined;
+    }
     return found;
 }
 

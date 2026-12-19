@@ -745,12 +745,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     }
 
     protected _findUpdatingCommunity(): RemoteCommunity | undefined {
-        const current = findUpdatingCommunity(this._pkc, this._registryLookup());
-        // A different key hint for the same name is not proof of a migration. Only a
-        // resolved name can tell another loader that its key is stale (#197, #332).
-        if (current && this._requestedName() === current.address && current.publicKey !== this.publicKey && current.nameResolved !== true)
-            return undefined;
-        return current;
+        return findUpdatingCommunity(this._pkc, this._registryLookup());
     }
 
     // Each loader checks records against the name IT asked for, wherever a record is applied to it:
@@ -929,7 +924,11 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
             // Join only a matching request, never a different name that happened to carry the same key.
             // After tracking, keep the exact instance: a migrated key may have no lookup alias yet (#197).
             const concurrent = this._findUpdatingCommunity();
-            if (concurrent && concurrent.address === this.address && concurrent.publicKey === this.publicKey)
+            if (
+                concurrent &&
+                concurrent.address === this.address &&
+                (this.publicKey === undefined || concurrent.publicKey === this.publicKey)
+            )
                 communityInstance = concurrent;
             else {
                 if (this._nameToResolveBeforeFirstRecord && !updatingCommunity.raw.communityIpfs)
@@ -1117,8 +1116,12 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         // The next update() is a new run whose listeners have not been told about any refused record
         this._lastRefusedRecordUpdatedAt = undefined;
 
-        if (this._updatingCommunityInstanceWithListeners) await this._cleanUpUpdatingCommunityInstanceWithListeners();
-        else {
+        if (this._updatingCommunityInstanceWithListeners) {
+            await this._cleanUpUpdatingCommunityInstanceWithListeners();
+            // A mirror has no update loop to clear its stop signal. The cancelled attach
+            // still holds the old signal, but a later one-shot fetch must not inherit it.
+            this._clearStopAbortController();
+        } else {
             // this instance is pkc._updatingCommunity[address] itself. Untracked before the await (a no-op when the
             // caller already did), so an update() of another instance in that window starts a new updating instance
             // instead of attaching to this one and being stopped with it.

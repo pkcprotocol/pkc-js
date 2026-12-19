@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PKC from "../../../../../dist/node/index.js";
 import type { PKC as PKCType } from "../../../../../dist/node/pkc/pkc.js";
+import { calculateIpfsCid } from "../../../../../dist/node/ipfs-cid.js";
+import { getPKCAddressFromPublicKeySync } from "../../../../../dist/node/signer/util.js";
+import namedCommunity from "../../../../fixtures/signatures/community/valid_community_ipfs_new_format_with_name.json" with { type: "json" };
 import { trackUpdatingCommunity } from "../../../../../dist/node/pkc/tracked-instance-registry-util.js";
 import { CommentClientsManager } from "../../../../../dist/node/publications/comment/comment-client-manager.js";
 import { CommunityClientsManager } from "../../../../../dist/node/community/community-client-manager.js";
@@ -219,6 +222,30 @@ describe("concurrent cold subscriptions (#516)", () => {
         await community.stop();
         expect(pkc._updatingCommunities.size()).to.equal(0);
     });
+
+    it.each([false, true])(
+        "a name-only caller replays only an equivalent lookup while resolution is pending (key hint: %s)",
+        async (hinted) => {
+            const { name } = namedCommunity;
+            const publicKey = getPKCAddressFromPublicKeySync(namedCommunity.signature.publicKey);
+            const first = await pkc.createCommunity(hinted ? { name, publicKey } : { name });
+            await first.update();
+            const [owner] = pkc._updatingCommunities.values();
+            owner.initCommunityIpfsPropsNoMerge(CommunityIpfsSchema.parse(namedCommunity));
+            owner.updateCid = await calculateIpfsCid(JSON.stringify(namedCommunity));
+            expect(owner.nameResolved).to.be.undefined;
+
+            const second = await pkc.createCommunity({ name });
+            expect(second.updateCid).to.equal(hinted ? undefined : owner.updateCid);
+            expect(second.publicKey).to.equal(hinted ? undefined : publicKey);
+            await second.update();
+            expect(pkc._updatingCommunities.size()).to.equal(hinted ? 2 : 1);
+            await first.stop();
+            expect(second.state).to.equal("updating");
+            await second.stop();
+            expect(pkc._updatingCommunities.size()).to.equal(0);
+        }
+    );
 
     it("concurrent name lookups with different key hints never invent a migration", async () => {
         const name = "cold.bso";

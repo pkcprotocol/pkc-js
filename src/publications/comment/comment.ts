@@ -56,6 +56,9 @@ import type { PublicationEventArgs, PublicationEvents } from "../types.js";
 import { getAuthorNameFromRuntime } from "../publication-author.js";
 import { sha256 } from "js-sha256";
 import {
+    detachRpcStartup,
+    joinRpcStartup,
+    startRpcUpdate,
     findStartedCommunity,
     findUpdatingComment,
     findUpdatingCommunity,
@@ -148,7 +151,6 @@ export class Comment
     private _commentIpfsloadingOperation?: RetryOperation = undefined;
     override _clientsManager!: CommentClientsManager;
     private _updateRpcSubscriptionId?: number = undefined;
-    private _rpcUpdateStartup?: Promise<void> = undefined;
     private _stopAbortController?: AbortController = undefined;
     override challengeRequest?: CreateCommentOptions["challengeRequest"];
 
@@ -1159,18 +1161,6 @@ export class Comment
     }
 
     private async _updateViaRpc() {
-        // Mirrors attach synchronously for stop() accounting, but update() cannot report a
-        // successful subscription until the shared subscribe has succeeded.
-        const startup = this._subscribeViaRpc();
-        this._rpcUpdateStartup = startup;
-        try {
-            await startup;
-        } finally {
-            if (this._rpcUpdateStartup === startup) this._rpcUpdateStartup = undefined;
-        }
-    }
-
-    private async _subscribeViaRpc() {
         const log = this._log;
 
         const rpcUrl = this._pkc.pkcRpcClientsOptions![0];
@@ -1408,17 +1398,28 @@ export class Comment
             isDeepEqual(concurrent.raw.comment, this.raw.comment) &&
             isDeepEqual(concurrent.raw.commentUpdate, this.raw.commentUpdate)
         ) {
+            const startup = joinRpcStartup(concurrent, this);
             this._useUpdatingCommentFromPKC(concurrent);
-            return concurrent._rpcUpdateStartup;
+            return startup;
         }
         trackUpdatingComment(this._pkc, updatingCommentInstance);
 
-        this._useUpdatingCommentFromPKC(updatingCommentInstance);
-        updatingCommentInstance._setStateWithEmission("updating");
-
+        const attach = () => {
+            this._useUpdatingCommentFromPKC(updatingCommentInstance);
+            updatingCommentInstance._setStateWithEmission("updating");
+        };
         if (this._pkc._pkcRpcClient) {
-            await updatingCommentInstance._updateViaRpc();
+            return startRpcUpdate({
+                owner: updatingCommentInstance,
+                mirror: this,
+                subscribe: async () => {
+                    attach();
+                    if (updatingCommentInstance._numOfListenersForUpdatingInstance > 0) await updatingCommentInstance._updateViaRpc();
+                    else untrackUpdatingComment(this._pkc, updatingCommentInstance);
+                }
+            });
         } else {
+            attach();
             updatingCommentInstance
                 .loadCommentIpfsAndStartCommentUpdateSubscription()
                 .catch((e) => log.error("_setUpNewUpdatingCommentInstance: Failed to update comment", e));
@@ -1446,7 +1447,7 @@ export class Comment
             if (existingUpdatingComment === this) {
                 // This instance is already tracked; start the update loop without mirroring to itself
                 if (this._pkc._pkcRpcClient) {
-                    await this._updateViaRpc();
+                    await startRpcUpdate({ owner: this, mirror: this, subscribe: () => this._updateViaRpc() });
                 } else {
                     this.loadCommentIpfsAndStartCommentUpdateSubscription().catch((e) => log.error("update: Failed to update comment", e));
                 }
@@ -1463,8 +1464,9 @@ export class Comment
                     "updatedAt",
                     existingUpdatingComment.updatedAt
                 );
+                const startup = joinRpcStartup(existingUpdatingComment, this);
                 this._useUpdatingCommentFromPKC(existingUpdatingComment);
-                if (existingUpdatingComment._rpcUpdateStartup) await existingUpdatingComment._rpcUpdateStartup;
+                if (startup) await startup;
             }
         } else {
             try {
@@ -1531,6 +1533,8 @@ export class Comment
         if (this._updatingCommentInstance) {
             // this post|reply instance is subscribed to pkc._updatingComments[cid]
 
+            const owner = this._updatingCommentInstance.comment;
+            if (this._pkc._updatingComments.has(owner)) detachRpcStartup(owner, this);
             this._updatingState = this._updatingCommentInstance.comment.updatingState; // need to capture the last updating state before stopping
             this._updatingCommentInstance.comment.removeListener("statechange", this._updatingCommentInstance.statechange);
             this._updatingCommentInstance.comment.removeListener("updatingstatechange", this._updatingCommentInstance.updatingstatechange);
