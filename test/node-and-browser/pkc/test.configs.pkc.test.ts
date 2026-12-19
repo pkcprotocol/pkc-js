@@ -3,10 +3,10 @@ import { getAvailablePKCConfigsToTestAgainst, isRpcFlagOn, isRunningInBrowser, m
 import { itIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 
-const DEFAULT_IPFS_GATEWAYS = ["https://ipfsgateway.xyz", "https://gateway.plebpubsub.xyz", "https://gateway.forumindex.com"];
+const DEFAULT_IPFS_GATEWAYS = ["https://ipfsgateway.xyz", "https://gateway.routing.lol", "https://gateway.routerofbitsocial.xyz"];
 const DEFAULT_LOCAL_KUBO_RPC_URL = "http://localhost:15001/api/v0";
 const DEFAULT_LOCAL_PUBSUB_URLS = ["http://localhost:15002/api/v0", "http://localhost:42234/api/v0", "http://localhost:42254/api/v0"];
-const DEFAULT_REMOTE_PUBSUB_URLS = ["https://pubsubprovider.xyz/api/v0", "https://plebpubsub.xyz/api/v0"];
+const DEFAULT_REMOTE_PUBSUB_URLS = ["https://pubsubprovider.xyz/api/v0", "https://pubsub.routing.lol/api/v0"];
 const HELIA_KEY_PREFIX = "Helia config default for testing(remote)";
 
 const configs = getAvailablePKCConfigsToTestAgainst({ includeAllPossibleConfigOnEnv: true });
