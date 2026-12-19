@@ -837,7 +837,9 @@ export async function mockPKC(pkcOptions?: InputPKCOptions, forceMockPubsub = fa
         pkcOptions?.kuboRpcClientsOptions?.length ||
             pkcOptions?.pubsubKuboRpcClientsOptions?.length ||
             pkcOptions?.libp2pJsClientsOptions?.length ||
-            pkcOptions?.pkcRpcClientsOptions?.length
+            pkcOptions?.pkcRpcClientsOptions?.length ||
+            // Gateways, and a Kubo setting given as undefined or []: a reader with gateways and nothing else
+            (pkcOptions?.ipfsGatewayUrls?.length && "kuboRpcClientsOptions" in pkcOptions)
     );
     const pkc = await PKCIndex({
         ...mockDefaultOptionsForNodeAndBrowserTests(),
@@ -1736,8 +1738,13 @@ export async function publishChallengeVerificationMessageWithEncryption(
     await publishOverPubsub(pubsubSigner.address, { ...toSignChallengeVerification, signature });
 }
 
+// For fixtures, which are published through the test server's Kubo whatever hosts the communities under test
+function mockPKCOnTestServerKubo() {
+    return mockPKCNoDataPathWithOnlyKuboClient({ pkcOptions: { kuboRpcClientsOptions: ["http://localhost:15001/api/v0"] } });
+}
+
 export async function addStringToIpfs(content: string): Promise<string> {
-    const pkc = await mockPKCNoDataPathWithOnlyKuboClient();
+    const pkc = await mockPKCOnTestServerKubo();
     const ipfsClient = pkc._clientsManager.getDefaultKuboRpcClient();
     const cid = (
         await retryKuboIpfsAdd({ content, ipfsClient: ipfsClient._client, log: Logger({ namespace: "pkc-js:test-util:addStringToIpfs" }) })
@@ -1754,7 +1761,8 @@ export async function publishOverPubsub(pubsubTopic: string, jsonToPublish: Pubs
 
 export async function mockPKCWithHeliaConfig(opts?: MockPKCOptions) {
     const key = "Helia config default for testing(remote)" + String(opts?.forceMockPubsub ? "" : Math.random());
-    const forceMockPubsub = typeof opts?.forceMockPubsub === "boolean" ? opts.forceMockPubsub : true;
+    // Under PKC_TEST_COMMUNITY_HOST=helia a community is reached over real gossipsub, and found in this process's router
+    const forceMockPubsub = typeof opts?.forceMockPubsub === "boolean" ? opts.forceMockPubsub : !isHeliaHostTestMode();
     const heliaPKC = await mockPKCV2({
         forceMockPubsub,
         ...opts,
@@ -1763,7 +1771,8 @@ export async function mockPKCWithHeliaConfig(opts?: MockPKCOptions) {
             pubsubKuboRpcClientsOptions: [],
             kuboRpcClientsOptions: [],
             pkcRpcClientsOptions: undefined,
-            httpRoutersOptions: ["http://localhost:20001"], // this http router transmits the addresses of kubo node of test-server.js
+            // The router on 20001 transmits the addresses of the Kubo nodes of test-server.js
+            httpRoutersOptions: [...(isHeliaHostTestMode() ? [await heliaHostTestRouterUrl()] : []), "http://localhost:20001"],
             dataPath: undefined,
             ...opts?.pkcOptions
         }
@@ -1816,8 +1825,12 @@ const testConfigCodeToPKCInstanceWithHumanName: Record<PKCTestConfigCode, PKCCon
                 pkcOptions: {
                     ...args?.pkcOptions,
                     pkcRpcClientsOptions: undefined,
-                    kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
-                    pubsubKuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+                    ...(isHeliaHostTestMode()
+                        ? {}
+                        : {
+                              kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+                              pubsubKuboRpcClientsOptions: ["http://localhost:15001/api/v0"]
+                          }),
                     ipfsGatewayUrls: undefined
                 }
             }),
@@ -1915,7 +1928,7 @@ export function getAvailablePKCConfigsToTestAgainst(opts?: {
 }
 
 export async function createNewIpns() {
-    const pkc = await mockPKCNoDataPathWithOnlyKuboClient({});
+    const pkc = await mockPKCOnTestServerKubo();
     const ipfsClient = pkc._clientsManager.getDefaultKuboRpcClient();
     const signer = await pkc.createSigner();
     signer.ipfsKey = new Uint8Array(await getIpfsKeyFromPrivateKey(signer.privateKey));
