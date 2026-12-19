@@ -9,12 +9,12 @@ import {
     publishStaticCommunityWithPostInPages,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { createAnchorIpnsRecord } from "../../../dist/node/signer/index.js";
 import { findUpdatingCommunity } from "../../../dist/node/pkc/tracked-instance-registry-util.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { KuboRpcClient } from "../../../dist/node/types.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // Issue #602. Kubo's IPNS-over-pubsub (namesys) subscribes to a name's record topic when the name is
 // published or resolved through it, and keeps the subscription until `name pubsub cancel` or a daemon
@@ -24,7 +24,8 @@ import type { KuboRpcClient } from "../../../dist/node/types.js";
 //
 // Skipped under RPC: the tests read the subscriptions of the kubo node the community's own PKC instance
 // talks to, and under RPC the community lives in the RPC server, which uses a kubo node of its own.
-describeSkipIfRpc("kubo IPNS pubsub subscriptions are released (issue #602)", () => {
+// Not on a Helia host: The subscriptions Kubo's namesys keeps per IPNS name
+describeOnKuboHostOnly("kubo IPNS pubsub subscriptions are released (issue #602)", () => {
     let pkc: PKCType;
     let kubo: KuboRpcClient["_client"];
 

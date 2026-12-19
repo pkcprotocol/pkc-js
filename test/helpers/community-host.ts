@@ -1,4 +1,5 @@
 import { CID } from "multiformats/cid";
+import { Key } from "interface-datastore";
 import { unixfs } from "@helia/unixfs";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 import type { PKC } from "../../dist/node/pkc/pkc.js";
@@ -17,6 +18,9 @@ function heliaHostOf(pkc: PKC) {
     const client: Libp2pJsClient | undefined = Object.values(pkc.clients.libp2pJsClients)[0];
     return client?._host;
 }
+
+// Where a Helia host keeps the cids of a community's postUpdates buckets (helia-backend.ts)
+const treeKeyOf = (address: string) => new Key("/pkc/post-updates-tree/" + address);
 
 const kuboOf = (pkc: PKC) => Object.values(pkc.clients.kuboRpcClients)[0]._client;
 
@@ -46,8 +50,7 @@ export async function hostedPostUpdateSize({ community, path }: { community: Loc
         }
     }
     const [address, , bucket, ...pathInBucket] = path.split("/").filter(Boolean);
-    const { Key } = await import("interface-datastore");
-    const key = new Key("/pkc/post-updates-tree/" + address);
+    const key = treeKeyOf(address);
     if (!heliaHost.storage.datastore.has(key)) return undefined;
     const tree = JSON.parse(new TextDecoder().decode(heliaHost.storage.datastore.get(key))) as { buckets: Record<string, string> };
     if (!tree.buckets[bucket]) return undefined;
@@ -61,4 +64,31 @@ export async function hostedPostUpdateSize({ community, path }: { community: Loc
         throw e;
     }
     return size;
+}
+
+// The pubsub topics the host is subscribed to
+export async function subscribedTopicsOfHost(pkc: PKC): Promise<string[]> {
+    if (heliaHostOf(pkc)) return Object.values(pkc.clients.libp2pJsClients)[0]._helia.libp2p.services.pubsub.getTopics();
+    return Object.values(pkc.clients.pubsubKuboRpcClients)[0]._client.pubsub.ls();
+}
+
+// Whether the host has a postUpdates tree under this address, whatever is in it
+export async function hostHasTreeOf({ pkc, address }: { pkc: PKC; address: string }): Promise<boolean> {
+    const heliaHost = heliaHostOf(pkc);
+    if (heliaHost) return heliaHost.storage.datastore.has(treeKeyOf(address));
+    try {
+        await kuboOf(pkc).files.stat("/" + address);
+        return true;
+    } catch (e) {
+        if ((e as Error).message === "file does not exist") return false;
+        throw e;
+    }
+}
+
+// For a test's cleanup of a tree that no community owns any more
+export async function removeTreeFromHostIfAny({ pkc, address }: { pkc: PKC; address: string }): Promise<void> {
+    if (!(await hostHasTreeOf({ pkc, address }))) return;
+    const heliaHost = heliaHostOf(pkc);
+    if (heliaHost) heliaHost.storage.datastore.delete(treeKeyOf(address));
+    else await kuboOf(pkc).files.rm("/" + address, { recursive: true });
 }

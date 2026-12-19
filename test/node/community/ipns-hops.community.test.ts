@@ -9,6 +9,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // `community.ipnsHops` records the IPNS delegation chain traversed to RESOLVE a community
 // (ipnsHops[0] = anchor, ipnsHops.at(-1) = terminal). See docs/protocol/delegated-ipns.md.
@@ -88,7 +89,8 @@ describe("community.ipnsHops across community kinds", async () => {
     // server and never resolves a chain, so ipnsHops is undefined. Uses a self-contained RPC server
     // and is skipped when the whole suite already runs under the RPC config (USE_RPC), mirroring
     // create.community.test.ts, to avoid clashing with the suite-wide RPC setup.
-    itSkipIfRpc("a local community over RPC (RpcLocalCommunity) has no ipnsHops", async () => {
+    // Not on a Helia host: the RPC server of this test is created with the PKC's Kubo options
+    itOnKuboHostOnly("a local community over RPC (RpcLocalCommunity) has no ipnsHops", async () => {
         const dataPath = temporaryDirectory();
         const rpcServerPort = 19181;
         const options: CreatePKCWsServerOptions = {

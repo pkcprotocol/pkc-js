@@ -9,11 +9,12 @@ import {
     publishCommentToModQueue
 } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
-import { beforeAll, afterAll, it, expect } from "vitest";
+import { beforeAll, afterAll, it, expect, vi } from "vitest";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
 import type { SignerWithPublicKeyAddress } from "../../../dist/node/signer/index.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 // Regression tests for issues #226 (votes), #334 (author comment edits) and #335 (comments sent to
 // the mod queue): the community publish loop sleeps for `publishInterval` between syncs and only
@@ -127,22 +128,21 @@ describeSkipIfRpc("Publications wake the community publish loop (issues #226, #3
         const post = await publishPostWithPublishedCommentUpdate();
         expect(post.upvoteCount).to.equal(0);
 
-        const namesysApi = community._clientsManager.getDefaultKuboRpcClient()._client.name;
-        const originalPublish = namesysApi.publish.bind(namesysApi);
+        const backend = getCommunityIpfsBackend(community);
+        const originalPublish = backend.publishIpnsRecord.bind(backend);
         let cycleHeld = false;
         let voteStoredDuringHeldCycle: Promise<unknown> | undefined;
-        const holdOneCycleWhileVoteLands = async (...args: Parameters<typeof originalPublish>): ReturnType<typeof originalPublish> => {
-            if (!cycleHeld) {
+        const heldPublish = vi.spyOn(backend, "publishIpnsRecord").mockImplementation(async (args) => {
+            // only this cycle is held
+            if (args.community === community && !cycleHeld) {
                 cycleHeld = true;
-                namesysApi.publish = originalPublish; // only this cycle is held
-                // The record under args[0] was built before this vote exists. The vote's
+                // The record under args.path was built before this vote exists. The vote's
                 // challengeverification arrives while the cycle is still in flight.
                 voteStoredDuringHeldCycle = publishVote({ commentCid: post.cid, communityAddress: community.address, vote: 1, pkc });
                 await voteStoredDuringHeldCycle;
             }
-            return originalPublish(...args);
-        };
-        namesysApi.publish = holdOneCycleWhileVoteLands as typeof namesysApi.publish;
+            return originalPublish(args);
+        });
 
         try {
             // Start a cycle through the wake-up path that already worked before this fix
@@ -165,7 +165,7 @@ describeSkipIfRpc("Publications wake the community publish loop (issues #226, #3
             expect(post.pinned, "the held cycle's record should have been published too").to.be.true;
             expect(elapsedMs, `vote stored mid-cycle took ${elapsedMs}ms to propagate`).toBeLessThan(MAX_PROPAGATION_MS);
         } finally {
-            namesysApi.publish = originalPublish;
+            heldPublish.mockRestore();
             await post.stop();
         }
     });

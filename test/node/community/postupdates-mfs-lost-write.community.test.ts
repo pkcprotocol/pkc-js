@@ -1,6 +1,5 @@
 import { mockPKC, publishRandomPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { timestamp } from "../../../dist/node/util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { beforeAll, beforeEach, afterAll, afterEach, it, expect, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import {
@@ -11,6 +10,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // Issues #551 and #456: Kubo loses an MFS write that is still open when a directory above the file is
 // flushed (ipfs/kubo#11494, tracked in #556). Directory.Flush() in boxo empties the directory's cache of
@@ -26,7 +26,8 @@ import type { Comment } from "../../../dist/node/publications/comment/comment.js
 //
 // RPC skipped: the tests call the low-level postUpdates sync on a LocalCommunity and reach into its kubo
 // client, neither of which exists on the RPC community wrapper.
-describeSkipIfRpc("postUpdates sync vs MFS changes that Kubo reports as done and does not hold", () => {
+// Not on a Helia host: MFS writes that Kubo loses. A Helia host has no MFS: its tree is a row in its database
+describeOnKuboHostOnly("postUpdates sync vs MFS changes that Kubo reports as done and does not hold", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let post: Comment;

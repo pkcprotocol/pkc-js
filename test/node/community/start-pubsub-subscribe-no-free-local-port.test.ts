@@ -1,9 +1,9 @@
 import { afterEach, it, expect, vi } from "vitest";
 import { mockPKC, createSubWithNoChallenge } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 type ErrorWithCode = Error & { code?: string; errno?: number; syscall?: string; address?: string; port?: number };
 
@@ -41,7 +41,8 @@ const failEverySubscribeToTopic = (pkc: PKC, topic: string, makeError: () => Err
 
 // LocalCommunity.start() runs inside the RPC server process under RPC, so its pubsub client cannot be stubbed from the
 // test process. The subscribe path is the same code either way, so the direct config covers it.
-describeSkipIfRpc("LocalCommunity.start() when the node has no free local TCP port for a pubsub subscription (#670)", () => {
+// Not on a Helia host: Connect errors to a Kubo daemon
+describeOnKuboHostOnly("LocalCommunity.start() when the node has no free local TCP port for a pubsub subscription (#670)", () => {
     let pkc: PKC | undefined;
     let community: LocalCommunity | undefined;
 

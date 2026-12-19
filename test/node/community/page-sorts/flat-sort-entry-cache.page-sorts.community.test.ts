@@ -1,8 +1,8 @@
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, expect, vi } from "vitest";
 import { createCommunityWithDefaultDb, getPageGenerator, regenerateAllCommentUpdates, seedComments } from "./page-sorts-test-util.js";
 
 import type { PageIpfs } from "../../../../dist/node/pages/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 // A post's nested and flat reply sorts are generated in one pass and share one serialized-entry cache (issue #351).
 // A reply under the post is loaded once per shape: with its reply tree for the nested sorts, without `replies` for the
@@ -31,7 +31,8 @@ async function pagesAddedForSort(addSpy: AddSpy, pageCids: string[] | undefined)
     return pages;
 }
 
-describeSkipIfRpc("flat reply sorts share the serialized-entry cache with nested sorts (issue #351)", () => {
+// Not on a Helia host: Reads the generated pages from a stubbed Kubo client. What is generated does not depend on the host
+describeOnKuboHostOnly("flat reply sorts share the serialized-entry cache with nested sorts (issue #351)", () => {
     it("a flat page entry never carries the nested sorts' replies, and is sized without them", async () => {
         const context = await createCommunityWithDefaultDb();
         try {

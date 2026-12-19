@@ -27,6 +27,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { CreateNewLocalCommunityUserOptions } from "../../../dist/node/community/types.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 describe(`pkc.createCommunity (local)`, async () => {
     let pkc: PKCType;
@@ -238,7 +239,8 @@ describe(`pkc.createCommunity (local)`, async () => {
     });
 
     // Skipped under RPC: an RPC client holds no name resolvers, so it can not test the spelling of a name (issue #673)
-    itSkipIfRpc(`Fail to create a community with ENS address has a capital letter`, async () => {
+    // Not on a Helia host: the RPC server of this test is created with the PKC's Kubo options
+    itOnKuboHostOnly(`Fail to create a community with ENS address has a capital letter`, async () => {
         try {
             await pkc.createCommunity({ address: "testBso.bso" });
             expect.fail("Should have thrown");
