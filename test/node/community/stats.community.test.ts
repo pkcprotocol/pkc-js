@@ -579,6 +579,25 @@ describe(`community.statsCid`, function () {
             expect(queryStats().allPostCount).to.equal(1);
         });
 
+        it.each(["removed", "pending"] as const)("does not parse irrelevant malformed edits on %s comments", (state) => {
+            insertPost();
+            const before = queryStats();
+            const ignored = insertPost({ overrides: { pendingApproval: state === "pending" } });
+            insertCommentUpdate(ignored, { removed: state === "removed" });
+            if (state === "removed") insertVote(ignored);
+            dbHandler!._db.prepare("UPDATE commentUpdates SET edit = '{bad json' WHERE cid = ?").run(ignored.cid);
+            expect(queryStats()).toEqual(before);
+        });
+
+        it("still checks deletion for votes on pending comments", () => {
+            const pending = insertPost({ overrides: { pendingApproval: true } });
+            insertCommentUpdate(pending, { edit: createMockEdit(pending, communityAddress, false) });
+            insertVote(pending);
+            expect(queryStats()).toMatchObject({ allPostCount: 0, allActiveUserCount: 1 });
+            insertCommentUpdate(pending, { edit: createMockEdit(pending, communityAddress, true) });
+            expect(queryStats()).toMatchObject({ allPostCount: 0, allActiveUserCount: 0 });
+        });
+
         it(`ignores removed comments`, () => {
             const post = insertPost({ authorSignerAddress: "active-post-author" });
             const statsBefore = queryStats();

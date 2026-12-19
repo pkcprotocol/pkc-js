@@ -2816,12 +2816,19 @@ export class DbHandler {
         const { clause: votesAddrClause, params: votesAddrParams } = this._communityIdentityClauseNamed("comments_for_votes", "statsVotes");
         // The hidden set is normally tiny. Scan only removed or edited updates instead of probing
         // every comment's update twice. cid is NOT NULL, and a comment with no update stays visible.
-        // The CASE keeps SQLite from parsing an unrelated community's edit before checking identity.
+        // A removed comment is hidden regardless of its edit. Pending comments cannot contribute
+        // directly, but votes on them still count unless the edit deletes the comment. As in the
+        // original joins, only parse edits that could affect this community's counts.
+        const pendingCommentsClause = this._pendingApprovalClause("comments");
         const hidden = `SELECT cu.cid FROM ${TABLES.COMMENT_UPDATES} cu
             CROSS JOIN ${TABLES.COMMENTS} comments ON comments.cid = cu.cid
             WHERE (cu.removed IS TRUE OR cu.edit IS NOT NULL)
-              AND CASE WHEN ${commentAddrClause} THEN cu.removed IS TRUE OR json_extract(cu.edit, '$.deleted') = 1 END`;
-        const pendingCommentsClause = this._pendingApprovalClause("comments");
+              AND CASE
+                  WHEN cu.removed IS TRUE THEN 1
+                  WHEN ${commentAddrClause} AND (${pendingCommentsClause}
+                      OR EXISTS (SELECT 1 FROM ${TABLES.VOTES} v WHERE v.commentCid = cu.cid))
+                  THEN json_extract(cu.edit, '$.deleted') = 1
+              END`;
         type PostAndReplyCounts = Pick<
             CommunityStats,
             | "hourPostCount"
