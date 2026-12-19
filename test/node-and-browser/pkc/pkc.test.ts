@@ -27,7 +27,7 @@ describe("PKC options", async () => {
         const defaultPKC = await PKC({ httpRoutersOptions: [] });
         expect(Object.keys(defaultPKC.clients.ipfsGateways).sort()).to.deep.equal(defaultIpfsGatewayUrls.sort());
         expect(Object.keys(defaultPKC.clients.pubsubKuboRpcClients).sort()).to.deep.equal(
-            ["https://pubsubprovider.xyz/api/v0", "https://plebpubsub.xyz/api/v0"].sort()
+            ["https://pubsubprovider.xyz/api/v0", "https://pubsub.routing.lol/api/v0"].sort()
         );
         expect((defaultPKC.pubsubKuboRpcClientsOptions[0] as { headers?: { authorization?: string } })?.headers?.authorization).to.be
             .undefined;
@@ -132,7 +132,7 @@ describe("PKC options", async () => {
 
     it(`PKC({pubsubKuboRpcClientsOptions: undefined}) sets PKC instance to use default pubsub providers`, async () => {
         const pkc = await PKC({ httpRoutersOptions: [] });
-        const defaultPubsubKuboRpcClientsOptions = ["https://pubsubprovider.xyz/api/v0", "https://plebpubsub.xyz/api/v0"];
+        const defaultPubsubKuboRpcClientsOptions = ["https://pubsubprovider.xyz/api/v0", "https://pubsub.routing.lol/api/v0"];
         expect(Object.keys(pkc.clients.pubsubKuboRpcClients).sort()).to.deep.equal(defaultPubsubKuboRpcClientsOptions.sort());
         JSON.stringify(pkc); // Will throw an error if circular json
         await pkc.destroy();
