@@ -178,7 +178,7 @@ describeSkipIfRpc("A comment sent to the mod queue wakes the community publish l
     beforeAll(async () => {
         pkc = await mockPKC({ publishInterval: PUBLISH_INTERVAL_MS, updateInterval: 500 });
         community = (await pkc.createCommunity()) as LocalCommunity;
-        await community.edit({ settings: { challenges: [createPendingApprovalChallenge()] } });
+        await community.edit({ settings: { challenges: [createPendingApprovalChallenge()], modQueue: { visibility: "public" } } });
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
     });

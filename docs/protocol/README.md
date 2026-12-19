@@ -17,6 +17,7 @@ Concise protocol reference for AI agents and contributors. Each doc covers one d
 | [author-communities.md](author-communities.md) | Profiles as a community configuration: identity-key address, owner-only posting via challenge excludes, crosspost feed |
 | [author-wallet-proofs.md](author-wallet-proofs.md) | `author.wallets` proofs (BSIP-22, issue #566): valid / invalid / unknown, where pkc-js verifies, and where clients and challenges copy a verifier from |
 | [challenge-flow.md](challenge-flow.md) | 4-message encrypted challenge exchange |
+| [community-queries.md](community-queries.md) | `communityQuery`: reading private community data through the challenge exchange, the answer encrypted to the signer, and the private mod queue (`settings.modQueue.visibility`, `settings.queries.modQueue.roles`, `queries.modQueue.stateId`, encrypted pages, pin leases) |
 | [challenge-settings.md](challenge-settings.md) | Private (`settings.challenges`) vs public (`challenges`) boundary, sensitive options |
 | [challenge-authoring.md](challenge-authoring.md) | For challenge package authors: core `optionInputs` validation, the `validateChallengeSettings` hook, publication obligations |
 | [data-permanence.md](data-permanence.md) | What is permanent (IPFS CIDs) vs ephemeral (regenerated) |

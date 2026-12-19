@@ -12,6 +12,7 @@ import type { VoteChallengeRequestToEncryptType } from "../../publications/vote/
 import type { CommentEditChallengeRequestToEncryptType } from "../../publications/comment-edit/types.js";
 import type { CommentModerationChallengeRequestToEncrypt } from "../../publications/comment-moderation/types.js";
 import type { CommunityEditChallengeRequestToEncryptType } from "../../publications/community-edit/types.js";
+import type { CommunityQueryChallengeRequestToEncryptType } from "../../publications/community-query/types.js";
 import type { PKCWsServerSettingsSerialized } from "../../rpc/src/types.js";
 import { parseSetNewSettingsPKCWsServerSchemaWithPKCErrorIfItFails } from "../../schema/schema-util.js";
 import { ZodError } from "zod";
@@ -924,6 +925,13 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
 
     async publishCommunityEdit(communityEdit: CommunityEditChallengeRequestToEncryptType): Promise<RpcSubscriptionIdResult> {
         const res = await this._subscribe("publishCommunityEdit", [communityEdit], "fail");
+        return res;
+    }
+
+    // The server runs the exchange for a query this client signed. It cannot read the answer, which the community
+    // encrypts to the signer of the query, and forwards it as it got it (issue #717)
+    async publishCommunityQuery(communityQuery: CommunityQueryChallengeRequestToEncryptType): Promise<RpcSubscriptionIdResult> {
+        const res = await this._subscribe("publishCommunityQuery", [communityQuery], "fail");
         return res;
     }
 

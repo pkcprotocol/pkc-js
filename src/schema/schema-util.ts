@@ -1,3 +1,16 @@
+import type {
+    CreateCommunityQueryPublicationOptions,
+    CommunityQueryChallengeRequestToEncryptType,
+    CommunityQueryPubsubMessagePublication
+} from "../publications/community-query/types.js";
+import {
+    CreateCommunityQueryPublicationOptionsWithRefinementSchema,
+    CommunityQueryPublicationChallengeRequestToEncryptSchema,
+    CommunityQueryPubsubMessagePublicationSchema,
+    ModQueueQueryResultSchema
+} from "../publications/community-query/schema.js";
+import { DecryptedCommunityQueryChallengeVerificationSchema } from "../pubsub-messages/schema.js";
+import type { DecryptedCommunityQueryChallengeVerification } from "../pubsub-messages/types.js";
 import { ModQueuePageIpfsSchema, PageIpfsSchema } from "../pages/schema.js";
 import type { PageIpfs } from "../pages/types.js";
 import { CommunityListIpfsLooseSchema, CommunityListIpfsSchema } from "../community-list/schema.js";
@@ -293,6 +306,60 @@ export function parseCommunityEditPubsubMessagePublicationSchemaWithPKCErrorIfIt
             type: "CommunityEditPubsubMessagePublication"
         });
     else return args;
+}
+
+export function parseCommunityQueryPubsubMessagePublicationSchemaWithPKCErrorIfItFails(args: CommunityQueryPubsubMessagePublication) {
+    const parseRes = CommunityQueryPubsubMessagePublicationSchema.safeParse(args);
+    if (!parseRes.success)
+        throw new PKCError("ERR_INVALID_CREATE_COMMUNITY_QUERY_ARGS_SCHEMA", {
+            zodError: parseRes.error,
+            args,
+            type: "CommunityQueryPubsubMessagePublication"
+        });
+    else return args;
+}
+
+export function parseCreateCommunityQueryPublicationOptionsSchemaWithPKCErrorIfItFails(args: CreateCommunityQueryPublicationOptions) {
+    const parseRes = CreateCommunityQueryPublicationOptionsWithRefinementSchema.safeParse(args);
+    if (!parseRes.success)
+        throw new PKCError("ERR_INVALID_CREATE_COMMUNITY_QUERY_ARGS_SCHEMA", {
+            zodError: parseRes.error,
+            args,
+            type: "CreateCommunityQueryPublicationOptions"
+        });
+    else return args;
+}
+
+export function parseCommunityQueryChallengeRequestToEncryptSchemaWithPKCErrorIfItFails(
+    toEncrypt: z.infer<typeof CommunityQueryPublicationChallengeRequestToEncryptSchema>
+): CommunityQueryChallengeRequestToEncryptType {
+    const parseRes = CommunityQueryPublicationChallengeRequestToEncryptSchema.loose().safeParse(toEncrypt);
+    if (!parseRes.success)
+        throw new PKCError("ERR_COMMUNITY_QUERY_INVALID_PUBLICATION_SCHEMA", {
+            zodError: parseRes.error,
+            toEncrypt
+        });
+    else return toEncrypt;
+}
+
+// `encrypted` of the verification of a communityQuery, once decrypted with the pubsub key of the exchange
+export function parseDecryptedCommunityQueryChallengeVerification(
+    decryptedChallengeVerificationJson: z.infer<typeof DecryptedCommunityQueryChallengeVerificationSchema>
+): DecryptedCommunityQueryChallengeVerification {
+    const parseRes = DecryptedCommunityQueryChallengeVerificationSchema.loose().safeParse(decryptedChallengeVerificationJson);
+    if (!parseRes.success)
+        throw new PKCError("ERR_INVALID_CHALLENGE_VERIFICATION_DECRYPTED_SCHEMA", {
+            zodError: parseRes.error,
+            decryptedChallengeVerificationJson
+        });
+    else return decryptedChallengeVerificationJson;
+}
+
+// `queryResult`, once decrypted with the signer of the query. `modQueue` is the only query a community answers
+export function parseCommunityQueryResultWithPKCErrorIfItFails(queryResult: z.infer<typeof ModQueueQueryResultSchema>) {
+    const parseRes = ModQueueQueryResultSchema.safeParse(queryResult);
+    if (!parseRes.success) throw new PKCError("ERR_INVALID_COMMUNITY_QUERY_RESULT_SCHEMA", { zodError: parseRes.error, queryResult });
+    else return queryResult;
 }
 
 export function parseCreateCommunityEditPublicationOptionsSchemaWithPKCErrorIfItFails(args: CreateCommunityEditPublicationOptions) {

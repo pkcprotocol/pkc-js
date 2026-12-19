@@ -16,6 +16,7 @@ import type {
 } from "../../../community/types.js";
 import { LRUCache } from "../../../lru-cache.js";
 import { PageGenerator } from "./page-generator.js";
+import type { PrivateModQueue } from "./local-community/private-mod-queue.js";
 import { DbHandler } from "./db-handler.js";
 import { calculateIpfsCid as calculateIpfsHash } from "../../../ipfs-cid.js";
 import {
@@ -200,6 +201,8 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     _combinedHashOfPendingCommentsCids: string = sha256("");
 
     _pageGenerator!: PageGenerator;
+    // The mod queue while settings.modQueue.visibility keeps it private (issue #717). Holds the key of its pages in memory
+    _privateModQueue!: PrivateModQueue;
     // settings.pages resolved against the loaded sort files (issue #73); set at start and on every settings edit.
     // Initialized (not just declared) so hideClassPrivateProps sees it and keeps it out of JSON.
     _pageSorts: ResolvedPageSorts | undefined = undefined;
@@ -274,6 +277,8 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
 
         //@ts-expect-error
         this._pageGenerator = undefined;
+        //@ts-expect-error
+        this._privateModQueue = undefined;
         //@ts-expect-error
         this._challengeAnswerPromises = undefined;
         //@ts-expect-error
