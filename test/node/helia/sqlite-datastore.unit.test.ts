@@ -26,4 +26,32 @@ describe("SqliteDatastore", () => {
         expect(pairs.sort()).toEqual([...under].sort());
         datastore.close();
     });
+
+    // libp2p's peer store reads every peer with a pause between two of them. better-sqlite3 refuses any write, and
+    // close(), on a connection with a statement still open, so a community's write in such a pause failed
+    it("a write, or a close, while a query is halfway through works, and the query still returns every key", async () => {
+        const datastore = new SqliteDatastore(path.join(dir, "datastore.sqlite"));
+        // More than two of the pages a query reads at a time
+        const stored = Array.from({ length: 600 }, (_, i) => `/peers/${String(i).padStart(4, "0")}`);
+        datastore.putAll(stored.map((key) => ({ key: new Key(key), value: new Uint8Array([1]) })));
+        const keys: string[] = [];
+        for await (const { key } of datastore.query({ prefix: "/peers/" })) {
+            keys.push(key.toString());
+            datastore.put(new Key("/other"), new Uint8Array([keys.length % 256]));
+        }
+        expect(keys).toEqual(stored);
+
+        const allKeys: string[] = [];
+        for await (const key of datastore.queryKeys({})) {
+            allKeys.push(key.toString());
+            datastore.put(new Key("/other"), new Uint8Array([1]));
+        }
+        expect(allKeys).toEqual(["/other", ...stored]);
+
+        for await (const _ of datastore.query({ prefix: "/peers/" })) {
+            datastore.close();
+            break;
+        }
+        expect(datastore.db.open).toBe(false);
+    });
 });

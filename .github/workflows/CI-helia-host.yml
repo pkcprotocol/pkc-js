@@ -81,4 +81,5 @@ jobs:
                   path: |
                       ${{ runner.temp }}/per-test-logs
                       test_server.log
+                      test_node.stdout.log
                   if-no-files-found: ignore
