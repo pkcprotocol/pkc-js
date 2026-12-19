@@ -435,6 +435,8 @@ async function connectToPubsubPeersUntilSubscriber({
     };
     try {
         for await (const peer of helia.libp2p.contentRouting.findProviders(contentCid, { ...options, signal: findProvidersSignal })) {
+            // Our own provider record (a host announces its topics): there is no dialing ourselves
+            if ((peer as PeerInfo).id.equals(helia.libp2p.peerId)) continue;
             peersWithContent.push(peer as PeerInfo);
             // Issue #475: providers reachable only on private/loopback addrs are dialed after the
             // provider stream ends, so they never queue ahead of public ones.
@@ -1088,6 +1090,31 @@ export async function cacheIpnsRecordInPubsubLocalStore({
         if (ipnsSelector(routingKey, [currentRecord, marshalledRecord]) === 0) return;
     }
     await localStore.put(routingKey, marshalledRecord);
+}
+
+// The newest valid record this node holds for a name it serves for someone else (an anchor, issue #708): the one it was
+// given, or a newer one that gossip or a fetch has brought since. Undefined when it holds none that is still valid.
+export async function newestHeldForeignIpnsRecord({
+    localStore,
+    routingKey,
+    foreignRecord
+}: {
+    localStore: IpnsPubsubLocalStore;
+    routingKey: Uint8Array;
+    foreignRecord: Uint8Array | undefined;
+}): Promise<Uint8Array | undefined> {
+    const held = [foreignRecord, (await localStore.has(routingKey)) ? (await localStore.get(routingKey)).record : undefined];
+    const valid: Uint8Array[] = [];
+    for (const record of held) {
+        if (!record) continue;
+        try {
+            await ipnsValidator(routingKey, record);
+            valid.push(record);
+        } catch {
+            // expired
+        }
+    }
+    return valid.length === 0 ? undefined : valid[ipnsSelector(routingKey, valid)];
 }
 
 // When a cached record carries no ttl field, fall back to pkc's own publish cadence: communities

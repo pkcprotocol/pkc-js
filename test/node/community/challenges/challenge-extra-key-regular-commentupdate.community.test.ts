@@ -7,7 +7,7 @@
 
 import {
     mockPKC,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishRandomPost,
     publishRandomReply,
     resolveWhenConditionIsTrue
@@ -49,7 +49,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate extra key on a regular comme
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        remotePKC = await mockGatewayPKC();
+        remotePKC = await mockReaderOnAnotherNode();
         pkc.settings = { challenges: { "extra-key-challenge": createExtraKeyChallengeFactory() } };
 
         community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;

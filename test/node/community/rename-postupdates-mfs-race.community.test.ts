@@ -6,7 +6,6 @@ import {
     resolveWhenConditionIsTrue,
     mockPKCV2
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import { v4 as uuidV4 } from "uuid";
 import fs from "node:fs";
@@ -15,6 +14,9 @@ import path from "node:path";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
+import { describeOnKuboHostOnly, hostHasTreeOf, hostedPostUpdateSize, removeTreeFromHostIfAny } from "../../helpers/community-host.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 // Issue #469. Renaming a started community (edit({ address }) or edit({ name })) used to stop it, rename the DB, start it
 // again, and only then move its postUpdates MFS directory from /<old address> to /<new address>. start() reloaded the old
@@ -32,189 +34,194 @@ import type { LocalCommunity } from "../../../dist/node/runtime/node/community/l
 const heldCalls = ["flush", "write"] as const;
 for (const editKey of ["address", "name"] as const)
     for (const heldCall of heldCalls) {
-        describeSkipIfRpc(`edit({ ${editKey} }) on a started community, restarted cycle's ${heldCall} held until the move`, async () => {
-            let pkc: PKCType;
-            let community: LocalCommunity;
-            let publicKey: string;
-            let domainAddress: string;
-            let postCids: string[];
-            const errors: Error[] = [];
+        // Not on a Helia host: The calls held here are MFS calls on the old and the new directory, which a Helia host does not make
+        describeOnKuboHostOnly(
+            `edit({ ${editKey} }) on a started community, restarted cycle's ${heldCall} held until the move`,
+            async () => {
+                let pkc: PKCType;
+                let community: LocalCommunity;
+                let publicKey: string;
+                let domainAddress: string;
+                let postCids: string[];
+                const errors: Error[] = [];
 
-            const listMfs = async (path: string): Promise<string[] | undefined> => {
-                const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-                const names: string[] = [];
-                try {
-                    for await (const entry of kuboClient.files.ls(path)) names.push(entry.name);
-                } catch (e) {
-                    if ((e as Error).message === "file does not exist") return undefined;
-                    throw e;
-                }
-                return names;
-            };
-
-            const postCidsInPostUpdates = async (address: string): Promise<string[]> => {
-                const cids: string[] = [];
-                for (const bucket of (await listMfs(`/${address}/postUpdates`)) ?? [])
-                    cids.push(...((await listMfs(`/${address}/postUpdates/${bucket}`)) ?? []));
-                return cids;
-            };
-
-            const readMfsFile = async (path: string): Promise<string> => {
-                const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-                const chunks: Uint8Array[] = [];
-                for await (const chunk of kuboClient.files.read(path)) chunks.push(chunk);
-                return Buffer.concat(chunks).toString("utf8");
-            };
-
-            const waitForNewRecord = async () => {
-                const updateCidBefore = community.updateCid;
-                await resolveWhenConditionIsTrue({
-                    toUpdate: community,
-                    predicate: async () => errors.length > 0 || community.updateCid !== updateCidBefore
-                });
-            };
-
-            beforeAll(async () => {
-                const resolverRecords = new Map<string, string | undefined>();
-                pkc = await mockPKCV2({
-                    stubStorage: false,
-                    mockResolve: false,
-                    pkcOptions: { nameResolvers: [createMockNameResolver({ includeDefaultRecords: true, records: resolverRecords })] }
-                });
-                community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity;
-                publicKey = community.signer.address;
-                domainAddress = `test-rename-postupdates-${uuidV4()}.bso`;
-                resolverRecords.set(domainAddress, publicKey);
-                community.on("error", (e) => errors.push(e));
-
-                await community.start();
-                await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
-
-                postCids = [];
-                for (let i = 0; i < 3; i++) postCids.push((await publishRandomPost({ communityAddress: publicKey, pkc })).cid!);
-                await resolveWhenConditionIsTrue({
-                    toUpdate: community,
-                    predicate: async () => {
-                        const cids = await postCidsInPostUpdates(publicKey);
-                        return postCids.every((cid) => cids.includes(cid));
-                    }
-                });
-
-                // The restarted cycle gets post updates to write by flagging the posts as the rename restarts the community.
-                // Wait for a new second first: a CommentUpdate signed in the same second as the stored one is byte-identical,
-                // so a stale file could not be told apart from the latest one.
-                const latestStoredUpdatedAt = Math.max(
-                    ...postCids.map((cid) => community._dbHandler.queryStoredCommentUpdate({ cid })!.updatedAt)
-                );
-                while (Math.floor(Date.now() / 1000) <= latestStoredUpdatedAt) await new Promise((resolve) => setTimeout(resolve, 100));
-
-                const kuboFiles = community._clientsManager.getDefaultKuboRpcClient()._client.files;
-                const originalFlush = kuboFiles.flush;
-                const originalWrite = kuboFiles.write;
-                const originalMv = kuboFiles.mv;
-                // The rename starts the community again from inside its own edit, through the form of start() that does
-                // not take a turn in the operation queue (issue #654): start() would wait there for this very edit
-                const originalStart = community._startWithinOperation;
-                let restarted = false;
-                let resolveHeldCallReached!: () => void;
-                const heldCallReached = new Promise<void>((resolve) => (resolveHeldCallReached = resolve));
-                let resolveMvDone!: () => void;
-                const mvDone = new Promise<void>((resolve) => (resolveMvDone = resolve));
-                const holdUntilMoved = async () => {
-                    resolveHeldCallReached();
-                    await mvDone;
-                };
-                community._startWithinOperation = async () => {
-                    restarted = true;
-                    community._dbHandler.forceUpdateOnAllCommentsWithCid(postCids);
-                    return originalStart.call(community);
-                };
-                if (heldCall === "flush")
-                    kuboFiles.flush = (async (...args: Parameters<typeof originalFlush>) => {
-                        if (restarted && args[0] === `/${publicKey}`) await holdUntilMoved();
-                        return originalFlush.apply(kuboFiles, args);
-                    }) as typeof originalFlush;
-                else
-                    kuboFiles.write = (async (...args: Parameters<typeof originalWrite>) => {
-                        if (restarted && String(args[0]).startsWith(`/${publicKey}/postUpdates/`)) await holdUntilMoved();
-                        return originalWrite.apply(kuboFiles, args);
-                    }) as typeof originalWrite;
-                kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
-                    if (args[0] !== `/${publicKey}`) return originalMv.apply(kuboFiles, args);
-                    // a move before the restart has no cycle to race with
-                    if (restarted) await Promise.race([heldCallReached, new Promise((resolve) => setTimeout(resolve, 20000))]);
+                const listMfs = async (path: string): Promise<string[] | undefined> => {
+                    const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+                    const names: string[] = [];
                     try {
-                        return await originalMv.apply(kuboFiles, args);
+                        for await (const entry of kuboClient.files.ls(path)) names.push(entry.name);
+                    } catch (e) {
+                        if ((e as Error).message === "file does not exist") return undefined;
+                        throw e;
+                    }
+                    return names;
+                };
+
+                const postCidsInPostUpdates = async (address: string): Promise<string[]> => {
+                    const cids: string[] = [];
+                    for (const bucket of (await listMfs(`/${address}/postUpdates`)) ?? [])
+                        cids.push(...((await listMfs(`/${address}/postUpdates/${bucket}`)) ?? []));
+                    return cids;
+                };
+
+                const readMfsFile = async (path: string): Promise<string> => {
+                    const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+                    const chunks: Uint8Array[] = [];
+                    for await (const chunk of kuboClient.files.read(path)) chunks.push(chunk);
+                    return Buffer.concat(chunks).toString("utf8");
+                };
+
+                const waitForNewRecord = async () => {
+                    const updateCidBefore = community.updateCid;
+                    await resolveWhenConditionIsTrue({
+                        toUpdate: community,
+                        predicate: async () => errors.length > 0 || community.updateCid !== updateCidBefore
+                    });
+                };
+
+                beforeAll(async () => {
+                    const resolverRecords = new Map<string, string | undefined>();
+                    pkc = await mockPKCV2({
+                        stubStorage: false,
+                        mockResolve: false,
+                        pkcOptions: { nameResolvers: [createMockNameResolver({ includeDefaultRecords: true, records: resolverRecords })] }
+                    });
+                    community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity;
+                    publicKey = community.signer.address;
+                    domainAddress = `test-rename-postupdates-${uuidV4()}.bso`;
+                    resolverRecords.set(domainAddress, publicKey);
+                    community.on("error", (e) => errors.push(e));
+
+                    await community.start();
+                    await resolveWhenConditionIsTrue({
+                        toUpdate: community,
+                        predicate: async () => typeof community.updatedAt === "number"
+                    });
+
+                    postCids = [];
+                    for (let i = 0; i < 3; i++) postCids.push((await publishRandomPost({ communityAddress: publicKey, pkc })).cid!);
+                    await resolveWhenConditionIsTrue({
+                        toUpdate: community,
+                        predicate: async () => {
+                            const cids = await postCidsInPostUpdates(publicKey);
+                            return postCids.every((cid) => cids.includes(cid));
+                        }
+                    });
+
+                    // The restarted cycle gets post updates to write by flagging the posts as the rename restarts the community.
+                    // Wait for a new second first: a CommentUpdate signed in the same second as the stored one is byte-identical,
+                    // so a stale file could not be told apart from the latest one.
+                    const latestStoredUpdatedAt = Math.max(
+                        ...postCids.map((cid) => community._dbHandler.queryStoredCommentUpdate({ cid })!.updatedAt)
+                    );
+                    while (Math.floor(Date.now() / 1000) <= latestStoredUpdatedAt) await new Promise((resolve) => setTimeout(resolve, 100));
+
+                    const kuboFiles = community._clientsManager.getDefaultKuboRpcClient()._client.files;
+                    const originalFlush = kuboFiles.flush;
+                    const originalWrite = kuboFiles.write;
+                    const originalMv = kuboFiles.mv;
+                    // The rename starts the community again from inside its own edit, through the form of start() that does
+                    // not take a turn in the operation queue (issue #654): start() would wait there for this very edit
+                    const originalStart = community._startWithinOperation;
+                    let restarted = false;
+                    let resolveHeldCallReached!: () => void;
+                    const heldCallReached = new Promise<void>((resolve) => (resolveHeldCallReached = resolve));
+                    let resolveMvDone!: () => void;
+                    const mvDone = new Promise<void>((resolve) => (resolveMvDone = resolve));
+                    const holdUntilMoved = async () => {
+                        resolveHeldCallReached();
+                        await mvDone;
+                    };
+                    community._startWithinOperation = async () => {
+                        restarted = true;
+                        community._dbHandler.forceUpdateOnAllCommentsWithCid(postCids);
+                        return originalStart.call(community);
+                    };
+                    if (heldCall === "flush")
+                        kuboFiles.flush = (async (...args: Parameters<typeof originalFlush>) => {
+                            if (restarted && args[0] === `/${publicKey}`) await holdUntilMoved();
+                            return originalFlush.apply(kuboFiles, args);
+                        }) as typeof originalFlush;
+                    else
+                        kuboFiles.write = (async (...args: Parameters<typeof originalWrite>) => {
+                            if (restarted && String(args[0]).startsWith(`/${publicKey}/postUpdates/`)) await holdUntilMoved();
+                            return originalWrite.apply(kuboFiles, args);
+                        }) as typeof originalWrite;
+                    kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
+                        if (args[0] !== `/${publicKey}`) return originalMv.apply(kuboFiles, args);
+                        // a move before the restart has no cycle to race with
+                        if (restarted) await Promise.race([heldCallReached, new Promise((resolve) => setTimeout(resolve, 20000))]);
+                        try {
+                            return await originalMv.apply(kuboFiles, args);
+                        } finally {
+                            resolveMvDone();
+                        }
+                    }) as typeof originalMv;
+                    try {
+                        await community.edit({ [editKey]: domainAddress });
                     } finally {
+                        community._startWithinOperation = originalStart;
+                        kuboFiles.flush = originalFlush;
+                        kuboFiles.write = originalWrite;
+                        kuboFiles.mv = originalMv;
                         resolveMvDone();
                     }
-                }) as typeof originalMv;
-                try {
-                    await community.edit({ [editKey]: domainAddress });
-                } finally {
-                    community._startWithinOperation = originalStart;
-                    kuboFiles.flush = originalFlush;
-                    kuboFiles.write = originalWrite;
-                    kuboFiles.mv = originalMv;
-                    resolveMvDone();
-                }
-                expect(community.address).to.equal(domainAddress);
-                // two records, so the second comes from a cycle that started after the rename returned
-                await waitForNewRecord();
-                await community.edit({ title: `after rename ${uuidV4()}` });
-                await waitForNewRecord();
-                // the restarted loop did write a new CommentUpdate for every post, so the checks below are not vacuous
-                for (const cid of postCids)
-                    expect(community._dbHandler.queryStoredCommentUpdate({ cid })!.updatedAt, `post ${cid}`).to.be.greaterThan(
-                        latestStoredUpdatedAt
-                    );
-            });
+                    expect(community.address).to.equal(domainAddress);
+                    // two records, so the second comes from a cycle that started after the rename returned
+                    await waitForNewRecord();
+                    await community.edit({ title: `after rename ${uuidV4()}` });
+                    await waitForNewRecord();
+                    // the restarted loop did write a new CommentUpdate for every post, so the checks below are not vacuous
+                    for (const cid of postCids)
+                        expect(community._dbHandler.queryStoredCommentUpdate({ cid })!.updatedAt, `post ${cid}`).to.be.greaterThan(
+                            latestStoredUpdatedAt
+                        );
+                });
 
-            afterAll(async () => {
-                await community?.delete();
-                await pkc?.destroy();
-            });
+                afterAll(async () => {
+                    await community?.delete();
+                    await pkc?.destroy();
+                });
 
-            it(`the publish loop emits no error across the rename`, () => {
-                expect(errors.map((e) => e.message)).to.deep.equal([]);
-            });
+                it(`the publish loop emits no error across the rename`, () => {
+                    expect(errors.map((e) => e.message)).to.deep.equal([]);
+                });
 
-            it(`every post published before the rename has its CommentUpdate under the new address`, async () => {
-                const cids = await postCidsInPostUpdates(domainAddress);
-                expect(cids).to.include.members(postCids);
-            });
+                it(`every post published before the rename has its CommentUpdate under the new address`, async () => {
+                    const cids = await postCidsInPostUpdates(domainAddress);
+                    expect(cids).to.include.members(postCids);
+                });
 
-            // The community is running: a cycle stores a post's row first and writes its file to MFS later in the same
-            // cycle, so one read of both can land in between and see the file one update behind the row. Both are read
-            // again until they agree. A file that stays behind, which is what a rename losing a write would leave,
-            // still fails at the deadline.
-            it(`every post's file under the new address is its latest CommentUpdate`, async () => {
-                for (const cid of postCids)
-                    await vi.waitFor(
-                        async () => {
-                            const stored = community._dbHandler.queryStoredCommentUpdate({ cid })!;
-                            const file = JSON.parse(
-                                await readMfsFile(`/${domainAddress}/postUpdates/${stored.postUpdatesBucket}/${cid}/update`)
-                            ) as {
-                                updatedAt: number;
-                            };
-                            expect(file.updatedAt, `post ${cid}`).to.equal(stored.updatedAt);
-                        },
-                        { timeout: 30_000, interval: 200 }
-                    );
-            });
+                // The community is running: a cycle stores a post's row first and writes its file to MFS later in the same
+                // cycle, so one read of both can land in between and see the file one update behind the row. Both are read
+                // again until they agree. A file that stays behind, which is what a rename losing a write would leave,
+                // still fails at the deadline.
+                it(`every post's file under the new address is its latest CommentUpdate`, async () => {
+                    for (const cid of postCids)
+                        await vi.waitFor(
+                            async () => {
+                                const stored = community._dbHandler.queryStoredCommentUpdate({ cid })!;
+                                const file = JSON.parse(
+                                    await readMfsFile(`/${domainAddress}/postUpdates/${stored.postUpdatesBucket}/${cid}/update`)
+                                ) as {
+                                    updatedAt: number;
+                                };
+                                expect(file.updatedAt, `post ${cid}`).to.equal(stored.updatedAt);
+                            },
+                            { timeout: 30_000, interval: 200 }
+                        );
+                });
 
-            it(`the old address directory is not nested inside the new one`, async () => {
-                expect(await listMfs(`/${domainAddress}`)).to.not.include(publicKey);
-            });
+                it(`the old address directory is not nested inside the new one`, async () => {
+                    expect(await listMfs(`/${domainAddress}`)).to.not.include(publicKey);
+                });
 
-            it(`no directory is left at the old address`, async () => {
-                expect(await listMfs(`/${publicKey}`)).to.be.undefined;
-            });
-        });
+                it(`no directory is left at the old address`, async () => {
+                    expect(await listMfs(`/${publicKey}`)).to.be.undefined;
+                });
+            }
+        );
     }
-
-type KuboFiles = ReturnType<LocalCommunity["_clientsManager"]["getDefaultKuboRpcClient"]>["_client"]["files"];
 
 // A started community with one post whose CommentUpdate is in its postUpdates folder, and a domain it can be renamed to
 const startCommunityWithOnePost = async (domainPrefix: string) => {
@@ -237,7 +244,6 @@ const startCommunityWithOnePost = async (domainPrefix: string) => {
         toUpdate: community,
         predicate: async () => community._dbHandler.queryStoredCommentUpdate({ cid: postCid }) !== undefined
     });
-    const kuboFiles: KuboFiles = community._clientsManager.getDefaultKuboRpcClient()._client.files;
     // The row is stored before its file is written to MFS later in the same cycle. A rename that starts in between
     // finds no postUpdates folder to move, and the checks on the folder afterwards would have nothing to find
     await resolveWhenConditionIsTrue({
@@ -246,11 +252,11 @@ const startCommunityWithOnePost = async (domainPrefix: string) => {
             const stored = community._dbHandler.queryStoredCommentUpdate({ cid: postCid });
             return (
                 stored?.postUpdatesBucket !== undefined &&
-                (await mfsPathExists(kuboFiles, `/${publicKey}/postUpdates/${stored.postUpdatesBucket}/${postCid}/update`))
+                (await hasPostUpdateFile(community, `/${publicKey}/postUpdates/${stored.postUpdatesBucket}/${postCid}/update`))
             );
         }
     });
-    return { pkc, community, publicKey, domainAddress, postCid, errors, kuboFiles };
+    return { pkc, community, publicKey, domainAddress, postCid, errors };
 };
 
 // What a DB backup that fails partway does: closes the connection, leaves the DB's first page at the new address (which
@@ -284,14 +290,18 @@ const expectDbRenameError = (
     return error!;
 };
 
-const mfsPathExists = async (kuboFiles: KuboFiles, mfsPath: string): Promise<boolean> => {
-    try {
-        await kuboFiles.stat(mfsPath);
-        return true;
-    } catch (e) {
-        if ((e as Error).message === "file does not exist") return false;
-        throw e;
-    }
+const hasPostUpdateFile = async (community: LocalCommunity, path: string) =>
+    (await hostedPostUpdateSize({ community, path })) !== undefined;
+
+// The rename moves the tree to the new address, and back from it when a later step fails
+const failMoveOfTree = ({ community, from, message }: { community: LocalCommunity; from: string; message: string }) => {
+    const backend = getCommunityIpfsBackend(community);
+    const originalMove = backend.moveCommunityTree.bind(backend);
+    const failingMove = vi.spyOn(backend, "moveCommunityTree").mockImplementation(async (args) => {
+        if (args.oldAddress === from) throw new Error(message);
+        return originalMove(args);
+    });
+    return () => failingMove.mockRestore();
 };
 
 const expectToKeepPublishingUnderOldAddress = async (community: LocalCommunity, publicKey: string) => {
@@ -316,25 +326,21 @@ const waitForCommunitiesEntry = async (pkc: PKCType, publicKey: string) => {
 // anything but "file does not exist", which only means there is no folder yet) leaves the community as it was: still
 // started, under its old address, with its DB and folder untouched.
 // Skipped under RPC: the domain only resolves through this PKC's mock name resolver (stripped by the RPC test server), and
-// the test stubs the community's Kubo client through LocalCommunity internals.
+// the test stubs the community's IPFS backend through LocalCommunity internals.
 describeSkipIfRpc(`edit({ address }) on a started community when moving the postUpdates folder fails`, async () => {
     let setup: Awaited<ReturnType<typeof startCommunityWithOnePost>>;
     let editError: unknown;
 
     beforeAll(async () => {
         setup = await startCommunityWithOnePost("test-rename-mv-fails");
-        const { kuboFiles, publicKey } = setup;
-        const originalMv = kuboFiles.mv;
-        kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
-            if (args[0] === `/${publicKey}`) throw new Error("simulated MFS move failure");
-            return originalMv.apply(kuboFiles, args);
-        }) as typeof originalMv;
+        const { publicKey } = setup;
+        const restoreMove = failMoveOfTree({ community: setup.community, from: publicKey, message: "simulated MFS move failure" });
         try {
             await setup.community.edit({ address: setup.domainAddress });
         } catch (e) {
             editError = e;
         } finally {
-            kuboFiles.mv = originalMv;
+            restoreMove();
         }
     });
 
@@ -371,14 +377,10 @@ describeSkipIfRpc(`edit({ address }) on a started community when the move fails 
 
     beforeAll(async () => {
         setup = await startCommunityWithOnePost("test-rename-mv-and-restart-fail");
-        const { community, kuboFiles, publicKey } = setup;
-        const originalMv = kuboFiles.mv;
+        const { community, publicKey } = setup;
         // the restart inside a rename, see the first suite of this file
         const originalStart = community._startWithinOperation;
-        kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
-            if (args[0] === `/${publicKey}`) throw new Error("simulated MFS move failure");
-            return originalMv.apply(kuboFiles, args);
-        }) as typeof originalMv;
+        const restoreMove = failMoveOfTree({ community: setup.community, from: publicKey, message: "simulated MFS move failure" });
         community._startWithinOperation = async () => {
             throw new Error("simulated restart failure");
         };
@@ -387,7 +389,7 @@ describeSkipIfRpc(`edit({ address }) on a started community when the move fails 
         } catch (e) {
             editError = e;
         } finally {
-            kuboFiles.mv = originalMv;
+            restoreMove();
             community._startWithinOperation = originalStart;
         }
     });
@@ -456,9 +458,10 @@ describeSkipIfRpc(`edit({ address }) on a started community when renaming the DB
 
     it(`the postUpdates folder is back under the old address`, async () => {
         const stored = setup.community._dbHandler.queryStoredCommentUpdate({ cid: setup.postCid })!;
-        expect(await mfsPathExists(setup.kuboFiles, `/${setup.publicKey}/postUpdates/${stored.postUpdatesBucket}/${setup.postCid}/update`))
-            .to.be.true;
-        expect(await mfsPathExists(setup.kuboFiles, `/${setup.domainAddress}`)).to.be.false;
+        expect(
+            await hasPostUpdateFile(setup.community, `/${setup.publicKey}/postUpdates/${stored.postUpdatesBucket}/${setup.postCid}/update`)
+        ).to.be.true;
+        expect(await hostHasTreeOf({ pkc: setup.pkc, address: setup.domainAddress })).to.be.false;
     });
 
     it(`the partial DB file at the new address is removed`, () => {
@@ -485,31 +488,26 @@ describeSkipIfRpc(`edit({ address }) on a started community when renaming the DB
 
     beforeAll(async () => {
         setup = await startCommunityWithOnePost("test-rename-db-and-rollback-fail");
-        const { community, kuboFiles, domainAddress } = setup;
+        const { community, domainAddress } = setup;
         const dbHandler = community._dbHandler;
         const originalChangeDbFilename = dbHandler.changeDbFilename;
-        const originalMv = kuboFiles.mv;
         dbHandler.changeDbFilename = async () => {
             await dbHandler.destoryConnection();
             throw new Error("simulated DB rename failure");
         };
-        kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
-            if (args[0] === `/${domainAddress}`) throw new Error("simulated rollback move failure");
-            return originalMv.apply(kuboFiles, args);
-        }) as typeof originalMv;
+        const restoreMove = failMoveOfTree({ community: setup.community, from: domainAddress, message: "simulated rollback move failure" });
         try {
             await community.edit({ address: domainAddress });
         } catch (e) {
             editError = e;
         } finally {
             dbHandler.changeDbFilename = originalChangeDbFilename;
-            kuboFiles.mv = originalMv;
+            restoreMove();
         }
     });
 
     afterAll(async () => {
-        if (setup && (await mfsPathExists(setup.kuboFiles, `/${setup.domainAddress}`)))
-            await setup.kuboFiles.rm(`/${setup.domainAddress}`, { recursive: true });
+        if (setup) await removeTreeFromHostIfAny({ pkc: setup.pkc, address: setup.domainAddress });
         await setup?.community?.delete();
         await setup?.pkc?.destroy();
     });
@@ -546,7 +544,7 @@ describeSkipIfRpc(`edit({ address }) when the DB rename and the move back both f
 
     beforeAll(async () => {
         setup = await startCommunityWithOnePost("test-rename-both-fail-no-listener");
-        const { community, pkc, kuboFiles, domainAddress } = setup;
+        const { community, pkc, domainAddress } = setup;
         // Each listener is removed by itself: the community's own forwarder to its PKC has to stay
         const [forwardToPkc, ...addedListeners] = community.listeners("error");
         expect(forwardToPkc).to.be.a("function");
@@ -557,29 +555,24 @@ describeSkipIfRpc(`edit({ address }) when the DB rename and the move back both f
 
         const dbHandler = community._dbHandler;
         const originalChangeDbFilename = dbHandler.changeDbFilename;
-        const originalMv = kuboFiles.mv;
         dbHandler.changeDbFilename = async () => {
             await dbHandler.destoryConnection();
             throw new Error("simulated DB rename failure");
         };
-        kuboFiles.mv = (async (...args: Parameters<typeof originalMv>) => {
-            if (args[0] === `/${domainAddress}`) throw new Error("simulated rollback move failure");
-            return originalMv.apply(kuboFiles, args);
-        }) as typeof originalMv;
+        const restoreMove = failMoveOfTree({ community: setup.community, from: domainAddress, message: "simulated rollback move failure" });
         try {
             await community.edit({ address: domainAddress });
         } catch (e) {
             editError = e;
         } finally {
             dbHandler.changeDbFilename = originalChangeDbFilename;
-            kuboFiles.mv = originalMv;
+            restoreMove();
             pkc.on("error", () => {}); // what follows must not throw on a stray error event
         }
     });
 
     afterAll(async () => {
-        if (setup && (await mfsPathExists(setup.kuboFiles, `/${setup.domainAddress}`)))
-            await setup.kuboFiles.rm(`/${setup.domainAddress}`, { recursive: true });
+        if (setup) await removeTreeFromHostIfAny({ pkc: setup.pkc, address: setup.domainAddress });
         await setup?.community?.delete();
         await setup?.pkc?.destroy();
     });
@@ -744,8 +737,7 @@ describeSkipIfRpc(`edit({ address }) on a community that is not started when ren
     });
 
     afterAll(async () => {
-        if (setup && (await mfsPathExists(setup.kuboFiles, `/${setup.domainAddress}`)))
-            await setup.kuboFiles.rm(`/${setup.domainAddress}`, { recursive: true });
+        if (setup) await removeTreeFromHostIfAny({ pkc: setup.pkc, address: setup.domainAddress });
         await setup?.community?.delete();
         await setup?.pkc?.destroy();
         await fs.promises.rm(newDbPath, { force: true });
@@ -767,9 +759,9 @@ describeSkipIfRpc(`edit({ address }) on a community that is not started when ren
     });
 
     it(`the postUpdates folder is back under the old address`, async () => {
-        expect(await mfsPathExists(setup.kuboFiles, `/${setup.publicKey}/postUpdates/${postUpdatesBucket}/${setup.postCid}/update`)).to.be
-            .true;
-        expect(await mfsPathExists(setup.kuboFiles, `/${setup.domainAddress}`)).to.be.false;
+        expect(await hasPostUpdateFile(setup.community, `/${setup.publicKey}/postUpdates/${postUpdatesBucket}/${setup.postCid}/update`)).to
+            .be.true;
+        expect(await hostHasTreeOf({ pkc: setup.pkc, address: setup.domainAddress })).to.be.false;
     });
 
     it(`the community keeps its old address and stays stopped`, () => {

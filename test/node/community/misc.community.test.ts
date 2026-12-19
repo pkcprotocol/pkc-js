@@ -19,6 +19,7 @@ import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-c
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
 
 import type { CommunityIpfsType } from "../../../dist/node/community/types.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 describe(`community.{lastPostCid, lastCommentCid}`, async () => {
     let pkc: PKC;
@@ -255,7 +256,8 @@ describe.concurrent(`community.clients (Local)`, async () => {
         await pkc.destroy();
     });
 
-    describeSkipIfRpc.concurrent(`community.clients.kuboRpcClients`, async () => {
+    // Not on a Helia host: there are no Kubo clients
+    describeOnKuboHostOnly.concurrent(`community.clients.kuboRpcClients`, async () => {
         it(`community.clients.kuboRpcClients[url] is stopped by default`, async () => {
             const mockSub = await createSubWithNoChallenge({}, pkc);
             expect(Object.keys(mockSub.clients.kuboRpcClients).length).to.equal(1);
@@ -288,7 +290,8 @@ describe.concurrent(`community.clients (Local)`, async () => {
         });
     });
 
-    describeSkipIfRpc.concurrent(`community.clients.pubsubKuboRpcClients`, async () => {
+    // Not on a Helia host: there are no Kubo clients
+    describeOnKuboHostOnly.concurrent(`community.clients.pubsubKuboRpcClients`, async () => {
         it(`community.clients.pubsubKuboRpcClients[url].state is stopped by default`, async () => {
             const mockSub = await createSubWithNoChallenge({}, pkc);
             expect(Object.keys(mockSub.clients.pubsubKuboRpcClients).length).to.equal(3);

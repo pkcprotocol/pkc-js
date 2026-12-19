@@ -41,6 +41,7 @@ import type { Comment } from "../../../../dist/node/publications/comment/comment
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { RemoteCommunity } from "../../../../dist/node/community/remote-community.js";
 import type { SignerType } from "../../../../dist/node/signer/types.js";
+import { itOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 type PublicationWithSigner = Publication & { signer?: SignerType };
 
@@ -477,7 +478,8 @@ describeSkipIfRpc.sequential("delegated LocalCommunity: identity is the anchor, 
             expect(commentIpfs.communityPublicKey).to.equal(rotated.publicKey);
         });
 
-        it("the pubsubTopic changes with the minter, and a reader that re-resolves picks it up", async () => {
+        // Not on a Helia host: the old and the new host are two nodes there, and the old one still answers with the old record (issue #739)
+        itOnKuboHostOnly("the pubsubTopic changes with the minter, and a reader that re-resolves picks it up", async () => {
             expect(rotated.pubsubTopic).to.equal(newMinterAddress);
             expect(rotated.pubsubTopic).to.not.equal(minterAddress);
 

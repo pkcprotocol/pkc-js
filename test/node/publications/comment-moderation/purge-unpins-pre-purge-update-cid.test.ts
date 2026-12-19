@@ -6,11 +6,13 @@ import {
     mockPKC
 } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
-import { it, beforeAll, afterAll, expect } from "vitest";
+import { it, beforeAll, afterAll, expect, vi } from "vitest";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { SignerWithPublicKeyAddress } from "../../../../dist/node/signer/index.js";
+import { isPinnedByHost } from "../../../helpers/community-host.js";
+import { getCommunityIpfsBackend } from "../../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -68,11 +70,7 @@ describeSkipIfRpc("Purge flush unpins the pre-purge community update cid (issue 
     });
 
     it("A record published moments before the purge is unpinned by the purge flush", async () => {
-        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-        const isPinned = async (cid: string): Promise<boolean> => {
-            for await (const pin of kuboClient.pin.ls()) if (pin.cid.toString() === cid) return true;
-            return false;
-        };
+        const isPinned = (cid: string) => isPinnedByHost({ pkc, cid });
 
         const purgeWhilePublishCycleIsInFlight = async () => {
             const purgeMod = await pkc.createCommentModeration({
@@ -93,30 +91,27 @@ describeSkipIfRpc("Purge flush unpins the pre-purge community update cid (issue 
             }
         };
 
-        const namesysApi = kuboClient.name;
-        const originalPublish = namesysApi.publish.bind(namesysApi);
-        restorePublish = () => {
-            namesysApi.publish = originalPublish;
-        };
+        const backend = getCommunityIpfsBackend(community);
+        const originalPublish = backend.publishIpnsRecord.bind(backend);
 
         let raceExercised = false;
         let recordCidLiveDuringPurge: string | undefined;
         let purgeDuringHeldCycle: Promise<void> | undefined;
-        const interceptedPublish = async (...args: Parameters<typeof originalPublish>): ReturnType<typeof originalPublish> => {
-            const res = await originalPublish(...args);
-            if (!raceExercised) {
+        const heldPublish = vi.spyOn(backend, "publishIpnsRecord").mockImplementation(async (args) => {
+            const res = await originalPublish(args);
+            if (args.community === community && !raceExercised) {
                 raceExercised = true;
-                // The record just published under args[0] was generated while the post was still
+                // The record just published under args.path was generated while the post was still
                 // in the DB, so it embeds the comment about to be purged. Hold the cycle here
                 // (before its unpinStaleCids and its community.updateCid reassignment) until the
                 // purge has fully landed, mirroring the CI interleaving.
-                recordCidLiveDuringPurge = String(args[0]).replace("/ipfs/", "");
+                recordCidLiveDuringPurge = args.path.replace("/ipfs/", "");
                 purgeDuringHeldCycle = purgeWhilePublishCycleIsInFlight();
                 await purgeDuringHeldCycle;
             }
             return res;
-        };
-        namesysApi.publish = interceptedPublish as typeof namesysApi.publish;
+        });
+        restorePublish = () => heldPublish.mockRestore();
 
         // Make the next sync cycle regenerate the post's CommentUpdate and publish a new record
         // embedding the post, so the interceptor gets to hold that exact cycle while the purge
@@ -131,7 +126,7 @@ describeSkipIfRpc("Purge flush unpins the pre-purge community update cid (issue 
             await sleep(100);
         }
         await purgeDuringHeldCycle;
-        restorePublish();
+        restorePublish?.();
         restorePublish = undefined;
         if (!recordCidLiveDuringPurge) throw Error("Interceptor did not capture the published record cid");
 

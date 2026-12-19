@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { createCommunityWithDefaultDb, seedComments } from "../page-sorts/page-sorts-test-util.js";
 import { updateCommentsThatNeedToBeUpdated } from "../../../../dist/node/runtime/node/community/local-community/comment-updates.js";
 import type { CommunityContext, TreeNode } from "../page-sorts/page-sorts-test-util.js";
 import type { PageIpfs, RepliesPagesTypeIpfs } from "../../../../dist/node/pages/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 // A post's page entry is its comment plus the CommentUpdate the community last signed and published, nested reply
 // pages included: `replies` is a signed field, so a page must carry it byte for byte. The generator rebuilds each
@@ -14,7 +14,8 @@ import type { PageIpfs, RepliesPagesTypeIpfs } from "../../../../dist/node/pages
 // published entries, every embedded first page holds the same objects, every sort's chain lists each post exactly
 // once, before and after a post changes between two generations. Uses the fake kubo client of the page-sort tests,
 // so it cannot run over RPC (the generator is driven in-process).
-describeSkipIfRpc("post pages with nested replies are built from the published CommentUpdates", () => {
+// Not on a Helia host: Reads the generated pages from a stubbed Kubo client. What is generated does not depend on the host
+describeOnKuboHostOnly("post pages with nested replies are built from the published CommentUpdates", () => {
     let ctx: CommunityContext;
     const added = new Map<string, string>(); // cid -> page content
     const publishedByCid = new Map<string, PageIpfs["comments"][number]>(); // reference entries: comment row + signed update

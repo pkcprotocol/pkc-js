@@ -1,6 +1,12 @@
 import { createFakeUnpinQueue } from "../../helpers/fake-unpin-queue.js";
-import { beforeAll, afterAll, beforeEach, afterEach, it } from "vitest";
-import { ensurePublicationIsSigned, generateMockPost, mockPKC, publishWithExpectedResult } from "../../../dist/node/test/test-util.js";
+import { beforeAll, afterAll, beforeEach, afterEach, it, vi } from "vitest";
+import {
+    ensurePublicationIsSigned,
+    generateMockPost,
+    isHeliaHostTestMode,
+    mockPKC,
+    publishWithExpectedResult
+} from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { messages } from "../../../dist/node/errors.js";
 import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
@@ -376,6 +382,9 @@ describeSkipIfRpc("LocalCommunity duplicate publication regression coverage", fu
             return community;
         };
         setInternalMaps(community);
+        // These tests call the handlers of a community that was never started. mockPKC() mocks Kubo's pubsub, while a Helia
+        // host would look for peers on a topic nobody is on
+        if (isHeliaHostTestMode()) vi.spyOn(community._clientsManager, "pubsubPublish").mockResolvedValue(undefined);
     });
 
     afterEach(() => {

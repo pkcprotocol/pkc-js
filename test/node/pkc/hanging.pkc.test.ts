@@ -2,6 +2,7 @@ import { getAvailablePKCConfigsToTestAgainst } from "../../../dist/node/test/tes
 import { resolveHangingScenarioModule } from "../../../dist/node/test/node/hanging-test/scenarios/hanging-test-util.js";
 import { describe, it, beforeAll } from "vitest";
 import type { HangingScenarioDefinition } from "../../../dist/node/test/node/hanging-test/scenarios/hanging-test-util.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 interface ScenarioInfo {
     id: string;
@@ -47,13 +48,19 @@ for (const scenario of scenarioDefinitions) {
     describe.sequential(`[Scenario: ${scenario.description}]`, () => {
         for (const config of configs) {
             describe.sequential(`[Config: ${config.name}]`, () => {
-                it(`Hanging sceneario: ${scenario.description}. It should not keep the Node process alive - ${config.name}`, async function () {
-                    await runHangingScenarioInChildProcess({
-                        configCode: config.testConfigCode,
-                        timeoutMs: DESTROY_TIMEOUT_MS,
-                        scenarioModuleBaseName: scenario.moduleBaseName
-                    });
-                });
+                // Not on a Helia host when the scenario publishes: the test server's communities listen on a mock pubsub that
+                // only a mocked Kubo client reaches
+                const itIfReachable = scenario.description.toLowerCase().includes("publish") ? itOnKuboHostOnly : it;
+                itIfReachable(
+                    `Hanging sceneario: ${scenario.description}. It should not keep the Node process alive - ${config.name}`,
+                    async function () {
+                        await runHangingScenarioInChildProcess({
+                            configCode: config.testConfigCode,
+                            timeoutMs: DESTROY_TIMEOUT_MS,
+                            scenarioModuleBaseName: scenario.moduleBaseName
+                        });
+                    }
+                );
             });
         }
     });

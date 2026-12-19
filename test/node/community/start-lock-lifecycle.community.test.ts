@@ -10,6 +10,7 @@ import { holdStartLockInAnotherProcess, startCommunityInAnotherProcess } from ".
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 // A community is started for as long as the PKC instance that started it says so in the communities registry (issue
 // #585, see communities-registry.ts). No step of a community's life may give that claim up while the community runs:
@@ -183,21 +184,21 @@ describeSkipIfRpc("the start lock through a community's life", () => {
         const newAddress = `start-during-rename-${Date.now()}.bso`;
         const dbPath = (address: string) => path.join(pkc.dataPath!, "communities", address);
 
-        // start() is called from inside the rename, at its kubo call
-        const mfs = community._clientsManager.getDefaultKuboRpcClient()._client.files;
-        const realMv = mfs.mv.bind(mfs);
+        // start() is called from inside the rename, where it moves the postUpdates tree
+        const backend = getCommunityIpfsBackend(community);
+        const realMoveTree = backend.moveCommunityTree.bind(backend);
         let starting: Promise<void> | undefined;
-        vi.spyOn(mfs, "mv").mockImplementation(async (...args) => {
+        vi.spyOn(backend, "moveCommunityTree").mockImplementation(async (args) => {
             if (!starting) {
                 starting = community.start();
                 starting.catch(() => {});
             }
-            return realMv(...args);
+            return realMoveTree(args);
         });
 
         try {
             await community.edit({ address: newAddress });
-            expect(starting, "the rename never reached its kubo call").to.not.be.undefined;
+            expect(starting, "the rename never reached its IPFS host").to.not.be.undefined;
             await starting;
 
             expect(community.address).to.equal(newAddress);
@@ -220,10 +221,12 @@ describeSkipIfRpc("the start lock through a community's life", () => {
         const newAddress = `failed-start-during-rename-${Date.now()}.bso`;
         const dbIsOpen = () => (community._dbHandler as unknown as { _db?: { open: boolean } })._db?.open === true;
 
-        const mfs = community._clientsManager.getDefaultKuboRpcClient()._client.files;
-        const realMv = mfs.mv.bind(mfs);
+        const backend = getCommunityIpfsBackend(community);
+        const realMoveTree = backend.moveCommunityTree.bind(backend);
         let starting: Promise<void> | undefined;
-        vi.spyOn(mfs, "mv").mockImplementation(async (...args) => {
+        vi.spyOn(backend, "moveCommunityTree").mockImplementation(async (args) => {
+            // Before the start: moving the tree asks for the IPFS client too
+            await realMoveTree(args);
             if (!starting) {
                 // the first thing start() checks once the edit is done
                 vi.spyOn(community._clientsManager, "getDefaultKuboRpcClientOrHelia").mockImplementation(() => {
@@ -232,12 +235,11 @@ describeSkipIfRpc("the start lock through a community's life", () => {
                 starting = community.start();
                 starting.catch(() => {});
             }
-            return realMv(...args);
         });
 
         try {
             await community.edit({ address: newAddress });
-            expect(starting, "the rename never reached its kubo call").to.not.be.undefined;
+            expect(starting, "the rename never reached its IPFS host").to.not.be.undefined;
             await expect(starting).rejects.toThrow("no IPFS client for this start");
 
             expect(community.state).to.equal("stopped");

@@ -1,0 +1,85 @@
+# The whole Node suite with the communities the tests create hosted on Kubo, as CI.yml runs it, and on the PKC's own
+# libp2p-js (Helia) node (PKC_TEST_COMMUNITY_HOST=helia, see heliaHostTestOptions in src/test/test-util.ts). Issue #708.
+#
+# Also for pull requests into the branches of the #708 stack, which CI.yml does not run for. The test server's own
+# communities stay on Kubo in both.
+name: CI helia host
+
+on:
+    workflow_dispatch:
+    pull_request:
+        branches:
+            - master
+            - refactor/708-community-ipfs-backend
+            - feat/708-helia-host
+        paths:
+            - "test/**"
+            - "src/**"
+            - "config/**"
+            - "package.json"
+            - "package-lock.json"
+            - ".github/workflows/CI-helia-host.yml"
+
+concurrency:
+    group: ci-helia-host-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: true
+
+jobs:
+    test-node:
+        name: test-node-host-${{ matrix.host }}-${{ matrix.part }}
+        runs-on: ubuntu-latest
+        timeout-minutes: 40
+        strategy:
+            fail-fast: false
+            matrix:
+                # CI.yml covers Kubo for a pull request into master
+                host: ${{ fromJSON(github.base_ref == 'master' && '["helia"]' || '["helia", "kubo"]') }}
+                part: [1, 2, 3]
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: "npm"
+            # Retry: the kubo postinstall downloads its binary from dist.ipfs.tech, which intermittently returns 5xx
+            - name: npm ci (with retry)
+              run: |
+                  for attempt in 1 2 3; do
+                    npm ci && exit 0
+                    echo "npm ci attempt $attempt failed; retrying in 15s..."
+                    sleep 15
+                  done
+                  exit 1
+            - run: npm run build
+            - run: DEBUG="pkc*" npm run test:server:node 2>&1 | tee test_server.log & npm run test:server:wait-on
+            - name: Run node tests (communities hosted on ${{ matrix.host }})
+              id: run_tests
+              timeout-minutes: 30
+              env:
+                  PKC_TEST_COMMUNITY_HOST: ${{ matrix.host }}
+                  # Enough for every test that works; one that cannot work on this host should not take minutes to say so
+                  VITEST_TIMEOUT: 90000
+              run: |
+                  files=$(git ls-files 'test/node/*.test.ts' | awk "NR % 3 == ${{ matrix.part }} - 1")
+                  DEBUG="pkc*" PKC_CONFIGS=local-kubo-rpc node test/run-test-config.js --parallel --environment node --log-prefix test_node --per-test-logs "${{ runner.temp }}/per-test-logs" $files
+            - name: Print failed tests
+              if: ${{ !success() && steps.run_tests.outcome != 'skipped' }}
+              run: node .github/workflows/print-vitest-failures.cjs
+            - name: Upload Vitest reports
+              if: ${{ always() && steps.run_tests.outcome != 'skipped' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: vitest-host-${{ matrix.host }}-${{ matrix.part }}
+                  path: .vitest-reports
+                  include-hidden-files: true
+                  if-no-files-found: ignore
+            - name: Upload logs
+              if: ${{ !success() && steps.run_tests.outcome != 'skipped' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: logs-host-${{ matrix.host }}-${{ matrix.part }}
+                  path: |
+                      ${{ runner.temp }}/per-test-logs
+                      test_server.log
+                      test_node.stdout.log
+                  if-no-files-found: ignore

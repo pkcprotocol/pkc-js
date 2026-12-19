@@ -39,6 +39,7 @@ import type { RemoteCommunity } from "../../../../dist/node/community/remote-com
 import type { CommunitySettings, PageSortFileFactoryInput } from "../../../../dist/node/community/types.js";
 import type { PageIpfs } from "../../../../dist/node/pages/types.js";
 import Logger from "@pkcprotocol/pkc-logger";
+import { isHeliaHostTestMode } from "../../../../dist/node/test/test-util.js";
 
 const testLog = Logger({ namespace: "pkc-js:test:sort-name-override" });
 
@@ -955,12 +956,13 @@ describeSkipIfRpc.concurrent("settings.pages[].sortName: published record (issue
 
             // client state is keyed by sort name, then by client URL; the built-in names are pre-seeded next to the
             // keys found in pageCids
-            const kuboClients = remoteCommunity.posts.clients.kuboRpcClients as unknown as Record<
+            const { kuboRpcClients, libp2pJsClients } = remoteCommunity.posts.clients;
+            const ipfsClients = (isHeliaHostTestMode() ? libp2pJsClients : kuboRpcClients) as unknown as Record<
                 string,
                 Record<string, { state: string }>
             >;
-            expect(Object.keys(kuboClients)).to.include.members(["latest", "topFortnight"]);
-            for (const key of ["latest", "topFortnight"]) expect(Object.keys(kuboClients[key]).length, key).to.be.greaterThan(0);
+            expect(Object.keys(ipfsClients)).to.include.members(["latest", "topFortnight"]);
+            for (const key of ["latest", "topFortnight"]) expect(Object.keys(ipfsClients[key]).length, key).to.be.greaterThan(0);
 
             for (const key of ["latest", "topFortnight"]) {
                 const page = await remoteCommunity.posts.getPage({ cid: remoteCommunity.posts.pageCids[key] });

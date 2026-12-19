@@ -8,11 +8,12 @@
 // Publishes to the test server's shared community (signers[0]). Nothing here asserts states, only
 // that publications are collectable and containers do not grow per publish, so the other suites
 // publishing there at the same time do not affect it.
-import { describe, beforeAll, afterAll, it, expect, vi } from "vitest";
+import { beforeAll, afterAll, it, expect, vi } from "vitest";
 import { getAvailablePKCConfigsToTestAgainst, publishRandomPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { measureRepeatedOperation } from "../../helpers/leak-detection.js";
 import signers from "../../fixtures/signers.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 const ITERATIONS = 6;
 const communityAddress = signers[0].address;
@@ -26,7 +27,8 @@ const publisherConfigs = getAvailablePKCConfigsToTestAgainst({
 });
 
 for (const config of publisherConfigs) {
-    describe(`leak: repeated publishing - ${config.name}`, () => {
+    // Not on a Helia host: the test server's communities listen on a mock pubsub that only a mocked Kubo client reaches
+    describeOnKuboHostOnly(`leak: repeated publishing - ${config.name}`, () => {
         let pkc: PKCType;
 
         beforeAll(async () => {
@@ -47,7 +49,12 @@ for (const config of publisherConfigs) {
                     return { post };
                 }
             });
-            expect(result).toEqual({ instancesStillAlive: [], containerGrowth: [], processResourceGrowth: [], abortSignalAnyOnLongLivedSources: [] });
+            expect(result).toEqual({
+                instancesStillAlive: [],
+                containerGrowth: [],
+                processResourceGrowth: [],
+                abortSignalAnyOnLongLivedSources: []
+            });
         });
 
         it(`publishing ${ITERATIONS} posts while the same PKC updates the community (#490)`, async () => {
@@ -64,7 +71,12 @@ for (const config of publisherConfigs) {
                         return { post };
                     }
                 });
-                expect(result).toEqual({ instancesStillAlive: [], containerGrowth: [], processResourceGrowth: [], abortSignalAnyOnLongLivedSources: [] });
+                expect(result).toEqual({
+                    instancesStillAlive: [],
+                    containerGrowth: [],
+                    processResourceGrowth: [],
+                    abortSignalAnyOnLongLivedSources: []
+                });
             } finally {
                 await community.stop();
             }

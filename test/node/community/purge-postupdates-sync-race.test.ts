@@ -6,12 +6,11 @@ import {
     calculateNewCommentUpdate,
     syncPostUpdatesWithIpfs
 } from "../../../dist/node/runtime/node/community/local-community/comment-updates.js";
-import {
-    addAllCidsUnderPurgedCommentToBeRemoved,
-    rmUnneededMfsPaths
-} from "../../../dist/node/runtime/node/community/local-community/cleanup.js";
+import { addAllCidsUnderPurgedCommentToBeRemoved } from "../../../dist/node/runtime/node/community/local-community/cleanup.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import { hostedPostUpdateSize } from "../../helpers/community-host.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 // Reproduces the TOCTOU race between comment purge (storeCommentModeration) and the postUpdates
 // MFS sync (syncPostUpdatesWithIpfs). A sync cycle can capture a post's CommentUpdate while the
@@ -31,14 +30,7 @@ describe("Purge vs postUpdates sync race", () => {
     });
 
     const mfsPathExists = async (community: LocalCommunity, path: string): Promise<boolean> => {
-        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-        try {
-            await kuboClient.files.stat(path);
-            return true;
-        } catch (e) {
-            expect((e as Error).message).to.equal("file does not exist");
-            return false;
-        }
+        return (await hostedPostUpdateSize({ community, path })) !== undefined;
     };
 
     // RPC skipped: the test reaches into LocalCommunity internals (_dbHandler, _clientsManager) and
@@ -84,7 +76,7 @@ describe("Purge vs postUpdates sync race", () => {
         //    and remove it from the postUpdates MFS tree.
         const purgedRows = community._dbHandler.purgeComment(postCid!);
         for (const purgedRow of purgedRows) await addAllCidsUnderPurgedCommentToBeRemoved(community, purgedRow);
-        await rmUnneededMfsPaths(community);
+        await getCommunityIpfsBackend(community).removeQueuedTreePaths({ community });
 
         // The purge must have removed the post's postUpdates MFS entry.
         expect(await mfsPathExists(community, mfsPath!), "purge should have removed the postUpdates MFS entry").to.equal(false);

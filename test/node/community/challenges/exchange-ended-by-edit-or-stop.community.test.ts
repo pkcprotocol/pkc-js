@@ -8,7 +8,7 @@
 // The first two suites use only the public API and the built-in question challenge, so they also run over RPC, where
 // the community lives on the RPC server. The last one drives a LocalCommunity in this process.
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { v4 as uuidV4 } from "uuid";
 import {
     generateMockPost,
@@ -29,6 +29,7 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+import { getCommunityIpfsBackend } from "../../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 const EDITED = messages.ERR_COMMUNITY_EDITED_DURING_CHALLENGE_EXCHANGE;
 const STOPPED = messages.ERR_COMMUNITY_STOPPED_DURING_CHALLENGE_EXCHANGE;
@@ -388,20 +389,20 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
         const content = exchange.post.content!;
         const signature = exchange.post.signature!.signature;
 
-        // Hold the store of this post at its kubo add, the await before its DB write
-        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-        const addBefore = kuboClient.add;
+        // Hold the store of this post where its content is added to IPFS, the await before its DB write
+        const backend = getCommunityIpfsBackend(community);
+        const addBefore = backend.addContent.bind(backend);
         let releaseStore!: () => void;
         const storeReleased = new Promise<void>((resolve) => (releaseStore = resolve));
         let markStoreHeld!: () => void;
         const storeHeld = new Promise<void>((resolve) => (markStoreHeld = resolve));
-        kuboClient.add = (async (...args: Parameters<typeof addBefore>) => {
-            if (typeof args[0] === "string" && args[0].includes(content)) {
+        const heldAdd = vi.spyOn(backend, "addContent").mockImplementation(async (args) => {
+            if (args.content.includes(content)) {
                 markStoreHeld();
                 await storeReleased;
             }
-            return addBefore(...args);
-        }) as typeof addBefore;
+            return addBefore(args);
+        });
         // On current master stop() closes the DB under the held store: release it right then. A stop() that waits for
         // the store never gets here before it, and the store is released after a second instead
         const dbHandler = community._dbHandler;
@@ -427,7 +428,7 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
             ]);
         } finally {
             releaseStore();
-            kuboClient.add = addBefore;
+            heldAdd.mockRestore();
             dbHandler.destoryConnection = destoryConnectionBefore;
             await exchange.post.stop();
             // the next tests use the community started

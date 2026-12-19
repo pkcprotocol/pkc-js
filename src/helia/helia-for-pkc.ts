@@ -17,8 +17,16 @@ import { sha512 } from "multiformats/hashes/sha2";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { generateKeyPair } from "@libp2p/crypto/keys";
 import { createBlockstoreForLibp2pJsClient } from "../runtime/node/blockstore.js";
+import {
+    createHeliaHostStorage,
+    readForeignIpnsRecord,
+    readHostIpnsRecord,
+    type HeliaHostStorage
+} from "../runtime/node/helia-host/host-storage.js";
+import { afterAutoTlsNodeStarted, autoTlsIsWanted, autoTlsLibp2pOptions } from "../runtime/node/helia-host/auto-tls.js";
+import { TieredBlockstore } from "./tiered-blockstore.js";
 import { LruBlockstore } from "./lru-blockstore.js";
-import { delegatedRoutingV1HttpApiClientContentRouting } from "@helia/delegated-routing-v1-http-api-client";
+import { delegatedRoutingV1HttpApiClientContentRouting } from "@pkcprotocol/delegated-routing-v1-http-api-client";
 import { NotFoundError, type AbortOptions, type Connection } from "@libp2p/interface";
 import { unixfs } from "@helia/unixfs";
 import { fetch as libp2pFetch } from "@libp2p/fetch";
@@ -30,9 +38,11 @@ import { EventEmitter } from "events";
 import type { HeliaWithLibp2pPubsub, IpnsPushChannelState, IpnsRecordArrivalListener } from "./types.js";
 import { PKCError } from "../pkc-error.js";
 import { Libp2pJsClient } from "./libp2pjsClient.js";
+import { HostedTopics } from "./hosted-topics.js";
 import {
     BITSWAP_SESSION_STALLED_GET_FAILOVER_MS,
     cacheIpnsRecordInPubsubLocalStore,
+    newestHeldForeignIpnsRecord,
     readFreshCachedIpnsRecordFromPubsubLocalStore,
     connectToPubsubPeers,
     directFetchIpnsRecordFromProviders,
@@ -45,7 +55,7 @@ import {
 import type { IpnsPubsubLocalStore, ProviderReachability } from "./util.js";
 import { createDefaultDialTransportGater } from "./dial-transport-filter.js";
 import { pkcDialAddressSorter } from "./dial-address-sorter.js";
-import { binaryKeyToPubsubTopic, ipnsNameToIpnsOverPubsubTopic } from "../util.js";
+import { binaryKeyToPubsubTopic, ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKeyCid } from "../util.js";
 
 // How many topic subscriptions of ONE peer the gossipsub of a libp2p-js client keeps track of, as a memory budget:
 // each topic costs its length plus about 1 KiB, so 8 MiB is roughly 8000 topics. Subscriptions past the budget are
@@ -114,9 +124,13 @@ function deleteLeftoverDelegatedRoutingCache(log: Logger) {
         .catch((e: unknown) => log.trace("Failed to delete leftover delegated-routing cache", DELEGATED_ROUTING_CACHE_NAME, e));
 }
 
+// Options of `libp2p.contentRouting.provide()` on a pkc-js node. Cids provided in the same tick share a request, so one failed
+// request reports the same `error` object once per cid it carried.
+export type ProvideToRoutersOptions = AbortOptions & { onRouterFailure?: (failure: { routerUrl: string; error: unknown }) => void };
+
 // TODO can you verify if we're already content who has a specific and we fetch the CID even though http router says it has no providers, it should be able to load the CID
 function getDelegatedRoutingFields(routers: string[], log: Logger) {
-    // @helia/delegated-routing-v1-http-api-client 8.x: the raw client returned by
+    // @helia/delegated-routing-v1-http-api-client 8.x and our fork of it: the raw client returned by
     // delegatedRoutingV1HttpApiClient() no longer exposes the libp2p contentRouting/peerRouting
     // symbols, so putting it in `services` would silently register zero content routers
     // (libp2p then throws NoContentRoutersError on findProviders). Use the dedicated
@@ -162,6 +176,18 @@ function getDelegatedRoutingFields(routers: string[], log: Logger) {
                 } catch (e) {
                     if (options?.signal?.aborted) return;
                     log.trace("Content router", routerUrl, "errored during findProviders; treating it as returning no providers", e);
+                }
+            };
+
+            // libp2p's provide() settles on the first router that fails, whatever the others answer. A caller that passes
+            // onRouterFailure is told of each router's failure instead, and waits for every router (issue #708).
+            const originalProvide = routing.provide.bind(routing);
+            routing.provide = async (cid: CID, options?: ProvideToRoutersOptions) => {
+                try {
+                    await originalProvide(cid, options);
+                } catch (error) {
+                    if (!options?.onRouterFailure) throw error;
+                    options.onRouterFailure({ routerUrl, error });
                 }
             };
             return routing;
@@ -221,6 +247,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
     // libp2p keeps gossipsub heartbeats, bitswap and open sockets alive past pkc.destroy().
     let startedHelia: HeliaWithLibp2pPubsub | undefined;
     let closeBlockstore = async () => {};
+    let hostStorage: HeliaHostStorage | undefined;
+    let hostBlockstore: TieredBlockstore | undefined;
 
     creatingLibp2pJsClients[pkcOptions.key] = (async () => {
         // Must run before libp2p exists: Chromium crashes the tab when @libp2p/webtransport aborts a
@@ -256,12 +284,36 @@ export async function createLibp2pJsClientOrUseExistingOne(
                 lruBlockstore.rebuildIndex().catch((e) => log.error("Failed to rebuild blockstore index for key", pkcOptions.key, e));
         }
 
+        // A node on Node with a dataPath can host communities (issue #708): it gets a blockstore tier for what its
+        // communities publish, a persistent datastore and a peer key. Not when the caller brought its own block or data
+        // storage, which it owns entirely.
+        const closeReaderBlockstore = closeBlockstore;
+        if (lruBlockstore && !pkcOptions.heliaOptions?.datastore) {
+            hostStorage = await createHeliaHostStorage({ dataPath: pkcOptions.dataPath, key: pkcOptions.key, log });
+            if (hostStorage) {
+                const storageToClose = hostStorage;
+                hostBlockstore = new TieredBlockstore({
+                    owned: hostStorage.owned,
+                    cache: lruBlockstore
+                });
+                closeBlockstore = async () => {
+                    await closeReaderBlockstore();
+                    await storageToClose.close();
+                };
+            }
+        }
+
+        // Needs the persistent datastore of a host: without one, every start would ask for a new certificate
+        const addressesOption = pkcOptions.libp2pOptions?.addresses ?? {};
+        const autoTlsOptions = hostStorage && autoTlsIsWanted(addressesOption) ? autoTlsLibp2pOptions(addressesOption) : undefined;
+
         const heliaLibp2pDefaults = libp2pDefaults();
         const mergedHeliaInit = {
             libp2p: {
-                // for now we're overwriting addresses
-                addresses: { listen: [] }, // TODO at some point we should use addresses, but right now it gets into an infinite loop with random walk
-                peerDiscovery: undefined,
+                // Listens on nothing, a node that can host communities included: opening a port is the caller's choice,
+                // made with libp2pOptions.addresses, which is spread below.
+                addresses: { listen: [] },
+                peerDiscovery: autoTlsOptions?.peerDiscovery,
                 // helia merges shallowly: setting `transports` overrides defaults entirely, so we re-spread helia's per-environment defaults and append per-runtime extras
                 transports: [...(heliaLibp2pDefaults.transports ?? []), ...extraLibp2pTransports],
                 // libp2p's ConnectionMonitor pings every peer every 10s; on ping-timeout it
@@ -288,17 +340,22 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // defaults. Spreading all of those in is wrong for a client-side node — we'd be
                     // hosting a circuit relay, doing external TLS issuance, port-forwarding, and
                     // querying the public IPFS network in addition to the routers the user configured.
-                    // Keep the service map narrow and explicit. (See review notes 2026-05-08.)
+                    // Keep the service map narrow and explicit. (See review notes 2026-05-08.) A host that listens for
+                    // WebSockets gets autoTLS and what it depends on (runtime/node/helia-host/auto-tls.ts).
                     identify: identify(),
                     // Both limits are per connected peer: how many of ITS topic subscriptions we remember, and how
                     // many it may announce in one message (see GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER).
                     pubsub: gossipsub({
                         maxTopicBytesPerPeer: GOSSIPSUB_MAX_TOPIC_BYTES_PER_PEER,
-                        decodeRpcLimits: GOSSIPSUB_DECODE_RPC_LIMITS
+                        decodeRpcLimits: GOSSIPSUB_DECODE_RPC_LIMITS,
+                        // By default, more than 13 peers behind one IP address are all ignored: readers on one mobile
+                        // network, or every reader of a host behind a reverse proxy. Kubo scores nobody (issue #708)
+                        scoreParams: { IPColocationFactorWeight: 0 }
                     }),
                     // powers @helia/ipns pubsub fast-path: fetch latest record from new topic peers (PR ipfs/helia#906)
                     fetch: libp2pFetch(),
                     ...getDelegatedRoutingFields(pkcOptions.httpRoutersOptions, log),
+                    ...autoTlsOptions?.services,
                     ...pkcOptions.libp2pOptions?.services
                 }
             },
@@ -307,7 +364,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
             // blockstore and only `helia.gc()` (pin-based, and we pin nothing) or dropping the whole
             // instance ever removes one, so an unbounded store grows for the life of the process.
             // See pkc-js#240 for the measurement behind the cap.
-            blockstore: lruBlockstore,
+            blockstore: hostBlockstore ?? lruBlockstore,
+            ...(hostStorage ? { datastore: hostStorage.datastore } : {}),
             ...pkcOptions.heliaOptions
         } as NonNullable<Libp2pJsClient["_mergedHeliaOptions"]>;
 
@@ -340,7 +398,13 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // handling when the caller supplies heliaOptions.datastore: it may persist, and the key stored in it keeps the
         // peer id across restarts (reading it still needs WebCrypto).
         const generateKeyHere = !mergedLibp2pInit?.privateKey && !heliaLightInit.datastore;
-        const libp2pInit = generateKeyHere ? { ...mergedLibp2pInit, privateKey: await generateKeyPair("Ed25519") } : mergedLibp2pInit ?? {};
+        // A host's key is its own, kept in its datastore (host-storage.ts), so its peer id survives restarts
+        const libp2pInit =
+            hostStorage && !mergedLibp2pInit?.privateKey
+                ? { ...mergedLibp2pInit, privateKey: hostStorage.privateKey }
+                : generateKeyHere
+                  ? { ...mergedLibp2pInit, privateKey: await generateKeyPair("Ed25519") }
+                  : mergedLibp2pInit ?? {};
         const heliaWithLibp2p = withLibp2p(
             createHeliaLight({
                 ...heliaLightInit,
@@ -364,6 +428,8 @@ export async function createLibp2pJsClientOrUseExistingOne(
         // half-started and must still be stopped by the catch below.
         startedHelia = helia;
         await helia.start();
+        if (autoTlsOptions && hostStorage)
+            await afterAutoTlsNodeStarted({ libp2p: helia.libp2p, datastore: hostStorage.datastore, addresses: addressesOption, log });
 
         log("Initialized libp2pjs helia with key", pkcOptions.key, "peer id", helia.libp2p.peerId.toString());
 
@@ -755,6 +821,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
         const stopController = new AbortController();
         const WARMUP_MAX_PEERS = 4;
         const warmupPromisesByTopic = new Map<string, Promise<void>>();
+        const hostedTopics = new HostedTopics();
         const warmupForTopic = (topic: string, options?: { signal?: AbortSignal }): Promise<void> => {
             if (helia.libp2p.services.pubsub.getSubscribers(topic).length > 0) return Promise.resolve();
             const existing = warmupPromisesByTopic.get(topic);
@@ -762,18 +829,22 @@ export async function createLibp2pJsClientOrUseExistingOne(
             // The final stop() ends a warmup that is still running (issue #541). A warmup started without a
             // caller signal (the IPNS resolver's, for a name nobody is subscribed to) otherwise waits out its
             // 10 s subscriber timeout on a stopped node, with its timer, poll interval and findProviders query.
-            const p = connectToPubsubPeers({
-                helia,
-                pubsubTopic: topic,
-                maxPeers: WARMUP_MAX_PEERS,
-                options,
-                stopSignal: stopController.signal,
-                log: pubsubLog
-            })
-                .then(() => undefined)
-                .finally(() => {
-                    warmupPromisesByTopic.delete(topic);
+            const p = (async () => {
+                // A node hosting a community announces the routing cid of each of its topics (issue
+                // #708): readers find it and connect to it, so it needs no peers to subscribe, and the only provider
+                // it could dial is itself. Without this its own start() fails while nobody else is on the topic.
+                if (hostedTopics.has(pubsubTopicToDhtKeyCid(topic).toString())) return;
+                await connectToPubsubPeers({
+                    helia,
+                    pubsubTopic: topic,
+                    maxPeers: WARMUP_MAX_PEERS,
+                    options,
+                    stopSignal: stopController.signal,
+                    log: pubsubLog
                 });
+            })().finally(() => {
+                warmupPromisesByTopic.delete(topic);
+            });
             warmupPromisesByTopic.set(topic, p);
             return p;
         };
@@ -829,6 +900,33 @@ export async function createLibp2pJsClientOrUseExistingOne(
                         // previous call; nocache: true bypasses the cache entirely (explicit
                         // refresh, kubo semantics). A cache read failure must never fail the
                         // resolve, so any error falls through to the network path.
+                        // A name this node publishes (a community it hosts): it holds the latest record itself, as
+                        // Kubo's namesys does, and nobody else may have it yet (issue #708)
+                        const ownRecordBytes = hostStorage ? readHostIpnsRecord(hostStorage, currentName) : undefined;
+                        if (ownRecordBytes) {
+                            log.trace("Serving IPNS record for", currentName, "from this node's own records");
+                            yield unmarshalIPNSRecord(ownRecordBytes).value;
+                            return;
+                        }
+
+                        // A name this node serves for its owner (an anchor): the owner may have published a newer record
+                        // elsewhere, so the network is asked as for any name. What this node holds is the answer when
+                        // nobody else has the name, or has only an older record.
+                        const foreignRecord = hostStorage ? readForeignIpnsRecord(hostStorage, currentName) : undefined;
+                        const heldRecordNewerThan = async (networkRecordBytes: Uint8Array | undefined) => {
+                            if (!foreignRecord) return undefined;
+                            const held = await newestHeldForeignIpnsRecord({
+                                localStore: ipnsPubsubLocalStore,
+                                routingKey,
+                                foreignRecord
+                            });
+                            if (!held) return undefined;
+                            const heldRecord = unmarshalIPNSRecord(held);
+                            return !networkRecordBytes || heldRecord.sequence > unmarshalIPNSRecord(networkRecordBytes).sequence
+                                ? heldRecord
+                                : undefined;
+                        };
+
                         if (options?.nocache !== true && helia.libp2p.services.pubsub.getTopics().includes(ipnsPubsubTopic)) {
                             try {
                                 const cachedRecord = await readFreshCachedIpnsRecordFromPubsubLocalStore({
@@ -946,7 +1044,7 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                             cacheErr
                                         );
                                     }
-                                    yield record.value;
+                                    yield ((await heldRecordNewerThan(direct.recordBytes)) ?? record).value;
                                     return;
                                 }
                                 directFetchOutcome = {
@@ -968,6 +1066,13 @@ export async function createLibp2pJsClientOrUseExistingOne(
                                 };
                                 log.trace("Direct IPNS fetch path errored for", ipnsPubsubTopic, directErr);
                             }
+                        }
+
+                        const heldRecord = await heldRecordNewerThan(undefined);
+                        if (heldRecord) {
+                            log.trace("No peer served IPNS record for", currentName, "- answering with the one this node serves for it");
+                            yield heldRecord.value;
+                            return;
                         }
 
                         // Fallback: legacy warmup + router.get() loop.
@@ -1219,15 +1324,30 @@ export async function createLibp2pJsClientOrUseExistingOne(
                     // tearing down a subscription owned by another caller.
                     const wasAlreadySubscribed = helia.libp2p.services.pubsub.getTopics().includes(topic);
                     if (!wasAlreadySubscribed) helia.libp2p.services.pubsub.subscribe(topic);
+                    // A subscriber on this same node: a community hosted here, or a publication waiting for its
+                    // challenge (issue #708). Kubo hands a node's own messages to its own subscribers, and the
+                    // pkc RPC server relies on it to publish for its clients to the communities it hosts. Gossipsub
+                    // does not (emitSelf is off, so other peers' copies are not echoed back either).
+                    const hasLocalSubscriber = pubsubEventHandler.listenerCount(topic) > 0;
                     try {
                         await warmupForTopic(topic, options);
-                        const res = await helia.libp2p.services.pubsub.publish(topic, data);
-                        log(
-                            "Published new data to pubsub topic (string, e.g. community address)",
-                            topic,
-                            "Direct gossipsub recipients (libp2p peer IDs, NOT signer/community addresses):",
-                            res.recipients.map((p) => p.toString())
-                        );
+                        try {
+                            const res = await helia.libp2p.services.pubsub.publish(topic, data);
+                            log(
+                                "Published new data to pubsub topic (string, e.g. community address)",
+                                topic,
+                                "Direct gossipsub recipients (libp2p peer IDs, NOT signer/community addresses):",
+                                res.recipients.map((p) => p.toString())
+                            );
+                        } catch (e) {
+                            // Nobody else on the topic is not a failure when the subscriber is here
+                            if (!(hasLocalSubscriber && e instanceof Error && e.message.includes("NoPeersSubscribedToTopic"))) throw e;
+                        }
+                        if (hasLocalSubscriber) {
+                            const localMessage = { data, topic, type: "signed", from: helia.libp2p.peerId };
+                            // After this call returns, as a message arriving from the network would
+                            setTimeout(() => pubsubEventHandler.emit(topic, localMessage), 0);
+                        }
                     } finally {
                         if (!wasAlreadySubscribed) helia.libp2p.services.pubsub.unsubscribe(topic);
                     }
@@ -1396,6 +1516,15 @@ export async function createLibp2pJsClientOrUseExistingOne(
                             );
                     }
 
+                    // The communities this node hosts: their timers and requests end before the storage they read closes
+                    for (const onStop of clientFromMap._host?.onStop ?? []) {
+                        try {
+                            await onStop();
+                        } catch (e) {
+                            log.error("Error ending a community host's work before stopping helia", e);
+                        }
+                    }
+
                     // Force-reset open transport connections before stopping helia. helia.stop()
                     // closes them gracefully (the TCP transport calls socket.destroySoon(), which waits
                     // for the peer's FIN), so a slow or unresponsive remote peer can leave the underlying
@@ -1453,7 +1582,11 @@ export async function createLibp2pJsClientOrUseExistingOne(
             countOfUsesOfInstance: 1,
             libp2pJsClientsOptions: pkcOptions,
             key: pkcOptions.key,
-            ipnsPushChannel
+            ipnsPushChannel,
+            host:
+                hostStorage && hostBlockstore
+                    ? { storage: hostStorage, blockstore: hostBlockstore, ipnsPubsubRouter, hostedTopics, onStop: [] }
+                    : undefined
         };
 
         const client = new Libp2pJsClient(fullInstanceWithOptions);
