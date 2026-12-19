@@ -438,6 +438,7 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
 
         if (signal?.aborted) throw new BackupAbortError();
 
+        removeExportRecordsFromBackup(partialPath);
         if (!includePrivateKey) {
             await scrubPrivateKeyFromBackup(partialPath);
             if (signal?.aborted) throw new BackupAbortError();
@@ -446,11 +447,9 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
         const { size, sha256 } = await statAndHashFile(partialPath, signal);
         if (signal?.aborted) throw new BackupAbortError();
 
+        // The backup is made from here on, whatever is cancelled meanwhile. It may have replaced an older one, so
+        // removing it would leave the caller with neither
         await fsPromises.rename(partialPath, destPath);
-        if (signal?.aborted) {
-            await fsPromises.unlink(destPath);
-            throw new BackupAbortError();
-        }
 
         return { size, sha256 };
     } catch (err) {
@@ -485,6 +484,38 @@ function isKeyvSignerPayload(v: unknown): v is KeyvSignerPayload {
 // The pseudonymityAliases table stores per-comment aliasPrivateKey values and is intentionally
 // NOT scrubbed — those keys belong to the alias identities themselves and are part of the
 // publication record, not the community's own signing material.
+// Whether a backup file holds the community's private key. The file itself is asked and not its export record: a path
+// can be written again by a later export, and a file outlives its record. One that can't be read is taken to hold it
+export function backupHoldsPrivateKey(filePath: string): boolean {
+    try {
+        const db = new Database(filePath, { fileMustExist: true, readonly: true });
+        try {
+            const row = db.prepare("SELECT value FROM keyv WHERE key = ?").get("keyv:" + STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]) as
+                | { value: string }
+                | undefined;
+            if (!row) return false;
+            const parsed: unknown = JSON.parse(row.value);
+            if (!isKeyvSignerPayload(parsed)) return true;
+            const { signer } = parsed.value;
+            return signer?.privateKey !== undefined || signer?.ipfsKey !== undefined;
+        } finally {
+            db.close();
+        }
+    } catch {
+        return true;
+    }
+}
+
+// The list of earlier exports names files of this node, and an export's id is all it takes to download it
+function removeExportRecordsFromBackup(dbPath: string): void {
+    const db = new Database(dbPath, { fileMustExist: true });
+    try {
+        db.prepare("DELETE FROM keyv WHERE key = ?").run("keyv:" + STORAGE_KEYS[STORAGE_KEYS.EXPORTS]);
+    } finally {
+        db.close();
+    }
+}
+
 async function scrubPrivateKeyFromBackup(dbPath: string): Promise<void> {
     const db = new Database(dbPath, { fileMustExist: true });
     try {

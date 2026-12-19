@@ -32,7 +32,8 @@ export function exportsStateOf(
 
 function isInCommunitiesDirectory({ filePath, dataPath }: { filePath: string; dataPath: string }): boolean {
     const communitiesDirectory = normalizeRegistryDataPath(path.join(dataPath, "communities"))!;
-    return normalizeRegistryDataPath(path.dirname(path.resolve(filePath))) === communitiesDirectory;
+    const relative = path.relative(communitiesDirectory, normalizeRegistryDataPath(path.dirname(path.resolve(filePath)))!);
+    return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 export async function exportCommunityEmbedded(
@@ -54,7 +55,7 @@ export async function exportCommunityEmbedded(
     const exportId = uuidV4();
     const destPath = options.exportPath ? path.resolve(options.exportPath) : path.join(pkc.dataPath, "exports", `${exportId}.sqlite`);
     const includePrivateKey = options.includePrivateKey === true;
-    // Any path in the directory of the live databases, not only this community's: a file there is the database of the
+    // Any path below the directory of the live databases, not only this community's: a file there is the database of the
     // community of that name, which may be another one, or this one after a rename that happens while the export waits
     if (isInCommunitiesDirectory({ filePath: destPath, dataPath: pkc.dataPath }))
         throw new PKCError("ERR_EXPORT_PATH_TARGETS_LIVE_DB", { communityAddress: community.address, exportPath: destPath });

@@ -106,6 +106,7 @@ import type {
     ChallengeRequestBeingHandled
 } from "./local-community/exchange-end.js";
 import { exportCommunityEmbedded, exportsStateOf } from "./local-community/export.js";
+import { backupHoldsPrivateKey } from "../util.js";
 import { findStateOfExport, type CommunityExportsState } from "./local-community/export-state.js";
 import type {
     CommunityExportRecord,
@@ -603,6 +604,10 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // For the RPC server, which follows and downloads exports without an instance of the community
     _getExportsState(): CommunityExportsState | undefined {
         return exportsStateOf(this);
+    }
+
+    static _backupHoldsPrivateKey(filePath: string): boolean {
+        return backupHoldsPrivateKey(filePath);
     }
 
     static _findStateOfExport(opts: { dataPath: string; exportId: string }): CommunityExportsState | undefined {

@@ -206,6 +206,8 @@ Steps:
 
 The hash is computed on the `.partial` file before the rename. Since the rename is a metadata-only operation on the same filesystem and is the very last step, the bytes hashed are the bytes that end up at `destPath`.
 
+The records of earlier exports are removed from every copy: they name files of the node that made it, and an `exportId` is a download capability.
+
 ### Private-key scrubbing (`includePrivateKey: false`)
 
 The signer lives inside the `internalCommunity` KeyV record. With the backup DB open as a second `better-sqlite3` connection, read that record, set `signer.privateKey = undefined` (and `signer.ipfsKey` if present), write it back, close.
@@ -243,7 +245,7 @@ The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it doubles as t
 
 - Config flag on the RPC server options: `allowPrivateKeyExport` (default `true` — matches private-RPC scope).
 - Server rejects any `includePrivateKey: true` request with `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` when `allowPrivateKeyExport` is `false`. The error message tells the operator to restart the RPC server with `allowPrivateKeyExport=true` to allow it.
-- With `allowPrivateKeyExport: false`, an export that holds the private key and was made in the server's process without RPC is neither listed by `exportsSubscribe` nor served over HTTP.
+- With `allowPrivateKeyExport: false`, an export that holds the private key and was made in the server's process without RPC is not listed by `exportsSubscribe`, and the HTTP endpoint answers 404 for any file that holds the key, whatever its record says.
 - Embedded pkc-js (no RPC server) always honors `includePrivateKey`.
 
 ### Recommended settings per deployment
@@ -271,13 +273,13 @@ Raw sqlite file (no wrapping).
 
 Sync errors (thrown from `community.export()`):
 - `ERR_COMMUNITY_NOT_LOCAL` — community doesn't correspond to a LocalCommunity on this daemon (shipped).
-- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` is in `<pkcDataPath>/communities/`, where every file is the live DB of the community of that name (shipped).
+- `ERR_EXPORT_PATH_TARGETS_LIVE_DB` — caller-supplied `exportPath` is below `<pkcDataPath>/communities/`, where every file is the live DB of the community of that name (shipped).
 - `ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED` — server refused an `includePrivateKey: true` request because `allowPrivateKeyExport` is `false`; the message instructs the operator to restart with `allowPrivateKeyExport=true` (shipped).
 - `ERR_EXPORT_PATH_NOT_SUPPORTED_OVER_RPC` — caller used an RPC client and passed `exportPath` (shipped).
 - `ERR_COMMUNITY_NOT_FOUND` — over RPC, neither `name` nor `publicKey` matches a community on the server (shipped).
 
 Async errors (recorded in `record.error.code`):
-- `ERR_EXPORT_CANCELLED` — recorded when an `AbortSignal` aborts an in-progress record (or when `pkc.destroy()` cancels in-flight exports). The signal is honored throughout the backup pipeline, including the post-backup scrub, hash, and rename steps.
+- `ERR_EXPORT_CANCELLED` — recorded when an `AbortSignal` aborts an in-progress record (or when `pkc.destroy()` cancels in-flight exports). The signal is honored throughout the backup pipeline, including the post-backup scrub and hash. The final rename is the point of no return: a cancellation during it leaves a finished export.
 - `ERR_EXPORT_COMMUNITY_DELETED` — the community was deleted before the export finished.
 - `ERR_EXPORT_SETTINGS_CHANGED` — the RPC server's settings were changed with `setSettings` before the export finished; export again.
 - `ERR_EXPORT_BACKUP_FAILED` — generic catch-all for `better-sqlite3.backup()` failures (disk full, source DB corruption, etc.); inspect `error.message` for specifics.

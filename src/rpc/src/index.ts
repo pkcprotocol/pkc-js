@@ -2464,7 +2464,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         // exact `<id>.sqlite` route, so a partial is never served.)
         let candidatePath: string | undefined;
         if (record) {
-            if (record.progress === 1 && record.url && !this._isExportHiddenFromClients(record))
+            if (record.progress === 1 && record.url)
                 try {
                     const parsed = new URL(record.url);
                     if (parsed.protocol === "file:") candidatePath = fileURLToPath(parsed);
@@ -2492,6 +2492,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             return;
         }
 
+        if (!this._allowPrivateKeyExport && LocalCommunity._backupHoldsPrivateKey(filePath)) {
+            httpLog("exports-http: GET /exports — refused a backup that holds a private key", exportId);
+            res.statusCode = 404;
+            res.end();
+            return;
+        }
+
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/vnd.sqlite3");
         res.setHeader("Content-Length", String(size));
@@ -2514,7 +2521,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // errors leave the record + file intact so the consumer can retry.
             if (streamErrored || !streamEnded || !res.writableEnded) return;
             // A backup the owner made at a path of their own choosing is theirs to remove
-            if (exportsState && !exportsState.isInExportsDirectory(filePath)) return;
+            if (exportsState && !exportsState.isDefaultBackupPath({ filePath, exportId })) return;
             if (exportsState) {
                 // Loaded community: prune the record and delete the file together.
                 exportsState.remove(exportId).catch((e) => httpLog.error("exports-http: Failed to cleanup downloaded export", exportId, e));

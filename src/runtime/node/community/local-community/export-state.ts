@@ -49,6 +49,7 @@ export class CommunityExportsState {
     readonly dataPath: string;
     readonly key: string;
     private _address: string;
+    private readonly _publicKey: string;
     private _log: Logger;
     private _records: CommunityExportRecord[] = [];
     private _listeners = new Set<ExportsListener>();
@@ -63,8 +64,9 @@ export class CommunityExportsState {
     // Exports of one community run one after the other
     queue: Promise<void> = Promise.resolve();
 
-    constructor({ dataPath, key, address, log }: { dataPath: string; key: string; address: string; log: Logger }) {
+    constructor({ dataPath, key, publicKey, address, log }: CommunityOfExports & { key: string }) {
         this.dataPath = dataPath;
+        this._publicKey = publicKey;
         this.key = key;
         this._address = address;
         this._log = log;
@@ -74,11 +76,13 @@ export class CommunityExportsState {
         return path.join(this.dataPath, "communities", this._address);
     }
 
-    // Where a backup goes unless the caller chose a path. The same directory can be spelled in several ways
-    isInExportsDirectory(filePath: string): boolean {
+    // Where the backup of this export goes unless the caller chose a path. The same directory can be spelled in several
+    // ways
+    isDefaultBackupPath({ filePath, exportId }: { filePath: string; exportId: string }): boolean {
         return (
+            path.basename(filePath) === `${exportId}.sqlite` &&
             normalizeRegistryDataPath(path.dirname(path.resolve(filePath))) ===
-            normalizeRegistryDataPath(path.join(this.dataPath, "exports"))
+                normalizeRegistryDataPath(path.join(this.dataPath, "exports"))
         );
     }
 
@@ -192,6 +196,7 @@ export class CommunityExportsState {
             try {
                 const keyv = new KeyvBetterSqlite3(db, { createTable: false });
                 db.transaction(() => {
+                    this._throwIfDbIsOfAnotherCommunity(keyv);
                     const stored = keyv.get<CommunityExportRecord[]>(EXPORTS_KEY) ?? [];
                     const untouched = stored.filter(({ exportId }) => !this._toRemove.has(exportId) && !this._toStore.has(exportId));
                     keyv.set(EXPORTS_KEY, [...untouched, ...this._records.filter(({ exportId }) => this._toStore.has(exportId))]);
@@ -209,6 +214,16 @@ export class CommunityExportsState {
 
     async cancelRunning(reason: ExportEndReason): Promise<void> {
         await Promise.all([...this.running.values()].map((cancel) => cancel(reason)));
+    }
+
+    // Another process can rename the community, and a community it makes later can take the old address
+    private _throwIfDbIsOfAnotherCommunity(keyv: KeyvBetterSqlite3) {
+        const stored = keyv.get<{ anchor?: { publicKey?: string }; signer?: { address?: string } }>(
+            STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]
+        );
+        const storedPublicKey = stored?.anchor?.publicKey ?? stored?.signer?.address;
+        if (storedPublicKey !== undefined && storedPublicKey !== this._publicKey)
+            throw new Error(`The database at ${this.dbPath} is of community ${storedPublicKey}, not of ${this._publicKey}`);
     }
 
     // A connection to copy the DB from. Waits for a rename to finish moving the file, and nothing is awaited between
@@ -307,7 +322,7 @@ export function getCommunityExportsState(community: CommunityOfExports & { store
     let state = liveStates.get(key)?.deref();
     const isNew = !state;
     if (!state) {
-        state = new CommunityExportsState({ dataPath, key, address, log });
+        state = new CommunityExportsState({ dataPath, key, publicKey: community.publicKey, address, log });
         track(state, key);
     }
     if (stored) state.load({ stored, address });
