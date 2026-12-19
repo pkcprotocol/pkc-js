@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import { Key } from "interface-datastore";
 import { unixfs } from "@helia/unixfs";
 import type { LocalCommunity } from "../../dist/node/runtime/node/community/local-community.js";
 import type { PKC } from "../../dist/node/pkc/pkc.js";
+import type { InputPKCOptions } from "../../dist/node/types.js";
 import type { Libp2pJsClient } from "../../dist/node/helia/libp2pjsClient.js";
 import { isHeliaHostTestMode } from "../../dist/node/test/test-util.js";
 import { itSkipIfRpc, describeSkipIfRpc } from "./conditional-tests.js";
@@ -91,4 +93,17 @@ export async function removeTreeFromHostIfAny({ pkc, address }: { pkc: PKC; addr
     const heliaHost = heliaHostOf(pkc);
     if (heliaHost) heliaHost.storage.datastore.delete(treeKeyOf(address));
     else await kuboOf(pkc).files.rm("/" + address, { recursive: true });
+}
+
+// The IPFS options for an RPC server of the test's own that hosts as this PKC does. On Helia it gets a node of its own: the
+// PKC's node keeps what it hosts under the PKC's dataPath, not the server's
+export function ipfsOptionsForRpcServer(pkc: PKC): Pick<InputPKCOptions, "kuboRpcClientsOptions" | "libp2pJsClientsOptions"> {
+    if (!heliaHostOf(pkc)) return { kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as InputPKCOptions["kuboRpcClientsOptions"] };
+    return {
+        kuboRpcClientsOptions: [],
+        libp2pJsClientsOptions: pkc.libp2pJsClientsOptions!.map((options) => ({
+            ...options,
+            key: `rpc-server-of:${options.key}:${randomUUID()}`
+        }))
+    };
 }
