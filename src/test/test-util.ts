@@ -808,8 +808,9 @@ async function heliaHostTestOptions(pkcOptions: InputPKCOptions | undefined): Pr
         ],
         libp2pJsClientsOptions: [
             {
-                // A host per dataPath (two PKCs on two dataPaths are two hosts), a node per reader
-                key: isReader ? `helia-reader-test:${uuidv4()}` : `helia-host-test:${pkcOptions?.dataPath ?? "default"}`,
+                // A host per dataPath (two PKCs on two dataPaths are two hosts), a node per reader. And a host per process: test
+                // files run in several at once on one default dataPath, where they would share a database and a peer id
+                key: isReader ? `helia-reader-test:${uuidv4()}` : `helia-host-test:${process.pid}:${pkcOptions?.dataPath ?? "default"}`,
                 libp2pOptions: {
                     connectionGater: { denyDialMultiaddr: async () => false },
                     addresses: { listen: isReader ? [] : ["/ip4/127.0.0.1/tcp/0"] }
