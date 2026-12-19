@@ -26,14 +26,15 @@ concurrency:
 
 jobs:
     test-node:
-        name: test-node-host-${{ matrix.host }}
+        name: test-node-host-${{ matrix.host }}-${{ matrix.part }}
         runs-on: ubuntu-latest
-        timeout-minutes: 45
+        timeout-minutes: 40
         strategy:
             fail-fast: false
             matrix:
                 # CI.yml covers Kubo for a pull request into master
                 host: ${{ fromJSON(github.base_ref == 'master' && '["helia"]' || '["helia", "kubo"]') }}
+                part: [1, 2, 3]
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-node@v4
@@ -53,10 +54,14 @@ jobs:
             - run: DEBUG="pkc*" npm run test:server:node 2>&1 | tee test_server.log & npm run test:server:wait-on
             - name: Run node tests (communities hosted on ${{ matrix.host }})
               id: run_tests
-              timeout-minutes: 38
+              timeout-minutes: 30
               env:
                   PKC_TEST_COMMUNITY_HOST: ${{ matrix.host }}
-              run: DEBUG="pkc*" PKC_CONFIGS=local-kubo-rpc node test/run-test-config.js --parallel --environment node --log-prefix test_node --per-test-logs "${{ runner.temp }}/per-test-logs" test/node
+                  # Enough for every test that works; one that cannot work on this host should not take minutes to say so
+                  VITEST_TIMEOUT: 90000
+              run: |
+                  files=$(git ls-files 'test/node/*.test.ts' | awk "NR % 3 == ${{ matrix.part }} - 1")
+                  DEBUG="pkc*" PKC_CONFIGS=local-kubo-rpc node test/run-test-config.js --parallel --environment node --log-prefix test_node --per-test-logs "${{ runner.temp }}/per-test-logs" $files
             - name: Print failed tests
               if: ${{ !success() && steps.run_tests.outcome != 'skipped' }}
               run: node .github/workflows/print-vitest-failures.cjs
@@ -64,7 +69,7 @@ jobs:
               if: ${{ always() && steps.run_tests.outcome != 'skipped' }}
               uses: actions/upload-artifact@v4
               with:
-                  name: vitest-host-${{ matrix.host }}
+                  name: vitest-host-${{ matrix.host }}-${{ matrix.part }}
                   path: .vitest-reports
                   include-hidden-files: true
                   if-no-files-found: ignore
@@ -72,7 +77,7 @@ jobs:
               if: ${{ !success() && steps.run_tests.outcome != 'skipped' }}
               uses: actions/upload-artifact@v4
               with:
-                  name: logs-host-${{ matrix.host }}
+                  name: logs-host-${{ matrix.host }}-${{ matrix.part }}
                   path: |
                       ${{ runner.temp }}/per-test-logs
                       test_server.log
