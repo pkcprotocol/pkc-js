@@ -699,6 +699,19 @@ export class DbHandler {
         this._db.exec(`CREATE INDEX IF NOT EXISTS idx_commentModerations_commentCid ON ${TABLES.COMMENT_MODERATIONS}(commentCid)`);
     }
 
+    // A reply never has a bucket. The other two partial indexes cover the small exception
+    // sets used by the purge scheduler and the count of visible comments.
+    private _createUpdateIndexes() {
+        this._db.exec(`
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_postBuckets
+                ON ${TABLES.COMMENT_UPDATES}(postUpdatesBucket, cid) WHERE postUpdatesBucket IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_disapproved
+                ON ${TABLES.COMMENT_UPDATES}(cid) WHERE approved = 0 OR approved = 'false';
+            CREATE INDEX IF NOT EXISTS idx_commentUpdates_removedOrEdited
+                ON ${TABLES.COMMENT_UPDATES}(cid) WHERE removed IS TRUE OR edit IS NOT NULL;
+        `);
+    }
+
     getDbVersion(): number {
         const result = this._db.pragma("user_version", { simple: true }) as number;
         return Number(result);
@@ -835,6 +848,7 @@ export class DbHandler {
             }
         }
 
+        this._createUpdateIndexes();
         this._createCommentsIndexes(); // idempotent; the migration loop above recreates the tables without them
         this._createAuthorIndexes();
         this._createPublicationIndexes();
@@ -2721,10 +2735,13 @@ export class DbHandler {
         const now = timestamp(); // All timestamps are in seconds
         const { clause: commentAddrClause, params: commentAddrParams } = this._communityIdentityClauseNamed("comments", "statsComments");
         const { clause: votesAddrClause, params: votesAddrParams } = this._communityIdentityClauseNamed("comments_for_votes", "statsVotes");
-        const removedCommentsClause = this._removedClause("cu_comments");
-        const deletedCommentsClause = this._deletedFromUpdatesClause("cu_comments");
-        const removedVotesClause = this._removedClause("cu_votes");
-        const deletedVotesClause = this._deletedFromUpdatesClause("cu_votes");
+        // The hidden set is normally tiny. Scan only removed or edited updates instead of probing
+        // every comment's update twice. cid is NOT NULL, and a comment with no update stays visible.
+        // The CASE keeps SQLite from parsing an unrelated community's edit before checking identity.
+        const hidden = `SELECT cu.cid FROM ${TABLES.COMMENT_UPDATES} cu
+            CROSS JOIN ${TABLES.COMMENTS} comments ON comments.cid = cu.cid
+            WHERE (cu.removed IS TRUE OR cu.edit IS NOT NULL)
+              AND CASE WHEN ${commentAddrClause} THEN cu.removed IS TRUE OR json_extract(cu.edit, '$.deleted') = 1 END`;
         const pendingCommentsClause = this._pendingApprovalClause("comments");
         type PostAndReplyCounts = Pick<
             CommunityStats,
@@ -2743,23 +2760,21 @@ export class DbHandler {
         >;
         const postAndReplyCountsQuery = `
             SELECT
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END), 0) AS hourPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END), 0) AS dayPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END), 0) AS weekPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END), 0) AS monthPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END), 0) AS yearPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth = 0 THEN 1 ELSE 0 END), 0) AS allPostCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END), 0) AS hourReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END), 0) AS dayReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END), 0) AS weekReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END), 0) AS monthReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END), 0) AS yearReplyCount,
-                COALESCE(SUM(CASE WHEN comments.depth > 0 THEN 1 ELSE 0 END), 0) AS allReplyCount
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR}) AS hourPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY}) AS dayPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK}) AS weekPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH}) AS monthPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR}) AS yearPostCount,
+                COUNT(*) FILTER (WHERE comments.depth = 0) AS allPostCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR}) AS hourReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY}) AS dayReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK}) AS weekReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH}) AS monthReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0 AND comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR}) AS yearReplyCount,
+                COUNT(*) FILTER (WHERE comments.depth > 0) AS allReplyCount
             FROM ${TABLES.COMMENTS} AS comments
-            LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
             WHERE ${commentAddrClause}
-              AND ${removedCommentsClause}
-              AND ${deletedCommentsClause}
+              AND comments.cid NOT IN (${hidden})
               AND ${pendingCommentsClause}
         `;
         const postAndReplyCounts = this._db.prepare(postAndReplyCountsQuery).get(commentAddrParams) as PostAndReplyCounts;
@@ -2772,42 +2787,31 @@ export class DbHandler {
             monthActive: number;
             yearActive: number;
         };
+        // An author is active in a window if their latest eligible comment or vote is inside it.
         const activeIdentityRowsQuery = `
             SELECT
                 activity.authorSignerAddress AS authorSignerAddress,
-                MAX(activity.hour_active) AS hourActive,
-                MAX(activity.day_active) AS dayActive,
-                MAX(activity.week_active) AS weekActive,
-                MAX(activity.month_active) AS monthActive,
-                MAX(activity.year_active) AS yearActive
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} AS hourActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.DAY} AS dayActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} AS weekActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} AS monthActive,
+                MAX(activity.timestamp) >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} AS yearActive
             FROM (
                 SELECT
                     comments.authorSignerAddress,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    comments.timestamp
                 FROM ${TABLES.COMMENTS} AS comments
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
                 WHERE ${commentAddrClause}
-                  AND ${removedCommentsClause}
-                  AND ${deletedCommentsClause}
+                  AND comments.cid NOT IN (${hidden})
                   AND ${pendingCommentsClause}
                 UNION ALL
                 SELECT
                     votes.authorSignerAddress,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    votes.timestamp
                 FROM ${TABLES.VOTES} AS votes
                 INNER JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_votes ON cu_votes.cid = comments_for_votes.cid
                 WHERE ${votesAddrClause}
-                  AND ${removedVotesClause}
-                  AND ${deletedVotesClause}
+                  AND votes.commentCid NOT IN (${hidden})
             ) AS activity
             GROUP BY activity.authorSignerAddress
         `;
@@ -2818,17 +2822,18 @@ export class DbHandler {
         type CanonicalActivity = Omit<ActiveIdentityRow, "authorSignerAddress">;
         const canonicalAddressesByAlias = new Map<string, string>();
         if (activeIdentityRows.length > 0) {
-            const uniqueActiveAddresses = [...new Set(activeIdentityRows.map((row) => row.authorSignerAddress))];
-            const aliasPlaceholders = uniqueActiveAddresses.map(() => "?").join(", ");
+            // Already grouped by address. Bind one array even when a large board has more active
+            // signers than SQLite permits parameters in one statement.
+            const activeAddresses = activeIdentityRows.map((row) => row.authorSignerAddress);
             const aliasesQuery = `
                 SELECT DISTINCT
                     comments.authorSignerAddress AS aliasSignerAddress,
                     alias.originalAuthorPublicKey AS originalAuthorPublicKey
                 FROM ${TABLES.PSEUDONYMITY_ALIASES} AS alias
-                INNER JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
-                WHERE comments.authorSignerAddress IN (${aliasPlaceholders})
+                CROSS JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
+                WHERE comments.authorSignerAddress IN (SELECT value FROM json_each(?))
             `;
-            const aliasRows = this._db.prepare(aliasesQuery).all(...uniqueActiveAddresses) as {
+            const aliasRows = this._db.prepare(aliasesQuery).all(JSON.stringify(activeAddresses)) as {
                 aliasSignerAddress: string;
                 originalAuthorPublicKey: string;
             }[];
@@ -3022,7 +3027,9 @@ export class DbHandler {
             WITH post_data AS (
                 SELECT c.cid, c.timestamp, cu.postUpdatesBucket AS current_bucket,
                     CASE ${caseClauses} ELSE ${maxBucket} END AS new_bucket
-                FROM ${TABLES.COMMENTS} as c INNER JOIN ${TABLES.COMMENT_UPDATES} as cu ON c.cid = cu.cid
+                -- Start with the partial index of bucketed posts. Looking up the bucket of every
+                -- comment instead probes all replies, which never have a bucket.
+                FROM ${TABLES.COMMENT_UPDATES} AS cu CROSS JOIN ${TABLES.COMMENTS} AS c ON c.cid = cu.cid
                 WHERE ${addrClause}
                   AND (c.pendingApproval IS NULL OR c.pendingApproval != 1)
                   AND cu.postUpdatesBucket IS NOT NULL AND cu.postUpdatesBucket != ?
@@ -3062,7 +3069,7 @@ export class DbHandler {
             FROM ${TABLES.COMMENT_UPDATES} cu
             INNER JOIN ${TABLES.COMMENTS} c ON c.cid = cu.cid
             LEFT JOIN first_disapproved fd ON fd.cid = cu.cid
-            WHERE (COALESCE(cu.approved, 1) = 0 OR cu.approved = 'false')
+            WHERE (cu.approved = 0 OR cu.approved = 'false')
         `
         ).get() as { firstDisapprovedAt: number | null } | undefined;
         return typeof row?.firstDisapprovedAt === "number" ? row.firstDisapprovedAt + retentionSeconds : undefined;
@@ -3076,7 +3083,7 @@ export class DbHandler {
         const row = this._prepareCached(
             `
             SELECT MIN(c.timestamp + cu.postUpdatesBucket) AS lastSecondInBucket
-            FROM ${TABLES.COMMENTS} as c INNER JOIN ${TABLES.COMMENT_UPDATES} as cu ON c.cid = cu.cid
+            FROM ${TABLES.COMMENT_UPDATES} AS cu CROSS JOIN ${TABLES.COMMENTS} AS c ON c.cid = cu.cid
             WHERE ${addrClause}
               AND (c.pendingApproval IS NULL OR c.pendingApproval != 1)
               AND cu.postUpdatesBucket IS NOT NULL AND cu.postUpdatesBucket != ?
@@ -3287,7 +3294,7 @@ export class DbHandler {
             FROM ${TABLES.COMMENT_UPDATES} cu
             INNER JOIN ${TABLES.COMMENTS} c ON c.cid = cu.cid
             LEFT JOIN first_disapproved fd ON fd.cid = cu.cid
-            WHERE (COALESCE(cu.approved, 1) = 0 OR cu.approved = 'false')
+            WHERE (cu.approved = 0 OR cu.approved = 'false')
               AND COALESCE(fd.first_disapproved_at, cu.updatedAt) <= ?
         `
             )
@@ -4422,8 +4429,8 @@ export class DbHandler {
         );
     }
 
-    // The posts whose CommentUpdate file was written to this postUpdates bucket and acknowledged. No index backs it:
-    // it is for the rare audit of a bucket MFS may have lost entries of, never for a hot path.
+    // The posts whose CommentUpdate file was written to this postUpdates bucket and acknowledged.
+    // Used to audit a bucket when MFS may have lost entries.
     queryPublishedPostCidsOfBucket(bucket: number): string[] {
         return this._db
             .prepare(`SELECT cid FROM ${TABLES.COMMENT_UPDATES} WHERE postUpdatesBucket = ? AND publishedToPostUpdatesMFS = 1`)
