@@ -207,8 +207,13 @@ describeSkipIfRpc("publish cycle steps that become due with time alone (issue #6
                 expect(dbHandler.queryNextWindowedReplySortChangeAt()).to.equal(dueAt);
                 setClock(dueAt - 1);
                 expect(flagged()).to.have.length(0);
+                expect(dbHandler.queryCidsToBeUpdatedByDepth().size).toBe(0);
+                expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(false);
                 setClock(dueAt);
                 expect(flagged()).to.deep.equal([post.cid]);
+                // No write since the checkpoint. The incremental probe and cycle must still run the window checks.
+                expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(true);
+                expect(dbHandler.queryCidsToBeUpdatedByDepth()).toEqual(new Map([[0, [post.cid]]]));
             });
 
         it("is due at the earliest reply to leave the shortest window, of several replies and two windows", () => {

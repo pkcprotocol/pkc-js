@@ -2,7 +2,8 @@ import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.
 import Logger from "@pkcprotocol/pkc-logger";
 import assert from "assert";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import type { CommentsTableRowInsert, CommentUpdatesTableRowInsert } from "../../../dist/node/publications/comment/types.js";
 import type { VotesTableRowInsert } from "../../../dist/node/publications/vote/types.js";
 import type { CommentEditsTableRowInsert } from "../../../dist/node/publications/comment-edit/types.js";
@@ -54,6 +55,7 @@ interface InsertCommentModerationOptions
     moderation?: CommentModerationsTableRowInsert["commentModeration"];
 }
 
+// The host SQLite connection and its temporary tables are unavailable over RPC.
 describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
     let dbHandler: DbHandler | undefined;
     let communityAddress: string;
@@ -63,14 +65,17 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
     const nextCid = (prefix = "QmTest"): string => `${prefix}${(cidCounter++).toString().padStart(4, "0")}`;
     const currentTimestamp = (): number => Math.floor(Date.now() / 1000);
 
-    async function createTestDbHandler(): Promise<DbHandler> {
+    async function createTestDbHandler({
+        dataPath,
+        verbose
+    }: { dataPath?: string; verbose?: Database.Options["verbose"] } = {}): Promise<DbHandler> {
         // No "." in it, so the community is addressed by key (isStringDomain) and a reply carrying another key belongs to
         // another community under the community identity rule (issue #401)
         communityAddress = `test-sub-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const fakePKC = { noData: true };
+        const fakePKC = { noData: !dataPath, dataPath };
         const fakeCommunity = { _log: testLog, address: communityAddress, _pkc: fakePKC };
         const handler = new DbHandler(fakeCommunity as DbHandler["_community"]);
-        await handler.initDbIfNeeded({ filename: ":memory:", fileMustExist: false });
+        await handler.initDbIfNeeded({ fileMustExist: false, verbose });
         await handler.createOrMigrateTablesIfNeeded();
         return handler;
     }
@@ -230,6 +235,17 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
     beforeEach(async () => {
         dbHandler = await createTestDbHandler();
         assert(dbHandler, "DbHandler failed to initialize");
+        // Cold, empty communities should not pay for the per-connection journal. Prime tracking
+        // with a real row, then clear it so every fixture still writes through the triggers.
+        expect(dbHandler.queryCidsToBeUpdatedByDepth().size).toBe(0);
+        expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(false);
+        const journalExists = () => dbHandler!._db.prepare("SELECT 1 FROM sqlite_temp_master WHERE name='changedComments'").get();
+        expect(journalExists()).toBeUndefined();
+        const seed = insertComment({ cid: "initial" });
+        expect(dbHandler.queryCidsToBeUpdatedByDepth()).toEqual(new Map([[0, [seed.cid]]]));
+        expect(journalExists()).toBeDefined();
+        dbHandler._db.prepare("DELETE FROM comments WHERE cid = ?").run(seed.cid);
+        expect(dbHandler.queryCidsToBeUpdatedByDepth().size).toBe(0);
     });
 
     afterEach(async () => {
@@ -240,7 +256,134 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
         cidCounter = 0;
     });
 
-    const commentCidsNeedingUpdate = (): string[] => dbHandler!.queryCommentsToBeUpdated().map((comment) => comment.cid);
+    const commentCidsNeedingUpdate = (): string[] => {
+        const full = dbHandler!.queryCommentsToBeUpdated();
+        const byDepth = new Map<number, string[]>();
+        for (const { cid, depth } of full) {
+            if (!byDepth.has(depth)) byDepth.set(depth, []);
+            byDepth.get(depth)!.push(cid);
+        }
+        expect(dbHandler!.queryHasCommentsToBeUpdated()).toBe(full.length > 0);
+        expect(dbHandler!.queryCidsToBeUpdatedByDepth()).toEqual(byDepth);
+        return full.map(({ cid }) => cid);
+    };
+
+    it("narrows both scheduler probes and cycles to changed comments without consuming work", async () => {
+        dbHandler!.destoryConnection();
+        const checks: string[] = [];
+        dbHandler = await createTestDbHandler({
+            verbose: (sql) => {
+                if (typeof sql === "string" && sql.startsWith("INSERT OR IGNORE INTO temp.commentsToUpdate")) checks.push(sql);
+            }
+        });
+        const post = insertComment();
+        insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
+        expect(dbHandler.queryCidsToBeUpdatedByDepth().size).toBe(0);
+        // An equality check against the full query alone would still pass if every scan took the fallback.
+        const expectIncremental = () => {
+            expect(checks.filter((sql) => sql.includes("IN (SELECT cid FROM temp.changedComments)"))).toHaveLength(5);
+            checks.length = 0;
+        };
+        checks.length = 0;
+        dbHandler.forceUpdateOnAllCommentsWithCid([post.cid]);
+        expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(true);
+        expectIncremental();
+        expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(true);
+        expectIncremental();
+        expect(dbHandler.queryCidsToBeUpdatedByDepth()).toEqual(new Map([[0, [post.cid]]]));
+        expectIncremental();
+        dbHandler.markCommentsAsPublishedToPostUpdates([post.cid]);
+        expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(false);
+        expectIncremental();
+    });
+
+    it("rechecks flat pages when only a grandchild changes after a clean checkpoint", () => {
+        const post = insertComment();
+        const parent = insertComment({ depth: 1, parentCid: post.cid, postCid: post.cid });
+        const leaf = insertComment({ depth: 2, parentCid: parent.cid, postCid: post.cid });
+        const at = currentTimestamp() + 10;
+        const published = { insertedAt: at, updatedAt: at, publishedToPostUpdatesMFS: 1 };
+        insertCommentUpdate(leaf, published);
+        insertCommentUpdate(parent, { ...published, childCount: 1, lastChildCid: leaf.cid });
+        insertCommentUpdate(post, {
+            ...published,
+            childCount: 1,
+            lastChildCid: parent.cid,
+            replies: JSON.stringify({ flat: { commentCids: [parent.cid, leaf.cid] } })
+        });
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        // Neither the immediate parent nor the leaf needs an update. Only the post embeds the stale entry.
+        insertCommentUpdate(leaf, { ...published, updatedAt: at + 1 });
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
+
+    it("falls back when a single vote expands beyond the journal and resumes after a clean cycle", async () => {
+        dbHandler!.destoryConnection();
+        let narrowed = 0;
+        dbHandler = await createTestDbHandler({
+            verbose: (sql) => {
+                if (typeof sql === "string" && sql.includes("IN (SELECT cid FROM temp.changedComments)")) narrowed++;
+            }
+        });
+        const db = dbHandler!._db;
+        const at = currentTimestamp() + 10;
+        const posts = db.transaction(() =>
+            Array.from({ length: 4097 }, () => {
+                const post = insertComment({ overrides: { authorSignerAddress: "shared" } });
+                insertCommentUpdate(post, { insertedAt: at, updatedAt: at, publishedToPostUpdatesMFS: 1 });
+                return post;
+            })
+        )();
+        const other = insertComment();
+        insertCommentUpdate(other, { insertedAt: at, updatedAt: at, publishedToPostUpdatesMFS: 1 });
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        insertVote(posts[0], { insertedAt: at });
+        const expected = posts.map((post) => post.cid);
+        expect(commentCidsNeedingUpdate()).toEqual(expected);
+        narrowed = 0;
+        expect(commentCidsNeedingUpdate()).toEqual(expected);
+        expect(narrowed).toBe(0); // The expanded result did not fit, so the next scan was full.
+        db.exec("DELETE FROM votes");
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        dbHandler!.forceUpdateOnAllCommentsWithCid([other.cid]);
+        narrowed = 0;
+        expect(commentCidsNeedingUpdate()).toEqual([other.cid]);
+        expect(narrowed).toBe(10); // Five narrowed checks in the probe and again in the cycle.
+    });
+
+    it("does not checkpoint an unfinished caller transaction", () => {
+        const post = insertComment();
+        const db = dbHandler!._db;
+        db.exec("BEGIN");
+        insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        db.exec("ROLLBACK");
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
+
+    it("retries unfinished work and notices changes after a clean cycle, including a removed child", () => {
+        const post = insertComment();
+        const reply = insertComment({ depth: 1, parentCid: post.cid, postCid: post.cid });
+        const at = currentTimestamp() + 10;
+        const publish = { insertedAt: at, updatedAt: at, publishedToPostUpdatesMFS: 1 };
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        insertCommentUpdate(reply, publish);
+        insertCommentUpdate(post, { ...publish, childCount: 1, lastChildCid: reply.cid });
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        const db = dbHandler!._db;
+        db.exec("SAVEPOINT probe");
+        insertVote(reply, { insertedAt: at });
+        db.exec("ROLLBACK TO probe; RELEASE probe");
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        insertVote(reply, { insertedAt: at });
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid, reply.cid]);
+        db.exec("DELETE FROM votes");
+        expect(commentCidsNeedingUpdate()).toEqual([]);
+        db.prepare("DELETE FROM commentUpdates WHERE cid = ?").run(reply.cid);
+        db.prepare("DELETE FROM comments WHERE cid = ?").run(reply.cid);
+        expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+    });
 
     it("includes comments that do not yet have a stored comment update row", async () => {
         const post = insertComment();
@@ -1493,6 +1636,83 @@ describeSkipIfRpc("db-handler.queryCommentsToBeUpdated", function () {
         expect(rows[1].signature).to.be.an("object");
         expect(rows[2].depth).to.equal(1);
         expect(rows[2].parentCid).to.equal(post.cid);
+    });
+
+    it.each(["probe", "cycle"])("retries on a fresh snapshot after a concurrent commit (%s)", async (mode) => {
+        mkdirSync(".tmp", { recursive: true });
+        const dataPath = mkdtempSync(".tmp/change-journal-");
+        dbHandler!.destoryConnection();
+        try {
+            let commit: (() => void) | undefined;
+            dbHandler = await createTestDbHandler({
+                dataPath,
+                verbose: (sql) => {
+                    if (typeof sql === "string" && sql.startsWith("INSERT OR IGNORE INTO temp.commentsToUpdate")) commit?.();
+                }
+            });
+            const tracked = insertComment();
+            const other = insertComment();
+            const published = { publishedToPostUpdatesMFS: 1 };
+            insertCommentUpdate(tracked, published);
+            insertCommentUpdate(other, published);
+            expect(commentCidsNeedingUpdate()).toEqual([]);
+            insertCommentUpdate(tracked, published);
+            // The writer commits during the first check. Both the current and following calls
+            // must see both rows, including the one that the TEMP triggers never saw.
+            const writer = new Database(dbHandler._db.name, { fileMustExist: true });
+            try {
+                commit = () => {
+                    commit = undefined;
+                    writer.exec("UPDATE commentUpdates SET publishedToPostUpdatesMFS = 0");
+                };
+                if (mode === "probe") expect(dbHandler.queryHasCommentsToBeUpdated()).toBe(true);
+                else expect(dbHandler.queryCidsToBeUpdatedByDepth()).toEqual(new Map([[0, [tracked.cid, other.cid]]]));
+                expect(commit).toBeUndefined();
+            } finally {
+                writer.close();
+            }
+            expect(commentCidsNeedingUpdate()).toEqual([tracked.cid, other.cid]);
+        } finally {
+            dbHandler?.destoryConnection();
+            dbHandler = undefined;
+            rmSync(dataPath, { recursive: true });
+        }
+    });
+
+    it("rebuilds the journal after another connection changed rows while the handler was closed", async () => {
+        mkdirSync(".tmp", { recursive: true });
+        const dataPath = mkdtempSync(".tmp/change-reopen-");
+        dbHandler!.destoryConnection();
+        try {
+            dbHandler = await createTestDbHandler({ dataPath });
+            const post = insertComment();
+            insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
+            expect(commentCidsNeedingUpdate()).toEqual([]);
+            const filename = dbHandler._db.name;
+            dbHandler.destoryConnection();
+            const writer = new Database(filename, { fileMustExist: true });
+            try {
+                writer.exec("UPDATE commentUpdates SET publishedToPostUpdatesMFS = 0");
+            } finally {
+                writer.close();
+            }
+            await dbHandler.initDbIfNeeded();
+            expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+            insertCommentUpdate(post, { publishedToPostUpdatesMFS: 1 });
+            expect(commentCidsNeedingUpdate()).toEqual([]);
+            dbHandler.forceUpdateOnAllCommentsWithCid([post.cid]);
+            expect(commentCidsNeedingUpdate()).toEqual([post.cid]);
+        } finally {
+            dbHandler?.destoryConnection();
+            dbHandler = undefined;
+            rmSync(dataPath, { recursive: true });
+        }
+    });
+
+    it("falls back to a full scan when a bulk write overflows the change journal", () => {
+        const cids = Array.from({ length: 4200 }, () => insertComment().cid);
+        expect(commentCidsNeedingUpdate()).toEqual(cids);
+        expect(commentCidsNeedingUpdate()).toEqual(cids);
     });
 
     it("queryCommentsByCids loads more cids than one statement's variable cap allows", async () => {
