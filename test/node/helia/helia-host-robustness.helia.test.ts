@@ -18,6 +18,7 @@ import {
 } from "../../../dist/node/runtime/node/community/ipfs-backend/helia-backend.js";
 import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKey } from "../../../dist/node/util.js";
 import { providePubsubTopicRoutingCidsIfNeeded } from "../../../dist/node/runtime/node/community/local-community/pubsub.js";
+import { resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { InputPKCOptions } from "../../../dist/node/types.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -146,6 +147,34 @@ describeSkipIfRpc("A Helia community host", () => {
 
         for (const community of communities) await backend.reprovideOnAddressChangeIfDue({ community }); // nothing new to say
         expect(router.acceptedProviderPublishCount).toBe(before + 1);
+    });
+
+    // A node waits for a peer before it subscribes to a topic it does not host. Nobody can be on the new topic yet: the
+    // record that names it is published by the cycle that was waiting, so every cycle failed from then on
+    it("listens on a pubsub topic it changes to while it runs, and announces it at once", async () => {
+        const pkc = await makePkc();
+        const community = await newCommunity(pkc);
+        await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true } });
+        const errors: Error[] = [];
+        community.on("error", (error) => errors.push(error));
+        await community.start();
+        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+
+        const listensAndAnnounces = async (topic: string) => {
+            await resolveWhenConditionIsTrue({
+                toUpdate: community,
+                predicate: async () => community.raw.communityIpfs?.pubsubTopic === topic
+            });
+            // An edit that lands during a cycle is in that cycle's record, and subscribed to by the next cycle
+            await vi.waitFor(() => expect(clientOf(pkc)._helia.libp2p.services.pubsub.getTopics()).to.include(topic), { timeout: 5_000 });
+            expect(router.hasProvidersFor(pubsubTopicToDhtKey(topic)), `${topic} was not announced`).to.be.true;
+        };
+        await community.edit({ pubsubTopic: "first-topic-708", settings: { challenges: [], disablePubsubChallengeExchange: false } });
+        await listensAndAnnounces("first-topic-708");
+        await community.edit({ pubsubTopic: "second-topic-708" });
+        await listensAndAnnounces("second-topic-708");
+        expect(clientOf(pkc)._helia.libp2p.services.pubsub.getTopics()).to.not.include("first-topic-708");
+        expect(errors).to.deep.equal([]);
     });
 
     it("looks for a community's peers again once it no longer hosts it, as after a move to another node", async () => {
