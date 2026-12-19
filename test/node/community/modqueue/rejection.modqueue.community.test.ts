@@ -19,6 +19,7 @@ import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-loca
 import type { SignerType } from "../../../../dist/node/signer/types.js";
 import type { CommentIpfsWithCidDefined } from "../../../../dist/node/publications/comment/types.js";
 import type { CreateCommentModerationOptions } from "../../../../dist/node/publications/comment-moderation/types.js";
+import { hostedPostUpdateSize, isPinnedByHost } from "../../../helpers/community-host.js";
 
 const remotePKCConfigs = getAvailablePKCConfigsToTestAgainst({ includeAllPossibleConfigOnEnv: true }).filter(
     (config) => config.testConfigCode !== "remote-pkc-rpc" // we're filtering RPC out because we can't reduce its timeout so tests take forever
@@ -269,17 +270,10 @@ for (const commentMod of commentModProps) {
                     `Rejecting a pending post with ${JSON.stringify(commentMod)} will ${shouldCommentBePurged ? "not" : ""} keep it in community.postUpdates`,
                     async () => {
                         const localMfsPath = `/${community.address}/postUpdates/86400/${commentToBeRejected.cid}/update`;
-                        const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
+                        const size = await hostedPostUpdateSize({ community: community as LocalCommunity, path: localMfsPath });
 
-                        try {
-                            const res = await kuboRpc.files.stat(localMfsPath); // this call needs to pass because file should exist
-
-                            if (!shouldCommentBePurged) expect(res.size).to.be.greaterThan(0);
-                            else expect.fail("call should not succeed");
-                        } catch (e) {
-                            if (shouldCommentBePurged) expect((e as Error).message).to.equal("file does not exist");
-                            else expect.fail("should not fail");
-                        }
+                        if (shouldCommentBePurged) expect(size, "the purged comment's file is still there").to.be.undefined;
+                        else expect(size).to.be.greaterThan(0);
                     }
                 );
 
@@ -615,12 +609,7 @@ for (const commentMod of commentModProps) {
             });
 
             itSkipIfRpc(`A rejected comment is not pinned to IPFS node`, async () => {
-                const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
-
-                // Collect all pinned CIDs
-                for await (const pin of kuboRpc.pin.ls()) {
-                    expect(pin.cid.toString()).to.not.equal(commentToBeRejected.cid); // pending comment should not be pinned in kubo
-                }
+                expect(await isPinnedByHost({ pkc, cid: commentToBeRejected.cid! })).to.be.false;
             });
 
             itSkipIfRpc(`Should not be able to fetch rejected comment with only its CID since it's not provided anymore`, async () => {
@@ -667,12 +656,7 @@ for (const commentMod of commentModProps) {
                 await community.start();
                 await updatePromise;
 
-                const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
-
-                // Collect all pinned CIDs
-                for await (const pin of kuboRpc.pin.ls()) {
-                    expect(pin.cid.toString()).to.not.equal(commentToBeRejected.cid); // pending comment should not be pinned in kubo
-                }
+                expect(await isPinnedByHost({ pkc, cid: commentToBeRejected.cid! })).to.be.false;
             });
         };
 

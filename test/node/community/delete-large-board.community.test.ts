@@ -9,6 +9,7 @@ import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { CommunityIpfsType } from "../../../dist/node/community/types.js";
 import { calculateIpfsCidV0 } from "../../../dist/node/util.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 // Issue #389: community.delete() on a board of a million comments ran Node's default 4 GB heap out. It collected
 // every comment's cid and page cids with one query into one array and one Set, then unpinned the Set. Deleting
@@ -77,14 +78,14 @@ describeSkipIfRpc("community.delete() of a board larger than one unpin slice (is
     it("holds at most one slice of the board at a time while unpinning every comment", async () => {
         expect(seededComments, "the board must span more than one slice for this test to mean anything").toBeGreaterThan(SLICE);
         const dbResults = recordLargestDbResult(community._dbHandler);
-        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+        const backend = getCommunityIpfsBackend(community);
         const unpinned = new Set<string>();
         let largestUnpinQueue = 0;
-        const originalPinRm = kuboClient.pin.rm.bind(kuboClient.pin);
-        vi.spyOn(kuboClient.pin, "rm").mockImplementation((cid, options) => {
-            unpinned.add(String(cid));
+        const originalUnpin = backend.unpin.bind(backend);
+        vi.spyOn(backend, "unpin").mockImplementation((args) => {
+            unpinned.add(args.cid);
             largestUnpinQueue = Math.max(largestUnpinQueue, community._dbHandler.countCidsQueuedForUnpin());
-            return originalPinRm(cid, options);
+            return originalUnpin(args);
         });
 
         await community.delete();
@@ -136,12 +137,12 @@ describeSkipIfRpc("community.delete() of a community that has published pages (i
             fetched.push(String(cid));
             throw new Error("delete() must not fetch pages");
         });
-        const kuboClient = community._clientsManager.getDefaultKuboRpcClient()._client;
+        const backend = getCommunityIpfsBackend(community);
         const unpinned = new Set<string>();
-        const originalPinRm = kuboClient.pin.rm.bind(kuboClient.pin);
-        vi.spyOn(kuboClient.pin, "rm").mockImplementation((cid, options) => {
-            unpinned.add(String(cid));
-            return originalPinRm(cid, options);
+        const originalUnpin = backend.unpin.bind(backend);
+        vi.spyOn(backend, "unpin").mockImplementation((args) => {
+            unpinned.add(args.cid);
+            return originalUnpin(args);
         });
 
         await community.delete();

@@ -1,4 +1,4 @@
-import { beforeAll, afterAll } from "vitest";
+import { beforeAll, afterAll, vi } from "vitest";
 import {
     mockPKC,
     createSubWithNoChallenge,
@@ -12,6 +12,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 describeSkipIfRpc(`Local community emits errors properly in the publish loop`, async () => {
     let pkc: PKCType;
@@ -47,7 +48,7 @@ describeSkipIfRpc(`Local community emits errors properly in the publish loop`, a
         }
     });
 
-    it(`community.start() emits errors if kubo API call  fails`, async () => {
+    it(`community.start() emits errors if its IPFS host fails to write the postUpdates`, async () => {
         const community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity;
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
@@ -56,18 +57,16 @@ describeSkipIfRpc(`Local community emits errors properly in the publish loop`, a
             errors.push(err as PKCError);
         });
 
-        const ipfsClient = community._clientsManager.getDefaultKuboRpcClient()!._client;
+        const backend = getCommunityIpfsBackend(community);
 
-        const originalCp = ipfsClient.files.cp.bind(ipfsClient.files);
-        ipfsClient.files.cp = () => {
-            throw Error("Failed to copy a file");
-        };
+        const failingWrite = vi.spyOn(backend, "writePostUpdatesBucket");
+        failingWrite.mockRejectedValue(Error("Failed to copy a file"));
         await publishRandomPost({ communityAddress: community.address, pkc: pkc });
 
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => errors.length === 3, eventName: "error" });
 
         await community.delete();
-        ipfsClient.files.cp = originalCp;
+        failingWrite.mockRestore();
         expect(errors.length).to.be.greaterThan(0);
 
         for (const error of errors) {
