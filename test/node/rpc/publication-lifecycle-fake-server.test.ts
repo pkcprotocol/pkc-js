@@ -272,6 +272,7 @@ describe("publications over RPC (fake RPC server)", () => {
 
         it("rejects after the server answered the first publish call with an error", async () => {
             const post = await createPost();
+            const events = recordEvents(post);
             server.holdResponsesTo("publishComment");
             const firstPublish = post.publish().then(
                 (): Error | undefined => undefined,
@@ -280,6 +281,10 @@ describe("publications over RPC (fake RPC server)", () => {
             await server.waitForHeldCall("publishComment");
             server.releaseHeldResponse("publishComment", { error: "stubbed publishComment failure" });
             expect(await firstPublish).to.be.instanceOf(Error);
+            expect(post.state).to.equal("stopped");
+            expect(post.publishingState).to.equal("failed");
+            expect(events).to.deep.equal(["statechange:publishing", "statechange:stopped", "publishingstatechange:failed"]);
+            expect(server.unsubscribedIds()).to.deep.equal([]);
 
             expect(await secondPublishErrorCode(post)).to.equal("ERR_PUBLICATION_PUBLISH_ALREADY_CALLED");
             expect(publishCommentCalls()).to.equal(1);
@@ -508,6 +513,21 @@ describe("publications over RPC (fake RPC server)", () => {
     });
 
     describe("stop() while the server is starting the publish", () => {
+        it("keeps the stopped result when the server later rejects the publish call", async () => {
+            const vote = await createVote();
+            const events = recordEvents(vote);
+            server.holdResponsesTo("publishVote");
+            const publishing = vote.publish();
+            await server.waitForHeldCall("publishVote");
+            await vote.stop();
+            server.releaseHeldResponse("publishVote", { error: "stubbed publishVote failure" });
+            await expect(publishing).rejects.toBeInstanceOf(Error);
+            expect(vote.state).to.equal("stopped");
+            expect(vote.publishingState).to.equal("stopped");
+            expect(events).to.deep.equal(["statechange:publishing", "statechange:stopped"]);
+            expect(server.unsubscribedIds()).to.deep.equal([]);
+        });
+
         it("drops the subscription the server returns afterwards and ignores its events", async () => {
             const post = await createPost();
             const events = recordEvents(post);

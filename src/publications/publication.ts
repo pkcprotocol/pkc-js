@@ -2006,17 +2006,22 @@ class Publication extends TypedEmitter<PublicationEvents> {
         try {
             return await this._publishAfterRegistering();
         } catch (e) {
-            // Not every throw reaches the funnel: pre-flight failures (_initCommunity, signing, the
-            // signature hook, the RPC publish call) reject before a challenge exchange exists, and
-            // _initCommunity does its own stopped/failed emission and rethrows. Without this we stay
-            // strongly referenced in _publishingPublications for the lifetime of the PKC, and
-            // destroy() later stops a publication that never started. Unregistering directly rather
-            // than through the funnel keeps the error path free of a redundant state emission and of
-            // a pubsub unsubscribe for a topic that was never subscribed. Deleting twice is a no-op,
-            // so the throw sites that do funnel are unaffected.
+            // Pre-flight and startup can reject before a subscription exists. Unregister directly
+            // so we don't unsubscribe from a topic we never joined. Sites that already ran teardown
+            // can safely unregister twice.
             this._unregisterFromPkcOncePublishWorkSettles();
-            // pkc.destroy() can no longer reach an unregistered publication, so end the run's waits here
             this._publishRunAbortController?.abort();
+            // A failed RPC call or provider lookup has spent the instance, unlike a pre-flight
+            // rejection. No exchange can finish it later. The caller gets the original rejection.
+            if (
+                this._isPublishSpent &&
+                this._rpcPublishSubscriptionId === undefined &&
+                Object.keys(this._challengeExchanges).length === 0 &&
+                this._claimPublishEnd("failure")
+            ) {
+                if (this.state === "publishing") this._setStateWithEmission("stopped");
+                this._updatePublishingStateWithEmission("failed");
+            }
             throw e;
         } finally {
             this._isPublishCallRunning = false;
