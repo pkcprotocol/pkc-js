@@ -135,7 +135,8 @@ describe("publication publishing over a stubbed pubsub provider", () => {
             requests: []
         };
         const clientsManager = post._clientsManager;
-        vi.spyOn(clientsManager, "pubsubSubscribeOnProvider").mockImplementation(async (_topic, handler) => {
+        vi.spyOn(clientsManager, "pubsubSubscribeOnProvider").mockImplementation(async (topic, handler, provider) => {
+            clientsManager.pubsubProviderSubscriptions[provider].push(topic);
             pubsub.handler = handler;
         });
         vi.spyOn(clientsManager, "pubsubUnsubscribeOnProvider").mockResolvedValue(undefined);
@@ -218,6 +219,108 @@ describe("publication publishing over a stubbed pubsub provider", () => {
 
     // The provider is listed once per pubsub client, and a single client twice
     const providerPubsubState = (post: Publication) => Object.values(post.clients.pubsubKuboRpcClients)[0].state;
+
+    describe("challenge request completion", () => {
+        it.each([false, true])("keeps the state reached before the request publish returned (answered: %s)", async (answer) => {
+            const { post, pubsub, events } = await createPostWithStubbedPubsub();
+            vi.mocked(post._clientsManager.pubsubPublishOnProvider).mockImplementationOnce(async (_topic, request) => {
+                await deliver(pubsub, await challengeFor({ request: request as ChallengeRequestMessageType, by: communitySigner }));
+                if (answer) await post.publishChallengeAnswers({ challengeAnswers: { "0": "2" } });
+            });
+
+            await post.publish();
+            const expected = answer ? "waiting-challenge-verification" : "waiting-challenge-answers";
+            expect(post.publishingState).to.equal(expected);
+            expect(providerPubsubState(post)).to.equal(expected);
+            expect(publishingStates(events)).not.to.include("waiting-challenge");
+            expect(events.filter((event) => event === "challengerequest")).to.have.length(1);
+        });
+
+        it.each(["generating", "subscribing"])("does not send a retry if the first request is challenged while %s", async (stage) => {
+            const { post, pubsub, events } = await createPostWithStubbedPubsub();
+            vi.useFakeTimers();
+            try {
+                await post.publish();
+                const challenge = await challengeFor({ request: pubsub.requests[0], by: communitySigner });
+                if (stage === "generating") {
+                    const publication = post as unknown as {
+                        _generateChallengeRequestToPublish: (provider: string, accepted: string[]) => Promise<ChallengeRequestMessageType>;
+                    };
+                    const generate = publication._generateChallengeRequestToPublish.bind(post);
+                    vi.spyOn(publication, "_generateChallengeRequestToPublish").mockImplementationOnce(async (...args) => {
+                        const request = await generate(...args);
+                        await deliver(pubsub, challenge);
+                        return request;
+                    });
+                } else {
+                    vi.mocked(post._clientsManager.pubsubSubscribeOnProvider).mockImplementationOnce(() => deliver(pubsub, challenge));
+                }
+                await vi.advanceTimersByTimeAsync(PUBLISH_TO_DIFFERENT_PROVIDER_SECONDS * 1000);
+                await vi.waitFor(() => expect(events).to.include("challenge"), { timeout: 5000, interval: 10 });
+                expect(pubsub.publishCalls).to.equal(1);
+                expect(post.publishingState).to.equal("waiting-challenge-answers");
+                expect(providerPubsubState(post)).to.equal("waiting-challenge-answers");
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+    });
+
+    describe("stop() from a pubsub provider's statechange listener", () => {
+        it("does not subscribe if stopped on subscribing-pubsub", async () => {
+            const { post } = await createPostWithStubbedPubsub();
+            let stopping: Promise<void> | undefined;
+            Object.values(post.clients.pubsubKuboRpcClients)[0].on("statechange", (state) => {
+                if (state === "subscribing-pubsub") stopping = post.stop();
+            });
+            await post.publish();
+            await stopping;
+            expect(post._clientsManager.pubsubSubscribeOnProvider).not.toHaveBeenCalled();
+            expect(post._clientsManager.pubsubPublishOnProvider).not.toHaveBeenCalled();
+            expect(post.publishingState).to.equal("stopped");
+        });
+
+        it.each([1, 2])("does not send request %i when its provider announces publishing-challenge-request", async (attempt) => {
+            const { post, pubsub, events } = await createPostWithStubbedPubsub();
+            let stopping: Promise<void> | undefined;
+            let announcements = 0;
+            Object.values(post.clients.pubsubKuboRpcClients)[0].on("statechange", (state) => {
+                if (state === "publishing-challenge-request" && ++announcements === attempt) stopping = post.stop();
+            });
+            vi.useFakeTimers();
+            try {
+                await post.publish();
+                // The watchdog retries on the same provider after the first request goes unanswered.
+                await vi.advanceTimersByTimeAsync(PUBLISH_TO_DIFFERENT_PROVIDER_SECONDS * 1000);
+                await vi.waitFor(() => expect(stopping).toBeDefined(), { timeout: 5000, interval: 10 });
+                await stopping;
+                expect(pubsub.publishCalls).to.equal(attempt - 1);
+                expect(events.filter((event) => event === "challengerequest")).to.have.length(attempt - 1);
+                expect(post.publishingState).to.equal("stopped");
+                expect(providerPubsubState(post)).to.equal("stopped");
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it("does not send the answer when the provider announces publishing-challenge-answer", async () => {
+            const { post, pubsub } = await createPostWithStubbedPubsub();
+            await post.publish();
+            await deliver(pubsub, await challengeFor({ request: pubsub.requests[0], by: communitySigner }));
+
+            let stopping: Promise<void> | undefined;
+            Object.values(post.clients.pubsubKuboRpcClients)[0].on("statechange", (state) => {
+                if (state === "publishing-challenge-answer") stopping = post.stop();
+            });
+            await expect(post.publishChallengeAnswers({ challengeAnswers: { "0": "2" } })).rejects.toMatchObject({
+                code: "ERR_PUBLICATION_CHALLENGE_EXCHANGE_ENDED"
+            });
+            await stopping;
+            expect(pubsub.publishCalls).to.equal(1);
+            expect(post.publishingState).to.equal("stopped");
+            expect(providerPubsubState(post)).to.equal("stopped");
+        });
+    });
 
     // Holds the given pubsub subscribe call (1-based) until the returned release() is called
     const holdSubscribeCall = (post: Publication, pubsub: { handler?: PubsubSubscriptionHandler }, callToHold: number) => {
