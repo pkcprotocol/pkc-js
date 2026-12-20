@@ -144,6 +144,96 @@ describe("leak: RPC client state for unmatched calls and notifications", () => {
         expect(releases).toEqual([101, 102]);
     });
 
+    it("reports an early notification decoding error without losing the successful subscription", async () => {
+        const releases: number[] = [];
+        server = await createScriptedServer((socket, message) => {
+            if (message.method === "unsubscribe") {
+                releases.push((message.params[0] as { subscriptionId: number }).subscriptionId);
+                socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { success: true } }));
+                return;
+            }
+            socket.send(notification(104, "error", { message: "stubbed error" }));
+            socket.send(notification(104, "update", "snapshot"));
+            socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { subscriptionId: 104 } }));
+        });
+        client = new PKCRpcClient(server.url, testLog);
+        const errors: unknown[] = [];
+        client.on("error", (error) => errors.push(error));
+        const decoder = client as unknown as { _deserializeRpcError: (payload: unknown) => Error };
+        vi.spyOn(decoder, "_deserializeRpcError").mockImplementationOnce(() => {
+            throw new Error("stubbed decoding failure");
+        });
+        const { subscriptionId } = await client.startCommunity({ publicKey: "12D3KooWFakePublicKeyForEarlyError" });
+        const received: string[] = [];
+        client.getSubscription(subscriptionId).on("update", (msg: { params: { result: string } }) => received.push(msg.params.result));
+        client.emitAllPendingMessages(subscriptionId);
+        expect(errors).toMatchObject([{ code: "ERR_RPC_CLIENT_FAILED_TO_HANDLE_SERVER_MESSAGE" }]);
+        expect(received).toEqual(["snapshot"]);
+        await client.unsubscribe(subscriptionId);
+        expect(releases).toEqual([104]);
+    });
+
+    it("keeps early and live delivery for a subscription started with rpcCall", async () => {
+        let connection!: WebSocket;
+        const calls: string[] = [];
+        server = await createScriptedServer((socket, message) => {
+            connection = socket;
+            calls.push(message.method);
+            if (message.method === "unsubscribe") {
+                socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { success: true } }));
+                return;
+            }
+            socket.send(notification(105, "update", "snapshot"));
+            socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { subscriptionId: 105 } }));
+        });
+        client = new PKCRpcClient(server.url, testLog);
+        const params = [{ publicKey: "12D3KooWFakePublicKeyForRawCall" }];
+        await expect(client.rpcCall("startCommunity", params)).resolves.toEqual({ subscriptionId: 105 });
+        const received: string[] = [];
+        client.getSubscription(105).on("update", (msg: { params: { result: string } }) => received.push(msg.params.result));
+        client.emitAllPendingMessages(105);
+        connection.send(notification(105, "update", "live"));
+        await vi.waitFor(() => expect(received).toEqual(["snapshot", "live"]));
+        await expect(client.rpcCall("unsubscribe", [{ subscriptionId: 105 }])).resolves.toEqual({ success: true });
+        expect(calls).toEqual(["startCommunity", "unsubscribe"]);
+        expect(client.subscriptionActive(105)).toBe(false);
+    });
+
+    it("destroy cancels the wait for an unanswered late unsubscribe", async () => {
+        let reply!: () => void;
+        let cleanupReceived = false;
+        server = await createScriptedServer((socket, message) => {
+            if (message.method === "unsubscribe") {
+                cleanupReceived = true;
+                return; // leave the cleanup call pending
+            }
+            reply = () => socket.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { subscriptionId: 103 } }));
+        });
+        client = new PKCRpcClient(server.url, testLog);
+        internals(client)._callTimeoutMs = 100;
+        await expect(client.startCommunity({ publicKey: "12D3KooWFakePublicKeyForDestroy" })).rejects.toMatchObject({
+            code: "ERR_RPC_CALL_TIMED_OUT"
+        });
+        internals(client)._callTimeoutMs = 300_000;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const log = vi.spyOn(testLog, "error");
+        try {
+            reply();
+            await vi.waitFor(() => expect(cleanupReceived).toBe(true));
+            const destroyed = client.destroy();
+            await vi.waitFor(() => expect(client?.state).toBe("stopped"));
+            await destroyed;
+            log.mockClear();
+            const timers = vi.getTimerCount();
+            await vi.advanceTimersByTimeAsync(300_000);
+            expect(log).not.toHaveBeenCalled();
+            expect(timers).toBe(0);
+        } finally {
+            log.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
     it("a rejected concurrent start cannot discard another pending start's snapshot", async () => {
         const requests: JsonRpcRequest[] = [];
         let connection: WebSocket | undefined;

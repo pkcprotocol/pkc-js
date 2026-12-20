@@ -94,6 +94,25 @@ const WEBSOCKET_READY_STATE_CLOSED = 3;
 const WEBSOCKET_CLOSE_NORMAL = 1000;
 const DESTROY_SOCKET_CLOSE_TIMEOUT_MS = 5_000;
 
+// The same RPC methods can also be started through the public rpcCall escape hatch.
+// An ordinary RPC result containing a number must never trigger late cleanup.
+const subscriptionMethods = [
+    "startCommunity",
+    "startedCommunitySubscribe",
+    "communityUpdateSubscribe",
+    "commentUpdateSubscribe",
+    "communitiesSubscribe",
+    "settingsSubscribe",
+    "exportsSubscribe",
+    "publishComment",
+    "publishCommentEdit",
+    "publishCommentModeration",
+    "publishVote",
+    "publishCommunityEdit"
+] as const;
+type SubscriptionMethod = (typeof subscriptionMethods)[number];
+const isSubscriptionMethod = (method: string): method is SubscriptionMethod => subscriptionMethods.some((name) => name === method);
+
 // Captured at module load so the deferred attach-and-replay (attachSubscriptionHandlersDeferred)
 // keeps working when a downstream app enables fake timers: vitest/jest replace the GLOBAL
 // setTimeout after modules are imported, so this bound reference stays the real timer and
@@ -131,7 +150,6 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     private _nextStart = 0;
     private _pendingStarts = new Set<number>();
     private _earlyNotifications = new Map<number, { latestStart: number; message: RpcSubscriptionNotification }[]>();
-    private _callSubscription!: (method: string, params: unknown[]) => Promise<unknown>;
     private _timeoutSeconds: number;
     private _callTimeoutMs: number;
 
@@ -145,7 +163,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     private _localIdByServerId: Map<number, number> = new Map();
     // How to re-issue each live subscription, keyed by local id
     // (startCommunity is re-issued as startedCommunitySubscribe, which never overrides a stop)
-    private _resubscribeCalls: Map<number, { method: string; params: unknown[] }> = new Map();
+    private _resubscribeCalls: Map<number, { method: SubscriptionMethod; params: unknown[] }> = new Map();
     // Publications in flight. The server stops them on disconnect, and re-publishing would start
     // a challenge exchange the user never saw, so they fail when the connection drops instead
     private _publishSubscriptionIds: Set<number> = new Set();
@@ -301,10 +319,10 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
             // Process error JSON from server into a PKCError instance
             const originalWebsocketCall = this._webSocketClient.call.bind(this._webSocketClient);
 
-            const call = async (args: Parameters<WebSocketClient["call"]>, subscribe: boolean) => {
+            this._webSocketClient.call = async (...args) => {
                 try {
-                    if (!subscribe) await this._init(); // _requestSubscription already waited before tracking the start
-                    const socket = subscribe ? this._currentSocket() : undefined;
+                    await this._init();
+                    const socket = isSubscriptionMethod(args[0]) ? this._currentSocket() : undefined;
                     const response = this._rejectIfConnectionIsLost(originalWebsocketCall(...args), args[0]);
                     return await pTimeout(response, {
                         milliseconds: this._callTimeoutMs,
@@ -312,7 +330,10 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                             // The caller's deadline (#195) doesn't cancel the server's work (#516 item 9).
                             if (socket)
                                 void this._releaseLateSubscription({ response, socket, call: originalWebsocketCall }).catch(
-                                    (cause: unknown) => this._log.error("Failed to release a late RPC subscription", cause)
+                                    (cause: unknown) => {
+                                        if (!this._destroyRequested && socket === this._currentSocket())
+                                            this._log.error("Failed to release a late RPC subscription", cause);
+                                    }
                                 );
                             throw new PKCError("ERR_RPC_CALL_TIMED_OUT", { rpcMethod: args[0], timeoutMs: this._callTimeoutMs });
                         }
@@ -330,8 +351,6 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                     throw typedError;
                 }
             };
-            this._webSocketClient.call = (...args) => call(args, false);
-            this._callSubscription = (method, params) => call([method, params], true);
         }
         // @ts-expect-error
         if (this._webSocketClient.ready) return;
@@ -505,8 +524,15 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                     if (!isRpcSubscriptionNotification(message)) return; // a response to a call, handled by rpc-websockets
                     const serverSubscriptionId = message.params.subscription;
                     const subscriptionId = this._localIdByServerId.get(serverSubscriptionId);
+                    if (subscriptionId === undefined && !this._pendingStarts.size) return;
+                    // Decode under the socket guard, before buffering. A bad notification must not
+                    // reject an otherwise successful start and leave its handle without an owner.
+                    if (message.params.event === "error") {
+                        const error = this._deserializeRpcError(message.params.result);
+                        delete (error as { stack?: string }).stack;
+                        message.params.result = error;
+                    }
                     if (subscriptionId === undefined) {
-                        if (!this._pendingStarts.size) return;
                         const early = this._earlyNotifications.get(serverSubscriptionId) ?? [];
                         early.push({ latestStart: this._nextStart, message });
                         this._earlyNotifications.set(serverSubscriptionId, early);
@@ -529,12 +555,6 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     private _dispatchNotification(subscriptionId: number, message: RpcSubscriptionNotification) {
         this._initSubscriptionEvent(subscriptionId);
 
-        // We need to parse error props into PKCErrors
-        if (message.params.event === "error" && !(message.params.result instanceof Error)) {
-            const error = this._deserializeRpcError(message.params.result);
-            delete (error as { stack?: string }).stack; // Need to delete locally generated stack traces
-            message.params.result = error;
-        }
         if (this._subscriptionEvents[subscriptionId].listenerCount(message.params.event) === 0)
             this._pendingSubscriptionMsgs[subscriptionId].push(message);
         else this._subscriptionEvents[subscriptionId].emit(message.params.event, message);
@@ -611,15 +631,16 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         this._earlyNotifications.delete(subscriptionId);
         // This is a wire ID, never a local handle. Send directly with a deadline so cleanup
         // cannot wait for a reconnect and unsubscribe an unrelated ID on a new connection.
-        await call("unsubscribe", [{ subscriptionId }], this._callTimeoutMs);
+        // Use the same close-aware wait as other calls. A transport timer would outlive destroy().
+        const cleanup = call("unsubscribe", [{ subscriptionId }]);
+        await pTimeout(this._rejectIfConnectionIsLost(cleanup, "unsubscribe"), { milliseconds: this._callTimeoutMs });
     }
 
-    private async _requestSubscription({ method, params }: { method: string; params: unknown[] }) {
-        await this._init();
+    private async _requestSubscription({ method, params }: { method: SubscriptionMethod; params: unknown[] }) {
         const start = ++this._nextStart;
         this._pendingStarts.add(start);
         try {
-            const result = parseRpcSubscriptionIdResult(await this._callSubscription(method, params));
+            const result = parseRpcSubscriptionIdResult(await this._webSocketClient.call(method, params));
             const early = this._earlyNotifications.get(result.subscriptionId) ?? [];
             this._earlyNotifications.delete(result.subscriptionId);
             return { result, earlyMessages: early.filter(({ latestStart }) => latestStart >= start).map(({ message }) => message) };
@@ -641,17 +662,17 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
 
     // Subscribe and remember how to re-issue the subscription on a new connection
     private async _subscribe(
-        method: string,
+        method: SubscriptionMethod,
         params: unknown[],
-        onReconnect: "resubscribe" | "fail",
-        resubscribeMethod: string = method
+        onReconnect: "resubscribe" | "fail" | "raw",
+        resubscribeMethod: SubscriptionMethod = method
     ): Promise<RpcSubscriptionIdResult> {
         const { result: res, earlyMessages } = await this._requestSubscription({ method, params });
         this._serverIdByLocalId.set(res.subscriptionId, res.subscriptionId);
         this._localIdByServerId.set(res.subscriptionId, res.subscriptionId);
         this._initSubscriptionEvent(res.subscriptionId);
         if (onReconnect === "resubscribe") this._resubscribeCalls.set(res.subscriptionId, { method: resubscribeMethod, params });
-        else this._publishSubscriptionIds.add(res.subscriptionId);
+        else if (onReconnect === "fail") this._publishSubscriptionIds.add(res.subscriptionId);
         for (const message of earlyMessages) this._dispatchNotification(res.subscriptionId, message);
         return res;
     }
@@ -1066,8 +1087,20 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     }
 
     async rpcCall(method: string, params: any[]): Promise<any> {
-        // This function can be used to call any function on the rpc server
-        const res = <any>await this._webSocketClient.call(method, params);
+        // Raw subscriptions also own early notifications, but are never automatically reissued.
+        if (isSubscriptionMethod(method)) return this._subscribe(method, params, "raw");
+        const res = await this._webSocketClient.call(method, params);
+        if (method === "unsubscribe") {
+            const id: unknown = params[0]?.subscriptionId;
+            // Drop a raw handle locally. Never follow a wire ID into an unrelated remapped subscription.
+            if (
+                typeof id === "number" &&
+                this._localIdByServerId.get(id) === id &&
+                !this._resubscribeCalls.has(id) &&
+                !this._publishSubscriptionIds.has(id)
+            )
+                await this.unsubscribe(id);
+        }
         return res;
     }
 
