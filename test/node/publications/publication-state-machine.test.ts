@@ -416,6 +416,41 @@ describe("publication publishing over a stubbed pubsub provider", () => {
             expect((await secondPublishError(post))?.code).to.equal("ERR_PUBLICATION_PUBLISH_ALREADY_CALLED");
         });
 
+        it("keeps a retry registered when the failed pre-flight's background community refresh settles", async () => {
+            const { post, pubsub } = await createPostWithStubbedPubsub();
+            const cached = post._community!;
+            post._community = undefined;
+            vi.spyOn(post, "_getCommunityCache").mockReturnValue(cached);
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => (release = resolve));
+            const refresh = vi.spyOn(pkc, "getCommunity").mockImplementation(async () => {
+                await gate;
+                throw new Error("stubbed refresh failure");
+            });
+            vi.spyOn(post as unknown as { _validateSignatureHook: () => Promise<void> }, "_validateSignatureHook").mockRejectedValueOnce(
+                new Error("stubbed pre-flight failure")
+            );
+
+            try {
+                await expect(post.publish()).rejects.toThrow("stubbed pre-flight failure");
+                const pending = post._backgroundCommunityRefresh;
+                expect(pending).toBeDefined();
+                await post.publish();
+                expect(refresh).toHaveBeenCalledTimes(1);
+                expect(pubsub.requests).to.have.length(1);
+                expect(pkc._publishingPublications.has(post)).to.be.true;
+
+                release();
+                await pending;
+                const registered = pkc._publishingPublications.has(post);
+                await pkc.destroy();
+                expect({ registered, state: post.state }).toEqual({ registered: true, state: "stopped" });
+            } finally {
+                release();
+                await post.stop();
+            }
+        });
+
         // Holds the first publish() in its pre-flight until release() is called
         const holdSignatureHook = (post: Publication) => {
             let release!: () => void;

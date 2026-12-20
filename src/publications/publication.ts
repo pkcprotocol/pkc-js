@@ -1298,8 +1298,14 @@ class Publication extends TypedEmitter<PublicationEvents> {
     // ends, we unregister, and pkc.destroy() has nothing left to drain the refresh through.
     private _unregisterFromPkcOncePublishWorkSettles() {
         const refresh = this._backgroundCommunityRefresh;
-        if (refresh) void refresh.finally(() => this._pkc._publishingPublications.delete(this));
-        else this._pkc._publishingPublications.delete(this);
+        if (refresh) {
+            // A failed pre-flight can be retried on this instance before its refresh finishes.
+            // The retry has its own run controller and must stay registered for destroy().
+            const run = this._publishRunAbortController;
+            void refresh.finally(() => {
+                if (this._publishRunAbortController === run) this._pkc._publishingPublications.delete(this);
+            });
+        } else this._pkc._publishingPublications.delete(this);
     }
 
     // Wraps an entry point nothing awaits (a pubsub or RPC subscription handler, a listener on a local community) in the
