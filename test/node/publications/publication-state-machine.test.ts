@@ -460,12 +460,15 @@ describe("publication publishing over a stubbed pubsub provider", () => {
 
         // Past pre-flight the instance is spent, also when the step that failed sent nothing itself
         it("rejects after the pubsub provider lookup rejected the first publish()", async () => {
-            const { post, pubsub } = await createPostWithStubbedPubsub();
-            vi.spyOn(post as unknown as { _getPubsubProviders: () => string[] }, "_getPubsubProviders").mockImplementationOnce(() => {
-                throw new Error("stubbed provider lookup failure");
-            });
-            await expect(post.publish()).rejects.toThrow("stubbed provider lookup failure");
+            const { post, pubsub, events, errorCodes } = await createPostWithStubbedPubsub();
+            post.clients.pubsubKuboRpcClients = {};
+            await expect(post.publish()).rejects.toMatchObject({ code: "ERR_NO_PUBSUB_PROVIDERS_AVAILABLE_TO_PUBLISH_OVER_PUBSUB" });
+            expect(errorCodes).to.deep.equal([]);
             expect(pkc._publishingPublications.has(post)).to.be.false;
+            expect(post.state).to.equal("stopped");
+            expect(post.publishingState).to.equal("failed");
+            expect(events).to.deep.equal(["statechange:publishing", "statechange:stopped", "publishingstatechange:failed"]);
+            expect(post._clientsManager.pubsubUnsubscribe).not.toHaveBeenCalled();
 
             expect((await secondPublishError(post))?.code).to.equal("ERR_PUBLICATION_PUBLISH_ALREADY_CALLED");
             expect(pubsub.requests.length).to.equal(0);
