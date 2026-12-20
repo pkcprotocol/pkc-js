@@ -870,6 +870,8 @@ class Publication extends TypedEmitter<PublicationEvents> {
         // A publishingstatechange listener can have called stop() for the state just emitted
         throwIfExchangeEnded();
         this._updatePubsubState("publishing-challenge-answer", challengeExchange.providerUrl);
+        // The provider's own statechange listeners can stop it too, before the answer leaves.
+        throwIfExchangeEnded();
 
         if (this._publishingToLocalCommunity) {
             try {
@@ -1714,6 +1716,40 @@ class Publication extends TypedEmitter<PublicationEvents> {
         return contexts;
     }
 
+    // Both the initial request and the watchdog retry can lose the race to a response while generating
+    // the request or subscribing. Both state changes can also synchronously call stop() through a listener.
+    private _beginChallengeRequestSubscription(providerUrl: string): boolean {
+        if (this._hasPublishEnded() || this._didWeReceiveChallengeOrChallengeVerification()) return false;
+        this._updatePublishingStateWithEmission("publishing-challenge-request");
+        if (this._hasPublishEnded()) return false;
+        this._updatePubsubState("subscribing-pubsub", providerUrl);
+        return !this._hasPublishEnded();
+    }
+
+    private async _sendChallengeRequestOnProvider({
+        providerUrl,
+        challengeRequest
+    }: {
+        providerUrl: string;
+        challengeRequest: ChallengeRequestMessageType;
+    }): Promise<boolean> {
+        const topic = this._communityChallengePubsubExchangeTopic();
+        await this._clientsManager.pubsubSubscribeOnProvider(topic, this._handleChallengeExchange, providerUrl);
+        if (await this._abandonProviderIfStoppedWhileSubscribing(providerUrl)) return false;
+        if (this._hasPublishEnded()) return false;
+        if (this._didWeReceiveChallengeOrChallengeVerification()) {
+            // This provider may have joined too late for the challenge handler to update it.
+            if (this.publishingState === "waiting-challenge-answers" || this.publishingState === "waiting-challenge-verification")
+                this._updatePubsubState(this.publishingState, providerUrl);
+            return false;
+        }
+        this._updatePubsubState("publishing-challenge-request", providerUrl);
+        if (this._hasPublishEnded()) return false;
+        await this._clientsManager.pubsubPublishOnProvider(topic, challengeRequest, providerUrl);
+        this._challengeExchanges[challengeRequest.challengeRequestId.toString()].challengeRequestPublishTimestamp = timestamp();
+        return true;
+    }
+
     private async _handleNotReceivingResponseToChallengeRequest({
         providers,
         currentPubsubProviderIndex,
@@ -1771,25 +1807,9 @@ class Publication extends TypedEmitter<PublicationEvents> {
                     const providerUrl = providers[currentPubsubProviderIndex];
                     if (this._hasPublishEnded()) return;
                     const challengeRequest = await this._generateChallengeRequestToPublish(providerUrl, acceptedChallengeTypes);
-                    if (this._hasPublishEnded()) return;
-
-                    this._updatePublishingStateWithEmission("publishing-challenge-request");
-                    this._updatePubsubState("subscribing-pubsub", providerUrl);
+                    if (!this._beginChallengeRequestSubscription(providerUrl)) return;
                     try {
-                        await this._clientsManager.pubsubSubscribeOnProvider(
-                            this._communityChallengePubsubExchangeTopic(),
-                            this._handleChallengeExchange,
-                            providerUrl
-                        );
-                        if (await this._abandonProviderIfStoppedWhileSubscribing(providerUrl)) return;
-                        this._updatePubsubState("publishing-challenge-request", providerUrl);
-                        await this._clientsManager.pubsubPublishOnProvider(
-                            this._communityChallengePubsubExchangeTopic(),
-                            challengeRequest,
-                            providerUrl
-                        );
-                        this._challengeExchanges[challengeRequest.challengeRequestId.toString()].challengeRequestPublishTimestamp =
-                            timestamp();
+                        if (!(await this._sendChallengeRequestOnProvider({ providerUrl, challengeRequest }))) return;
                     } catch (e) {
                         if (this._hasPublishEnded()) return;
                         log.error(
@@ -2096,26 +2116,9 @@ class Publication extends TypedEmitter<PublicationEvents> {
         while (!this._didWeReceiveChallengeOrChallengeVerification() && currentPubsubProviderIndex < providers.length) {
             const providerUrl = providers[currentPubsubProviderIndex];
             const challengeRequest = await this._generateChallengeRequestToPublish(providerUrl, options.acceptedChallengeTypes);
-            if (this._hasPublishEnded()) return;
-
-            this._updatePublishingStateWithEmission("publishing-challenge-request");
-            this._updatePubsubState("subscribing-pubsub", providerUrl);
+            if (!this._beginChallengeRequestSubscription(providerUrl)) return;
             try {
-                // this will throw if we succeed in subscribing first attempt, but then fail to publish
-
-                await this._clientsManager.pubsubSubscribeOnProvider(
-                    this._communityChallengePubsubExchangeTopic(),
-                    this._handleChallengeExchange,
-                    providerUrl
-                );
-                if (await this._abandonProviderIfStoppedWhileSubscribing(providerUrl)) return;
-                this._updatePubsubState("publishing-challenge-request", providerUrl);
-                await this._clientsManager.pubsubPublishOnProvider(
-                    this._communityChallengePubsubExchangeTopic(),
-                    challengeRequest,
-                    providerUrl
-                );
-                this._challengeExchanges[challengeRequest.challengeRequestId.toString()].challengeRequestPublishTimestamp = timestamp();
+                if (!(await this._sendChallengeRequestOnProvider({ providerUrl, challengeRequest }))) return;
             } catch (e) {
                 if (this._hasPublishEnded()) return; // stopped meanwhile: a clean exit, not a failure
                 this._updatePubsubState("stopped", providerUrl);
@@ -2146,9 +2149,11 @@ class Publication extends TypedEmitter<PublicationEvents> {
             // the community's verdict did: waiting for a challenge, or starting the no-response watchdog, would undo that
             if (this._hasPublishEnded()) return;
             const decryptedRequest = this._challengeExchanges[challengeRequest.challengeRequestId.toString()].challengeRequest;
-            this._updatePubsubState("waiting-challenge", providerUrl);
-
-            this._updatePublishingStateWithEmission("waiting-challenge");
+            // As on the retry path, the challenge can arrive and even be answered before publish returns.
+            if (!this._didWeReceiveChallengeOrChallengeVerification()) {
+                this._updatePubsubState("waiting-challenge", providerUrl);
+                this._updatePublishingStateWithEmission("waiting-challenge");
+            }
 
             log(`publish: Published a challenge request of publication`, this.getType(), "with provider", providerUrl);
             this.emit("challengerequest", decryptedRequest);
