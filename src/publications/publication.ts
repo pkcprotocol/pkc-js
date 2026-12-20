@@ -1430,6 +1430,9 @@ class Publication extends TypedEmitter<PublicationEvents> {
     }
 
     private _handleIncomingPublishingStateFromRpc(args: any) {
+        // The server sends its publishing state after challengeverification. The verdict handler here may still
+        // be applying the returned comment, or it may have already announced the outcome while unsubscribing.
+        if (this._publishEndedBy === "verification") return;
         const publishState: Publication["publishingState"] = args.params.result.state; // we're optimistic that RPC server transmitted a correct string
         if (publishState === this.publishingState) this.emit("publishingstatechange", publishState);
         else this._updatePublishingStateWithEmission(publishState);

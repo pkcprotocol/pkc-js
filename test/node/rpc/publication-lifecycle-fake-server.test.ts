@@ -246,6 +246,98 @@ describe("publications over RPC (fake RPC server)", () => {
             event: "challengeverification",
             result: encodedChallengeVerification({ challengeRequestId: communitySigner.address, challengeSuccess })
         });
+
+    describe("the server's publishing state after a challenge verification", () => {
+        const waitOptions = { timeout: 10000, interval: 10 };
+        const startPublish = async (publication: Publication, method: "publishVote" | "publishComment") => {
+            await publication.publish();
+            const target = { method: method + "Notification", subscription: server.subscriptionIdOf(method) };
+            // Wait for live handlers. During the initial replay unsubscribe can discard the remaining buffered notifications.
+            server.sendNotification({ ...target, event: "publishingstatechange", result: { state: "waiting-challenge-verification" } });
+            await vi.waitFor(() => expect(publication.publishingState).to.equal("waiting-challenge-verification"), waitOptions);
+            return target;
+        };
+
+        it.each([true, false])("announces a vote outcome once while unsubscribing (success: %s)", async (success) => {
+            const vote = await createVote();
+            const target = await startPublish(vote, "publishVote");
+            const events = recordEvents(vote);
+            const finalState = success ? "succeeded" : "failed";
+            server.holdResponsesTo("unsubscribe");
+            sendVerdict(target.subscription, success);
+            await server.waitForHeldCall("unsubscribe");
+
+            server.sendNotification({ ...target, event: "publishingstatechange", result: { state: finalState } });
+            // A later server error still belongs to the caller. Seeing it proves the preceding notification arrived.
+            server.sendNotification({
+                ...target,
+                event: "error",
+                result: { code: "ERR_PUBLICATION_INTERNAL_ERROR", message: "server error", details: { newState: "stopped" } }
+            });
+            await vi.waitFor(() => expect(events).to.include("error:ERR_PUBLICATION_INTERNAL_ERROR"), waitOptions);
+            expect(vote.clients.pkcRpcClients[server.url].state).to.equal("stopped");
+            server.releaseHeldResponse("unsubscribe");
+            await vi.waitFor(
+                () => expect(pkc.clients.pkcRpcClients[server.url].subscriptionActive(target.subscription)).to.be.false,
+                waitOptions
+            );
+
+            expect(events).to.deep.equal([
+                `challengeverification:${success}`,
+                "statechange:stopped",
+                `publishingstatechange:${finalState}`,
+                "error:ERR_PUBLICATION_INTERNAL_ERROR"
+            ]);
+            expect(server.unsubscribedIds()).to.deep.equal([target.subscription]);
+            expect(pkc._publishingPublications.has(vote)).to.be.false;
+        });
+
+        it.each([true, false])("waits for the returned comment before announcing an outcome (usable: %s)", async (usable) => {
+            const post = await createPost();
+            const target = await startPublish(post, "publishComment");
+            const events = recordEvents(post);
+            const rpc = pkc.clients.pkcRpcClients[server.url];
+            let release!: () => void;
+            const gate = new Promise<void>((resolve) => (release = resolve));
+            const apply = vi
+                .spyOn(
+                    post as unknown as { _verifyDecryptedChallengeVerificationAndUpdateCommentProps: () => Promise<void> },
+                    "_verifyDecryptedChallengeVerificationAndUpdateCommentProps"
+                )
+                .mockImplementation(async () => {
+                    await gate;
+                    if (!usable) throw Object.assign(new Error("cannot apply comment"), { code: "ERR_INVALID_COMMENT_IPFS_SCHEMA" });
+                });
+            const { challengeVerification } = encodedChallengeVerification({
+                challengeRequestId: communitySigner.address,
+                challengeSuccess: true
+            });
+            server.sendNotification({
+                ...target,
+                event: "challengeverification",
+                result: { challengeVerification: { ...challengeVerification, comment: { content: "content" } } }
+            });
+            await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce(), waitOptions);
+            const received = EventEmitter.once(rpc.getSubscription(target.subscription), "publishingstatechange");
+            server.sendNotification({ ...target, event: "statechange", result: { state: "stopped" } });
+            server.sendNotification({ ...target, event: "publishingstatechange", result: { state: "succeeded" } });
+            await received;
+            const beforeApplying = events.slice();
+            release();
+            await vi.waitFor(() => expect(rpc.subscriptionActive(target.subscription)).to.be.false, waitOptions);
+
+            expect(beforeApplying).to.deep.equal([]);
+            expect(events).to.deep.equal(
+                usable
+                    ? ["challengeverification:true", "statechange:stopped", "publishingstatechange:succeeded"]
+                    : ["statechange:stopped", "error:ERR_INVALID_COMMENT_IPFS_SCHEMA", "publishingstatechange:failed"]
+            );
+            expect(post.clients.pkcRpcClients[server.url].state).to.equal("stopped");
+            expect(server.unsubscribedIds()).to.deep.equal([target.subscription]);
+            expect(pkc._publishingPublications.has(post)).to.be.false;
+        });
+    });
+
     const secondPublishErrorCode = (publication: Publication): Promise<string | undefined> =>
         publication.publish().then(
             (): string | undefined => undefined,
@@ -493,12 +585,18 @@ describe("publications over RPC (fake RPC server)", () => {
             await vote.publish();
             const subscriptionId = server.subscriptionIdOf("publishVote");
             sendServerError(subscriptionId, "publishing");
-
-            await vi.waitFor(() => expect(events.some((event) => event.startsWith("error:"))).to.be.true, {
-                timeout: 10000,
-                interval: 10
+            // The error sets publishingState silently. The matching state notification still has to reach the caller.
+            server.sendNotification({
+                method: "publishVoteNotification",
+                subscription: subscriptionId,
+                event: "publishingstatechange",
+                result: { state: "failed" }
             });
-            await new Promise((resolve) => setTimeout(resolve, 100));
+            await vi.waitFor(() => expect(events).to.include("publishingstatechange:failed"), { timeout: 10000, interval: 10 });
+            expect(events.slice(-2)).to.deep.equal([
+                "error:ERR_PUBSUB_DID_NOT_RECEIVE_RESPONSE_AFTER_PUBLISHING_CHALLENGE_REQUEST",
+                "publishingstatechange:failed"
+            ]);
             // A failure the caller can still act on, such as a challenge answer that could not be published
             expect(vote.state).to.equal("publishing");
             expect(vote.publishingState).to.equal("failed");
