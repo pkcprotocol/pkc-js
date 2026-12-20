@@ -126,6 +126,12 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     private _loggableServerUrl: string;
     private _subscriptionEvents: Record<string, EventEmitter>; // subscription ID -> event emitter
     private _pendingSubscriptionMsgs: Record<string, RpcSubscriptionNotification[]> = {};
+    // Before a subscribe response, only calls already sent can own an incoming notification (#516 item 9).
+    // Keep these separate from known local IDs, which survive reconnects even when the server IDs change.
+    private _nextStart = 0;
+    private _pendingStarts = new Set<number>();
+    private _earlyNotifications = new Map<number, { latestStart: number; message: RpcSubscriptionNotification }[]>();
+    private _callSubscription!: (method: string, params: unknown[]) => Promise<unknown>;
     private _timeoutSeconds: number;
     private _callTimeoutMs: number;
 
@@ -281,6 +287,9 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 this._lastClose = { closeCode, closeReason: String(closeReason ?? "") };
                 // Also on a close destroy() asked for: a call still waiting then can never be answered, and would
                 // otherwise stay pending for the whole call timeout
+                this._earlyNotifications.clear();
+                this._localIdByServerId.clear();
+                this._serverIdByLocalId.clear();
                 this._rejectCallsLostWithConnection();
                 if (this._destroyRequested) return;
                 this._failPublicationsLostWithConnection();
@@ -292,17 +301,21 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
             // Process error JSON from server into a PKCError instance
             const originalWebsocketCall = this._webSocketClient.call.bind(this._webSocketClient);
 
-            this._webSocketClient.call = async (...args) => {
+            const call = async (args: Parameters<WebSocketClient["call"]>, subscribe: boolean) => {
                 try {
-                    await this._init();
-                    // A dropped/unmatched JSON-RPC response would otherwise leave this promise pending
-                    // forever (issue #195) — rpc-websockets applies no timeout of its own
-                    return await pTimeout(this._rejectIfConnectionIsLost(originalWebsocketCall(...args), args[0]), {
+                    if (!subscribe) await this._init(); // _requestSubscription already waited before tracking the start
+                    const socket = subscribe ? this._currentSocket() : undefined;
+                    const response = this._rejectIfConnectionIsLost(originalWebsocketCall(...args), args[0]);
+                    return await pTimeout(response, {
                         milliseconds: this._callTimeoutMs,
-                        message: new PKCError("ERR_RPC_CALL_TIMED_OUT", {
-                            rpcMethod: args[0],
-                            timeoutMs: this._callTimeoutMs
-                        })
+                        fallback: () => {
+                            // The caller's deadline (#195) doesn't cancel the server's work (#516 item 9).
+                            if (socket)
+                                void this._releaseLateSubscription({ response, socket, call: originalWebsocketCall }).catch(
+                                    (cause: unknown) => this._log.error("Failed to release a late RPC subscription", cause)
+                                );
+                            throw new PKCError("ERR_RPC_CALL_TIMED_OUT", { rpcMethod: args[0], timeoutMs: this._callTimeoutMs });
+                        }
                     });
                 } catch (e) {
                     // A JSON-RPC rejection is the serialized server error as a plain object, never an
@@ -317,6 +330,8 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                     throw typedError;
                 }
             };
+            this._webSocketClient.call = (...args) => call(args, false);
+            this._callSubscription = (method, params) => call([method, params], true);
         }
         // @ts-expect-error
         if (this._webSocketClient.ready) return;
@@ -387,6 +402,7 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         this._resubscribeCalls.clear();
         this._publishSubscriptionIds.clear();
         this._backgroundSubscriptionsToRetry.clear();
+        this._earlyNotifications.clear();
         this._serverIdByLocalId.clear();
         this._localIdByServerId.clear();
 
@@ -447,27 +463,32 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         // failed with it is not on the new connection either, so there is nothing to call
         const liveOnServer =
             this.state === "connected" && (this._resubscribeCalls.has(subscriptionId) || this._publishSubscriptionIds.has(subscriptionId));
-        const serverSubscriptionId = this._serverIdByLocalId.get(subscriptionId) ?? subscriptionId;
+        const serverSubscriptionId = this._serverIdByLocalId.get(subscriptionId);
         this._resubscribeCalls.delete(subscriptionId);
         this._publishSubscriptionIds.delete(subscriptionId);
         try {
-            if (liveOnServer) await this._webSocketClient.call("unsubscribe", [{ subscriptionId: serverSubscriptionId }]);
+            if (liveOnServer && serverSubscriptionId !== undefined)
+                await this._webSocketClient.call("unsubscribe", [{ subscriptionId: serverSubscriptionId }]);
         } finally {
             // Clean up locally even when the call rejects: a call that fails because the connection dropped
             // has nothing left to retry (the server dropped the subscription with the connection), and
             // callers clear their own handle to this id, so anything kept here would never be released
             this._serverIdByLocalId.delete(subscriptionId);
-            this._localIdByServerId.delete(serverSubscriptionId);
+            if (serverSubscriptionId !== undefined && this._localIdByServerId.get(serverSubscriptionId) === subscriptionId)
+                this._localIdByServerId.delete(serverSubscriptionId);
             if (this._subscriptionEvents[subscriptionId]) this._subscriptionEvents[subscriptionId].removeAllListeners();
             delete this._subscriptionEvents[subscriptionId];
             delete this._pendingSubscriptionMsgs[subscriptionId];
         }
     }
 
+    private _currentSocket() {
+        return (this._webSocketClient as unknown as { socket?: { on: (event: "message", listener: (data: string) => void) => void } })
+            .socket;
+    }
+
     private _attachNotificationHandler() {
-        const socket = (
-            this._webSocketClient as unknown as { socket?: { on: (event: "message", listener: (data: string) => void) => void } }
-        ).socket;
+        const socket = this._currentSocket();
         if (!socket || this._socketsWithNotificationHandler.has(socket)) return;
         this._socketsWithNotificationHandler.add(socket);
         // Nothing awaits this listener, and the server is not trusted: a frame that is not JSON, or a notification whose
@@ -479,10 +500,18 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 entryPoint: "PKCRpcClient socket message",
                 log: this._log,
                 handler: (jsonMessage: string) => {
+                    if (this._destroyRequested || socket !== this._currentSocket()) return;
                     const message: unknown = JSON.parse(jsonMessage);
                     if (!isRpcSubscriptionNotification(message)) return; // a response to a call, handled by rpc-websockets
                     const serverSubscriptionId = message.params.subscription;
-                    const subscriptionId = this._localIdByServerId.get(serverSubscriptionId) ?? serverSubscriptionId;
+                    const subscriptionId = this._localIdByServerId.get(serverSubscriptionId);
+                    if (subscriptionId === undefined) {
+                        if (!this._pendingStarts.size) return;
+                        const early = this._earlyNotifications.get(serverSubscriptionId) ?? [];
+                        early.push({ latestStart: this._nextStart, message });
+                        this._earlyNotifications.set(serverSubscriptionId, early);
+                        return;
+                    }
                     message.params.subscription = subscriptionId;
                     this._dispatchNotification(subscriptionId, message);
                 },
@@ -561,6 +590,55 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         this._webSocketClient.setReconnectInterval(this._reconnectIntervalMs);
     }
 
+    private async _releaseLateSubscription({
+        response,
+        socket,
+        call
+    }: {
+        response: Promise<unknown>;
+        socket: object;
+        call: WebSocketClient["call"];
+    }) {
+        let result: unknown;
+        try {
+            result = await response;
+        } catch {
+            return; // the server rejected the start, or the connection was lost
+        }
+        if (this._destroyRequested || socket !== this._currentSocket()) return;
+        const { subscriptionId } = parseRpcSubscriptionIdResult(result);
+        if (this._localIdByServerId.has(subscriptionId)) return;
+        this._earlyNotifications.delete(subscriptionId);
+        // This is a wire ID, never a local handle. Send directly with a deadline so cleanup
+        // cannot wait for a reconnect and unsubscribe an unrelated ID on a new connection.
+        await call("unsubscribe", [{ subscriptionId }], this._callTimeoutMs);
+    }
+
+    private async _requestSubscription({ method, params }: { method: string; params: unknown[] }) {
+        await this._init();
+        const start = ++this._nextStart;
+        this._pendingStarts.add(start);
+        try {
+            const result = parseRpcSubscriptionIdResult(await this._callSubscription(method, params));
+            const early = this._earlyNotifications.get(result.subscriptionId) ?? [];
+            this._earlyNotifications.delete(result.subscriptionId);
+            return { result, earlyMessages: early.filter(({ latestStart }) => latestStart >= start).map(({ message }) => message) };
+        } finally {
+            this._pendingStarts.delete(start);
+            // A rejected request has no ID. Keep only messages a concurrent request can still
+            // claim. A steady stream of new starts must not keep old messages alive forever.
+            const oldest = this._pendingStarts.values().next().value;
+            if (oldest === undefined) this._earlyNotifications.clear();
+            else if (start < oldest) {
+                for (const [id, messages] of this._earlyNotifications) {
+                    const remaining = messages.filter(({ latestStart }) => latestStart >= oldest);
+                    if (remaining.length) this._earlyNotifications.set(id, remaining);
+                    else this._earlyNotifications.delete(id);
+                }
+            }
+        }
+    }
+
     // Subscribe and remember how to re-issue the subscription on a new connection
     private async _subscribe(
         method: string,
@@ -568,10 +646,13 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
         onReconnect: "resubscribe" | "fail",
         resubscribeMethod: string = method
     ): Promise<RpcSubscriptionIdResult> {
-        const res = parseRpcSubscriptionIdResult(await this._webSocketClient.call(method, params));
+        const { result: res, earlyMessages } = await this._requestSubscription({ method, params });
+        this._serverIdByLocalId.set(res.subscriptionId, res.subscriptionId);
+        this._localIdByServerId.set(res.subscriptionId, res.subscriptionId);
         this._initSubscriptionEvent(res.subscriptionId);
         if (onReconnect === "resubscribe") this._resubscribeCalls.set(res.subscriptionId, { method: resubscribeMethod, params });
         else this._publishSubscriptionIds.add(res.subscriptionId);
+        for (const message of earlyMessages) this._dispatchNotification(res.subscriptionId, message);
         return res;
     }
 
@@ -633,16 +714,10 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
     private async _resubscribe(subscriptionId: number) {
         const call = this._resubscribeCalls.get(subscriptionId);
         if (!call || this._destroyRequested) return;
-        const { subscriptionId: serverSubscriptionId } = parseRpcSubscriptionIdResult(
-            await this._webSocketClient.call(call.method, call.params)
-        );
-        // The server sends its snapshot before the response, so it arrived under the new id,
-        // which nothing mapped yet; take it over before it is replayed to the instance
-        const earlyMessages = serverSubscriptionId === subscriptionId ? [] : this._pendingSubscriptionMsgs[serverSubscriptionId] ?? [];
-        if (serverSubscriptionId !== subscriptionId) {
-            delete this._pendingSubscriptionMsgs[serverSubscriptionId];
-            delete this._subscriptionEvents[serverSubscriptionId];
-        }
+        const {
+            result: { subscriptionId: serverSubscriptionId },
+            earlyMessages
+        } = await this._requestSubscription(call);
         if (this._resubscribeCalls.get(subscriptionId) !== call || this._destroyRequested) {
             // Unsubscribed while the call was in flight
             if (!this._destroyRequested)
@@ -651,8 +726,6 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
                 });
             return;
         }
-        const previousServerSubscriptionId = this._serverIdByLocalId.get(subscriptionId);
-        if (previousServerSubscriptionId !== undefined) this._localIdByServerId.delete(previousServerSubscriptionId);
         this._serverIdByLocalId.set(subscriptionId, serverSubscriptionId);
         this._localIdByServerId.set(serverSubscriptionId, subscriptionId);
         this._log("_resubscribe: Re-subscribed after reconnecting", call.method, { subscriptionId, serverSubscriptionId });
