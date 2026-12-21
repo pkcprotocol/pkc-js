@@ -94,6 +94,9 @@ CommentModeration extends Publication {
 CommunityEdit extends Publication {
   communityEdit: CreateCommunityOptions
 }
+CommunityQuery extends Publication /* a read of private community data, nothing is stored. See docs/protocol/community-queries.md */ {
+  query: {name: string, options?: object} // one query per publication. The only query is modQueue, which takes no options
+}
 CommentUpdate /* (IPFS file) */ {
   cid: string // cid of the comment, need it in signature to prevent attack
   edit?: AuthorCommentEdit // most recent edit by comment author, commentUpdate.edit.content, commentUpdate.edit.deleted, commentUpdate.edit.flairs override Comment instance props. Validate commentUpdate.edit.signature
@@ -182,7 +185,8 @@ Community /* (IPNS record, identified by community's public key) */ {
   lastPostCid?: string // the most recent post in the linked list of posts
   lastCommentCid?: string // the most recent comment (posts and replies included), last comment is often displayed with a list of forums
   posts?: Pages // only preload page 1 sorted by 'hot', might preload more later, comments should include Comment + CommentUpdate data
-  modQueue?: Pages // pageCids only (e.g. community.modQueue.pageCids.pendingApproval), the comments waiting for a mod's approval
+  modQueue?: Pages // pageCids only (e.g. community.modQueue.pageCids.pendingApproval), the comments waiting for a mod's approval. Absent while the community keeps its mod queue private, see queries
+  queries?: {modQueue?: {roles: string[], stateId: string}} // the private data the community serves through pkc.createCommunityQuery(). queries.modQueue means the mod queue is private: roles may ask for it, and stateId is a random value that changes whenever the queue does. See docs/protocol/community-queries.md
   postUpdates?: {[bucket: string]: string} // CIDs of the folders that hold each post's CommentUpdate, posts are grouped into time-based buckets, see docs/protocol/comment-lifecycle.md
   challenges: CommunityChallenge[] // public description of the challenges an author has to pass, without the private settings.challenges options
   pageSorts?: CommunityPageSorts // present when settings.pages is set, the public config of each page sort, see docs/protocol/page-sorts.md
@@ -346,6 +350,7 @@ ChallengeRequestMessage extends PubsubMessage /* (sent by post author) */ {
     commentEdit?: CommentEdit
     commentModeration?: CommentModeration
     communityEdit?: CommunityEdit
+    communityQuery?: CommunityQuery
     challengeAnswers?: {[challengeIndex: string]: string} // pre-answers to challenges in community.challenges, keyed by challenge index (the position in community.challenges, as a decimal string). A challenge with no key has no pre-answer. Non-empty when present
     challengeCommentCids?: string[] // some challenges could require including comment cids in other communities, like friendly community karma challenges
   }
@@ -369,10 +374,13 @@ ChallengeVerificationMessage extends PubsubMessage /* (sent by community owner) 
   challengeSuccess: bool // true if the challenge was successfully completed by the requester
   challengeErrors?: {[challengeIndex: string]: string} // challenge index => challenge error, tell the user which challenge failed and why
   reason?: string // reason for failed verification, for example post content is too long. could also be used for successful verification that bypass the challenge, for example because an author has good history
-  encrypted?: Encrypted // only when a comment was published successfully
+  encrypted?: Encrypted // only when a comment was published or a communityQuery was answered
   /* ChallengeVerificationMessage.encrypted.ciphertext decrypts to JSON {
     comment: Comment // must contain missing props from comment publication, like depth, previousCid, etc
     commentUpdate: CommentUpdate // only cid, signature, protocolVersion, author, number, postNumber and pendingApproval
+  }
+  or, for a communityQuery, to JSON {
+    queryResult: {ciphertext: string, iv: string, tag: string, type: 'ed25519-aes-gcm'} // base64 bytes. Encrypted again, to the key that signed the query, so only its signer reads the answer (an RPC server relaying the exchange cannot). Decrypts to the result of the query, for modQueue: {stateId: string, pageCids?: {pendingApproval: string}, key?: string}
   }
   pkc-js should decrypt the encrypted fields when possible, and add `ChallengeVerificationMessage.comment` and `ChallengeVerificationMessage.commentUpdate` properties for convenience (not part of the broadcasted pubsub message) */
 }
@@ -412,6 +420,7 @@ PubsubSignature {
   - [`pkc.createCommunityList(createCommunityListOptions)`](#pkccreatecommunitylistcreatecommunitylistoptions)
   - [`pkc.createCommunity(createCommunityOptions)`](#pkccreatecommunitycreatecommunityoptions)
   - [`pkc.createCommunityEdit(createCommunityEditOptions)`](#pkccreatecommunityeditcreatecommunityeditoptions)
+  - [`pkc.createCommunityQuery(createCommunityQueryOptions)`](#pkccreatecommunityquerycreatecommunityqueryoptions)
   - [`pkc.createComment(createCommentOptions)`](#pkccreatecommentcreatecommentoptions)
   - [`pkc.createCommentEdit(createCommentEditOptions)`](#pkccreatecommenteditcreatecommenteditoptions)
   - [`pkc.createCommentModeration(createCommentModerationOptions)`](#pkccreatecommentmoderationcreatecommentmoderationoptions)
@@ -987,6 +996,61 @@ communityEdit.on('challengeverification', console.log)
 await communityEdit.publish()
 ```
 
+### `pkc.createCommunityQuery(createCommunityQueryOptions)`
+
+> Create a `CommunityQuery` instance, which reads private community data, such as a mod queue the community does not publish. A `CommunityQuery` is a regular `Publication`: it is published once and goes through the challenge handshake, and the community stores nothing. The community answers in the challenge verification, encrypted to `signer`, and the answer lands on `communityQuery.result`. See [docs/protocol/community-queries.md](docs/protocol/community-queries.md).
+
+A community's record says what can be asked. When `community.queries.modQueue` is present, its mod queue is private: `community.modQueue` stays empty, `community.queries.modQueue.roles` are the roles that may ask, and `community.queries.modQueue.stateId` changes whenever the queue does, so a client only needs to publish a new query when that value differs from the `stateId` of its last answer.
+
+#### Parameters
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| createCommunityQueryOptions | `CreateCommunityQueryOptions` | The community query to create |
+
+##### CreateCommunityQueryOptions
+
+An object which may have the following keys:
+
+| Name | Type | Description |
+| ---- | ---- | ----------- |
+| communityAddress | `string` or `undefined` | `Address` of the community (derived from `communityName` or `communityPublicKey` if not provided). Providing both `communityPublicKey` and `communityName` is recommended for speed |
+| communityPublicKey | `string` or `undefined` | IPNS public key of the community (can identify the community instead of `communityAddress`) |
+| communityName | `string` or `undefined` | Domain name of the community, e.g. `'memes.bso'` (can identify the community instead of `communityAddress`) |
+| timestamp | `number` or `undefined` | Time of publishing in seconds, `Math.round(Date.now() / 1000)` if undefined |
+| author | `Author` | Author metadata for the query. Role checks authenticate the signer; a claimed author address alone does not grant permissions |
+| signer | `Signer` | Signer of the query. Its key must hold a role the community allows for the query, and it is the only key that can read the answer |
+| query | `{name: string, options?: object}` | The query to ask, one per publication. `name` picks it and `options` carries what it takes. The only query is `modQueue`, which takes no options. If the community does not answer it, or the signer has no role for it, the request is refused and `challengeVerification.reason` names it |
+
+#### Returns
+
+| Type | Description |
+| -------- | -------- |
+| `Promise<CommunityQuery>` | A `CommunityQuery` instance |
+
+#### Example
+
+```js
+const community = await pkc.createCommunity({name: 'news.bso'})
+await community.update()
+// later, once the record is loaded
+if (community.queries?.modQueue?.roles.includes(myRole)) {
+  const communityQuery = await pkc.createCommunityQuery({communityName: 'news.bso', signer, query: {name: 'modQueue'}})
+  communityQuery.on('challengeverification', async (challengeVerification) => {
+    if (!challengeVerification.challengeSuccess) return console.log(challengeVerification.reason)
+    const modQueue = communityQuery.result // same API as community.modQueue, getPage() decrypts
+    // an empty queue has no page
+    if (modQueue.pageCids.pendingApproval) {
+      const page = await modQueue.getPage({cid: modQueue.pageCids.pendingApproval})
+      console.log(page.comments)
+    }
+    // remember this to know when to ask again
+    console.log(communityQuery.raw.queryResult.modQueue.stateId)
+  })
+  await communityQuery.publish()
+}
+```
+
 ### `pkc.createComment(createCommentOptions)`
 
 > Create a `Comment` instance. Posts/Replies are also comments. Should update itself on update events after `Comment.update()` is called if `CreateCommentOptions.cid` exists.
@@ -1514,6 +1578,8 @@ An object which may have the following keys:
 | maxPendingApprovalCount | `number` or `undefined` | Most comments kept waiting for a mod's approval, the oldest is dropped once the count is hit. Defaults to `500` |
 | purgeDisapprovedCommentsOlderThan | `number` or `undefined` | Seconds after which a disapproved comment is purged from the community |
 | disablePubsubChallengeExchange | `boolean` or `undefined` | Make the community read-only over the network. The node stops subscribing to the challenge/publication pubsub topic and the published record omits `pubsubTopic`, so clients know not to attempt a challenge exchange and fail fast with `ERR_COMMUNITY_CHALLENGE_EXCHANGE_DISABLED`. The owner can still publish through the local shortcut (same process or through the RPC server running the community). The configured `community.pubsubTopic` is kept while the setting is on, including across a restart, and is published again as-is when the setting is turned off |
+| modQueue | `{visibility: 'private' \| 'public'}` | Whether the comments waiting for approval are published. `'public'` publishes them in `community.modQueue`, readable by anyone. `'private'` keeps them out of the record and serves them through [`pkc.createCommunityQuery()`](#pkccreatecommunityquerycreatecommunityqueryoptions) to the roles in `queries.modQueue.roles`. Always set on a community: creation and every edit that carries `settings` store it, as `'private'` when it is left out, so only a written `'public'` publishes the queue. A community created with this version starts private; one that existed before keeps a public queue. `'private'` cannot be combined with `disablePubsubChallengeExchange`, and a community with that setting defaults to `'public'`. See [docs/protocol/community-queries.md](docs/protocol/community-queries.md) |
+| queries | `{modQueue?: {roles?: string[]}}` or `undefined` | Who may ask each query of [`pkc.createCommunityQuery()`](#pkccreatecommunityquerycreatecommunityqueryoptions). `queries.modQueue.roles` are the roles that may read a private mod queue, every role (`owner`, `admin`, `moderator`) when omitted. It does not decide whether the queue is private: `modQueue.visibility` does, and the `modQueue` query is answered only while it is `'private'` |
 | pages | `CommunityPagesSettings` or `undefined` | Which page sorts to generate and which to embed in the record, per scope: `{ posts?: CommunityPageSortSetting[], replies?: CommunityPageSortSetting[] }`. Unset generates today's default sorts. Any change regenerates every CommentUpdate. See [docs/protocol/page-sorts.md](docs/protocol/page-sorts.md) |
 
 ##### CommunityPageSortSetting

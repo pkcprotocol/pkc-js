@@ -149,3 +149,44 @@ export const decryptEd25519AesGcmPublicKeyBuffer = async (encrypted: Encrypted, 
 
     return decrypted;
 };
+
+// An `encrypted` envelope whose bytes are base64 strings, the form it takes inside JSON: a file on IPFS, or a value
+// nested in an already encrypted payload
+export type EncryptedEncodedEnvelope = { ciphertext: string; iv: string; tag: string; type: string };
+
+export const encodeEncrypted = (encrypted: Encrypted): EncryptedEncodedEnvelope => ({
+    ciphertext: uint8ArrayToString(encrypted.ciphertext, "base64"),
+    iv: uint8ArrayToString(encrypted.iv, "base64"),
+    tag: uint8ArrayToString(encrypted.tag, "base64"),
+    type: encrypted.type
+});
+
+export const decodeEncrypted = (encoded: EncryptedEncodedEnvelope): Encrypted => ({
+    ciphertext: uint8ArrayFromString(encoded.ciphertext, "base64"),
+    iv: uint8ArrayFromString(encoded.iv, "base64"),
+    tag: uint8ArrayFromString(encoded.tag, "base64"),
+    type: encoded.type
+});
+
+// Symmetric encryption with a key both sides already hold: no key agreement, so nothing here depends on a public key.
+// Used for the pages of a private mod queue (issue #717), whose key the community hands to a moderator in the answer to
+// a communityQuery. Unlike ed25519-aes-gcm there is no padding: every reader of a page gets the same bytes
+export const AES_256_GCM_TYPE = "aes-256-gcm";
+export const AES_256_GCM_KEY_LENGTH = 32;
+
+export const generateAes256GcmKey = (): Uint8Array => ed25519.utils.randomSecretKey(); // 32 bytes from the CSPRNG
+
+export const encryptStringAes256Gcm = async (plaintext: string, key: Uint8Array): Promise<Encrypted> => {
+    if (key.length !== AES_256_GCM_KEY_LENGTH)
+        throw Error(`encryptStringAes256Gcm key length is not ${AES_256_GCM_KEY_LENGTH} bytes (${key.length} bytes)`);
+    const { ciphertext, iv, tag } = await encryptStringAesGcm(plaintext, key);
+    return { ciphertext, iv, tag, type: AES_256_GCM_TYPE };
+};
+
+export const decryptStringAes256Gcm = async (encrypted: Encrypted, key: Uint8Array): Promise<string> => {
+    if (encrypted.type !== AES_256_GCM_TYPE)
+        throw Error(`decryptStringAes256Gcm encrypted.type '${encrypted.type}' is not ${AES_256_GCM_TYPE}`);
+    if (key.length !== AES_256_GCM_KEY_LENGTH)
+        throw Error(`decryptStringAes256Gcm key length is not ${AES_256_GCM_KEY_LENGTH} bytes (${key.length} bytes)`);
+    return decryptStringAesGcm(encrypted.ciphertext, key, encrypted.iv, encrypted.tag);
+};

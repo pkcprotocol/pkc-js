@@ -86,6 +86,12 @@ import type {
     CommunityEditPubsubMessagePublication
 } from "../publications/community-edit/types.js";
 import { CommunityEditPublicationSignedPropertyNames } from "../publications/community-edit/schema.js";
+import type {
+    CommunityQueryPublicationOptionsToSign,
+    CommunityQueryPublicationSignature,
+    CommunityQueryPubsubMessagePublication
+} from "../publications/community-query/types.js";
+import { CommunityQueryPublicationSignedPropertyNames } from "../publications/community-query/schema.js";
 import { AuthorReservedFields } from "../schema/schema.js";
 import {
     CommunityListEntryReservedFields,
@@ -376,6 +382,21 @@ export async function signCommunityEdit({
     );
 }
 
+export async function signCommunityQuery({
+    communityQuery,
+    pkc,
+    log
+}: {
+    communityQuery: CommunityQueryPublicationOptionsToSign;
+    pkc: PKC;
+    log: Logger;
+}): Promise<CommunityQueryPublicationSignature> {
+    await _validateAuthorAddressBeforeSigning(communityQuery.author, communityQuery.signer, pkc);
+    return <CommunityQueryPublicationSignature>(
+        await _signJson(CommunityQueryPublicationSignedPropertyNames, communityQuery, communityQuery.signer, log)
+    );
+}
+
 export async function signCommentEdit({
     edit,
     pkc,
@@ -592,6 +613,23 @@ export async function verifyCommunityEdit({
         return { valid: false, reason: messages.ERR_COMMUNITY_EDIT_RECORD_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
 
     const res = await _verifyPublicationSignatureAndAuthor({ publicationJson: communityEdit });
+    if (!res.valid) return res;
+    return { valid: true };
+}
+
+export async function verifyCommunityQuery({
+    communityQuery,
+    resolveAuthorNames,
+    clientsManager
+}: {
+    communityQuery: CommunityQueryPubsubMessagePublication;
+    resolveAuthorNames: boolean;
+    clientsManager: BaseClientsManager;
+}): Promise<ValidationResult> {
+    if (!_allFieldsOfRecordInSignedPropertyNames(communityQuery))
+        return { valid: false, reason: messages.ERR_COMMUNITY_QUERY_RECORD_INCLUDES_FIELD_NOT_IN_SIGNED_PROPERTY_NAMES };
+
+    const res = await _verifyPublicationSignatureAndAuthor({ publicationJson: communityQuery });
     if (!res.valid) return res;
     return { valid: true };
 }

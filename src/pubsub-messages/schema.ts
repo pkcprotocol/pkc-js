@@ -17,6 +17,7 @@ import { ChallengeFileSchema, ChallengeFromGetChallengeSchema } from "../communi
 import { keys, omit } from "remeda";
 import { CommentModerationPubsubMessagePublicationSchema } from "../publications/comment-moderation/schema.js";
 import { CommunityEditPubsubMessagePublicationSchema } from "../publications/community-edit/schema.js";
+import { CommunityQueryPubsubMessagePublicationSchema } from "../publications/community-query/schema.js";
 import { Uint8ArraySchema, nonNegativeIntStringSchema } from "../schema.js";
 
 const AcceptedChallengeTypeSchema = z.string().min(1);
@@ -63,7 +64,8 @@ export const DecryptedChallengeRequestPublicationSchema = z.object({
     vote: VotePubsubMessagePublicationSchema.loose().optional(),
     commentEdit: CommentEditPubsubMessagePublicationWithFlexibleAuthorSchema.loose().optional(),
     commentModeration: CommentModerationPubsubMessagePublicationSchema.loose().optional(),
-    communityEdit: CommunityEditPubsubMessagePublicationSchema.loose().optional()
+    communityEdit: CommunityEditPubsubMessagePublicationSchema.loose().optional(),
+    communityQuery: CommunityQueryPubsubMessagePublicationSchema.loose().optional()
 });
 
 // ChallengeRequestMessage.encrypted.ciphertext decrypts to JSON, with these props
@@ -126,6 +128,26 @@ export const DecryptedChallengeVerificationSchema = z
     .object({
         comment: CommentIpfsSchema.loose(),
         commentUpdate: CommentUpdateForChallengeVerificationSchema.loose()
+    })
+    .strict();
+
+// An `encrypted` envelope carried inside JSON, so its bytes are base64 strings
+export const EncryptedEncodedSchema = z
+    .object({
+        ciphertext: z.string().min(1),
+        iv: z.string().min(1),
+        tag: z.string().min(1),
+        type: z.string().min(1)
+    })
+    .strict();
+
+// What `encrypted` decrypts to in the verification of a communityQuery (issue #717). `queryResult` is encrypted once
+// more, to the key that signed the query (`communityQuery.signature.publicKey`), so only the signer can read the answer.
+// Whoever merely runs the exchange with its own pubsub key, such as an RPC server, forwards it unread. It decrypts to
+// the result of the query that was asked, ModQueueQueryResultSchema for `modQueue`
+export const DecryptedCommunityQueryChallengeVerificationSchema = z
+    .object({
+        queryResult: EncryptedEncodedSchema
     })
     .strict();
 

@@ -519,7 +519,10 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
         ["moves the community to another pubsubTopic", () => ({ pubsubTopic: `exchange-ended-moved-${uuidV4()}` })],
         [
             "turns the pubsub challenge exchange off",
-            (edited) => ({ settings: { ...edited.settings, disablePubsubChallengeExchange: true } })
+            // a community without a challenge exchange cannot keep the private mod queue a new community has (issue #717)
+            (edited) => ({
+                settings: { ...edited.settings, disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } }
+            })
         ]
     ];
     for (const [what, editOf] of editsThatChangeTheChallengeTopic)

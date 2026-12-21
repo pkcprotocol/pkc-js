@@ -92,7 +92,9 @@ describe(`pkc.createCommunity (local)`, async () => {
         expect(community.settings).to.deep.equal({
             ...newEditProps.settings,
             maxPendingApprovalCount: 500,
-            purgeDisapprovedCommentsOlderThan: 1210000
+            purgeDisapprovedCommentsOlderThan: 1210000,
+            // a new community keeps its mod queue private unless settings.modQueue says public (issue #717)
+            modQueue: { visibility: "private" }
         });
         await community.delete();
     });

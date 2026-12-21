@@ -149,7 +149,7 @@ describeSkipIfRpc.concurrent("Gateway loading of local community IPNS", async ()
 
         const modSigner = await pkc.createSigner();
         await community.edit({
-            settings: { challenges: [{ ...community.settings.challenges[0], pendingApproval: true }] },
+            settings: { challenges: [{ ...community.settings.challenges[0], pendingApproval: true }], modQueue: { visibility: "public" } },
             roles: {
                 [modSigner.address]: { role: "moderator" }
             }

@@ -15,6 +15,8 @@ import type {
     DecryptedChallengeRequestMessageType,
     DecryptedChallengeVerification,
     DecryptedChallengeVerificationMessageType,
+    DecryptedCommunityQueryChallengeVerification,
+    EncryptedEncoded,
     EncodedDecryptedChallengeAnswerMessageType,
     EncodedDecryptedChallengeMessageType,
     EncodedDecryptedChallengeRequestMessageType,
@@ -56,6 +58,7 @@ import type { CommentIpfsType } from "./comment/types.js";
 import {
     parseDecryptedChallengeAnswerWithPKCErrorIfItFails,
     parseDecryptedChallengeVerification,
+    parseDecryptedCommunityQueryChallengeVerification,
     parseDecryptedChallengeWithPKCErrorIfItFails,
     parseJsonWithPKCErrorIfFails
 } from "../schema/schema-util.js";
@@ -374,6 +377,14 @@ class Publication extends TypedEmitter<PublicationEvents> {
         throw Error("should be handled in comment, not publication");
     }
 
+    // Only a CommunityQuery gets a verification with `queryResult` (issue #717), and it overrides this
+    protected async _decryptQueryResultAndUpdateProps(args: {
+        queryResult: EncryptedEncoded;
+        communityMessagePublicKey: Uint8Array;
+    }): Promise<void> {
+        throw Error("should be handled in communityQuery, not publication");
+    }
+
     protected getType(): PublicationTypeName {
         throw new Error(`Should be implemented by children of Publication`);
     }
@@ -397,6 +408,19 @@ class Publication extends TypedEmitter<PublicationEvents> {
                 await this._verifyDecryptedChallengeVerificationAndUpdateCommentProps(<DecryptedChallengeVerification>verification);
             } catch (e) {
                 this._log.error("_handleRpcChallengeVerification: The comment in a successful challenge verification does not verify", e);
+                await this._tearDownThenWriteFailure(e as PKCError | Error);
+                return;
+            }
+        }
+        if (verification.queryResult) {
+            // The RPC server ran the exchange and could not read these: they are encrypted to the signer this client holds
+            try {
+                await this._decryptQueryResultAndUpdateProps({
+                    queryResult: verification.queryResult,
+                    communityMessagePublicKey: verification.signature.publicKey
+                });
+            } catch (e) {
+                this._log.error("_handleRpcChallengeVerification: Failed to read the query result of a challenge verification", e);
                 await this._tearDownThenWriteFailure(e as PKCError | Error);
                 return;
             }
@@ -539,6 +563,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
             return;
         }
         let decryptedChallengeVerification: DecryptedChallengeVerification | undefined;
+        let decryptedQueryVerification: DecryptedCommunityQueryChallengeVerification | undefined;
         let newPublishingState: Publication["publishingState"];
         if (msg.challengeSuccess) {
             newPublishingState = "succeeded";
@@ -585,7 +610,10 @@ class Publication extends TypedEmitter<PublicationEvents> {
                 }
 
                 try {
-                    decryptedChallengeVerification = parseDecryptedChallengeVerification(decryptedJson);
+                    // The verification of a query carries its answer, the verification of anything else a comment
+                    if (this.getType() === "communityQuery")
+                        decryptedQueryVerification = parseDecryptedCommunityQueryChallengeVerification(decryptedJson);
+                    else decryptedChallengeVerification = parseDecryptedChallengeVerification(decryptedJson);
                 } catch (e) {
                     log.error(
                         "_handleIncomingChallengeVerificationPubsubMessage: could not parse challengeverification.encrypted due to invalid schema",
@@ -608,7 +636,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
             );
         }
 
-        const challengeVerificationMsg = { ...msg, ...decryptedChallengeVerification };
+        const challengeVerificationMsg = { ...msg, ...decryptedChallengeVerification, ...decryptedQueryVerification };
 
         // Same re-check as in _handleIncomingChallengePubsubMessage: the guard at the top ran before the
         // awaits, and a copy of this CHALLENGEVERIFICATION from another provider may have recorded the
@@ -641,6 +669,21 @@ class Publication extends TypedEmitter<PublicationEvents> {
             log(
                 "_handleIncomingChallengeVerificationPubsubMessage: Updated the props of this instance with challengeverification.encrypted"
             );
+        }
+        if (decryptedQueryVerification?.queryResult) {
+            try {
+                await this._decryptQueryResultAndUpdateProps({
+                    queryResult: decryptedQueryVerification.queryResult,
+                    communityMessagePublicKey: msg.signature.publicKey
+                });
+            } catch (e) {
+                log.error(
+                    "_handleIncomingChallengeVerificationPubsubMessage: Failed to read the query result of a challenge verification",
+                    e
+                );
+                await this._tearDownThenWriteFailure(e as PKCError | Error);
+                return;
+            }
         }
 
         // The emit runs the listeners of the application, and one that throws must not leave the exchange subscribed and
@@ -1478,7 +1521,8 @@ class Publication extends TypedEmitter<PublicationEvents> {
             vote: rpcClient.publishVote,
             commentEdit: rpcClient.publishCommentEdit,
             commentModeration: rpcClient.publishCommentModeration,
-            communityEdit: rpcClient.publishCommunityEdit
+            communityEdit: rpcClient.publishCommunityEdit,
+            communityQuery: rpcClient.publishCommunityQuery
         } as const;
 
         // PKCRpcClient will take care of zod parsing for us
@@ -1934,7 +1978,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
                         decryptedChallengeVerification
                     );
                     // need to remove publicatioon fields from challenge verification otherwise verifyChallengeVerification will throw
-                    const publicationFieldsToRemove = ["comment", "commentUpdate"] as const;
+                    const publicationFieldsToRemove = ["comment", "commentUpdate", "queryResult"] as const;
                     verificationHandling = this._handleIncomingChallengeVerificationPubsubMessage(
                         omit(decryptedChallengeVerification, publicationFieldsToRemove)
                     );

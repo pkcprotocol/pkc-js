@@ -54,7 +54,7 @@ for (const commentInPendingApprovalDepth of depthsToTest) {
             community.setMaxListeners(100);
             modSigner = await pkc.createSigner();
             await community.edit({
-                settings: { challenges: [createPendingApprovalChallenge()] },
+                settings: { challenges: [createPendingApprovalChallenge()], modQueue: { visibility: "public" } },
                 roles: {
                     [modSigner.address]: { role: "moderator" }
                 }
@@ -374,7 +374,7 @@ describeSkipIfRpc.sequential("Pending approval: challenge attaches commentUpdate
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({
-            settings: { challenges: [{ name: "pending-with-reason", pendingApproval: true }] }
+            settings: { challenges: [{ name: "pending-with-reason", pendingApproval: true }], modQueue: { visibility: "public" } }
         });
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });

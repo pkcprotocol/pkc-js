@@ -36,6 +36,7 @@ import { CommunitySignedPropertyNames } from "../../../../community/schema.js";
 import { DbHandler } from "../db-handler.js";
 import { getHighestAcceptedAnchorSequence } from "./anchor-publishing.js";
 import { PageGenerator } from "../page-generator.js";
+import { PrivateModQueue, settingsWithExplicitModQueueVisibility } from "./private-mod-queue.js";
 
 export async function initSignerProps(community: LocalCommunity, newSignerProps: InternalCommunityRecordBeforeFirstUpdateType["signer"]) {
     community.signer = new SignerWithPublicKeyAddress(newSignerProps);
@@ -343,6 +344,10 @@ export async function createNewLocalCommunityDb(community: LocalCommunity) {
     if (typeof community.settings?.purgeDisapprovedCommentsOlderThan !== "number") {
         community.settings = { ...community.settings, purgeDisapprovedCommentsOlderThan: 1.21e6 }; // two weeks
     }
+    // A new community keeps its mod queue private (issue #717): what is waiting for approval is what a challenge held
+    // back, and publishing it serves it to everyone unmoderated. `settings.modQueue: { visibility: "public" }` at creation
+    // publishes it. A community without a challenge exchange cannot answer a query, so its mod queue can only be public.
+    community.settings = settingsWithExplicitModQueueVisibility(community.settings);
 
     // Creation can throw: the DB file is only created further down, after every check that can refuse the settings,
     // so a refused creation leaves nothing on disk (issue #540).
@@ -545,5 +550,6 @@ export async function initDbHandlerIfNeeded(community: LocalCommunity) {
         community._dbHandler = new DbHandler(community);
         await community._dbHandler.initDbConfigIfNeeded();
         community._pageGenerator = new PageGenerator(community);
+        community._privateModQueue = new PrivateModQueue(community);
     }
 }
