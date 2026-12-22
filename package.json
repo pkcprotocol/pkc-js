@@ -127,7 +127,7 @@
         "p-limit": "7.3.0",
         "p-retry": "8.0.0",
         "p-timeout": "7.0.1",
-        "probe-image-size": "7.4.0",
+        "probe-image-size": "7.5.0",
         "quick-lru": "5.1.1",
         "remeda": "2.39.0",
         "retry": "0.13.1",
