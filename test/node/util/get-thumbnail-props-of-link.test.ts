@@ -134,17 +134,18 @@ describe("getThumbnailPropsOfLink", () => {
             });
         });
 
-        it("keeps the width and height of a body image without probing it", async () => {
+        it("probes a body image instead of publishing its width and height attributes", async () => {
             const { community, emit } = createFakeCommunity();
 
             const props = await getThumbnailPropsOfLink("http://thumbnail-body-image-test.example/body-image", community, servers.proxyUrl);
 
             expect(emit).not.toHaveBeenCalled();
-            expect(servers.originRequestUrls()).to.deep.equal(["/body-image"]);
+            expect(servers.originRequestUrls()).to.deep.equal(["/body-image", "/image.png"]);
+            expect(servers.directOriginRequestUrls()).to.deep.equal([]);
             expect(props).to.deep.equal({
-                thumbnailUrl: "http://thumbnail-body-image-test.example/images/missing.png",
-                thumbnailUrlWidth: 640,
-                thumbnailUrlHeight: 480
+                thumbnailUrl: "http://thumbnail-body-image-test.example/image.png",
+                thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+                thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
             });
         });
 

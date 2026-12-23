@@ -102,6 +102,10 @@ async function _getThumbnailUrlOfLink(url: string, fetchImpl: typeof globalThis.
     if (result.statusCode >= 400) throw new Error(`The link answered with HTTP status ${result.statusCode}`);
     if (!result.image) return undefined;
 
+    // The width and height of a body <img> are the size the page shows it at, not the size of the image, so leave
+    // them out and let the caller probe the image
+    if (result.imageSource === "body") return { thumbnailUrl: result.image };
+
     return {
         thumbnailUrl: result.image,
         thumbnailUrlWidth: result.imageWidth ?? undefined,
