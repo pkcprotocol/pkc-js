@@ -9,6 +9,8 @@ import type { RemoteCommunity } from "../../../dist/node/community/remote-commun
 import {
     createThumbnailLinkServers,
     THUMBNAIL_TEST_HTTP_IMAGE_HOST,
+    THUMBNAIL_TEST_HTTPS_IMAGE_HOST,
+    THUMBNAIL_TEST_HTTPS_PAGE_HOST,
     THUMBNAIL_TEST_IMAGE_HEIGHT,
     THUMBNAIL_TEST_IMAGE_WIDTH,
     THUMBNAIL_TEST_PRIVATE_DNS_HOST,
@@ -48,7 +50,7 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
     });
 
     afterAll(async () => {
-        await servers.close();
+        await servers?.close();
     });
 
     beforeEach(() => {
@@ -64,6 +66,23 @@ describe("getThumbnailPropsOfLink without a proxy", () => {
         expect(servers.originRequestUrls()).to.deep.equal(["/page-without-dimensions", "/image.png"]);
         expect(props).to.deep.equal({
             thumbnailUrl: `http://${THUMBNAIL_TEST_HTTP_IMAGE_HOST}/image.png`,
+            thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
+            thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
+        });
+    });
+
+    it("gets an https page and probes its https og:image", async () => {
+        const { community, emit } = createFakeCommunity();
+
+        const props = await getThumbnailPropsOfLink(`https://${THUMBNAIL_TEST_HTTPS_PAGE_HOST}/page-without-dimensions`, community);
+
+        expect(emit).not.toHaveBeenCalled();
+        expect(servers.originRequests.map(({ url, secure }) => ({ url, secure }))).to.deep.equal([
+            { url: "/page-without-dimensions", secure: true },
+            { url: "/image.png", secure: true }
+        ]);
+        expect(props).to.deep.equal({
+            thumbnailUrl: `https://${THUMBNAIL_TEST_HTTPS_IMAGE_HOST}/image.png`,
             thumbnailUrlWidth: THUMBNAIL_TEST_IMAGE_WIDTH,
             thumbnailUrlHeight: THUMBNAIL_TEST_IMAGE_HEIGHT
         });

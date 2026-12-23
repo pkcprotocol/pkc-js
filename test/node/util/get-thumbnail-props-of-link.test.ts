@@ -33,7 +33,7 @@ describe("getThumbnailPropsOfLink", () => {
     });
 
     afterAll(async () => {
-        await servers.close();
+        await servers?.close();
     });
 
     beforeEach(() => {

@@ -22,7 +22,7 @@ import forge from "node-forge";
 // get-thumbnail-props-of-link-without-proxy.test.ts). Test hostnames then resolve to THUMBNAIL_TEST_PUBLIC_ADDRESS,
 // except THUMBNAIL_TEST_PRIVATE_DNS_HOST, which resolves to 127.0.0.1. createPinnedFetch refuses 127.0.0.1, so the
 // origin cannot be given as the answer: while the servers are open, a connection to a test hostname goes to the HTTP
-// origin's port, and an answer of THUMBNAIL_TEST_PUBLIC_ADDRESS is swapped for 127.0.0.1 after createPinnedFetch has
+// or HTTPS origin's port, and an answer of THUMBNAIL_TEST_PUBLIC_ADDRESS is swapped for 127.0.0.1 after createPinnedFetch has
 // checked it. Nothing is ever sent to THUMBNAIL_TEST_PUBLIC_ADDRESS.
 
 export const THUMBNAIL_TEST_IMAGE_WIDTH = 640;
@@ -360,33 +360,40 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
     const defaultCaCertificates = tls.getCACertificates("default");
     tls.setDefaultCACertificates([...defaultCaCertificates, certificate.cert]);
 
-    // Sends port-80 connections createPinnedFetch opens for test hostnames to the HTTP origin (explicit non-80
-    // ports stay as requested so tests can hit dedicated raw TCP servers). createPinnedFetch connects with
-    // http.request({ agent: false, lookup }), which opens the socket through http.Agent.prototype.createConnection.
-    // Patch that rather than net.createConnection: Node 22.19 and 22.20 copy net.createConnection onto the prototype
-    // when node:http loads, so a later net patch would never be called
-    const createConnection = http.Agent.prototype.createConnection;
+    // Sends port-80 and port-443 connections createPinnedFetch opens for test hostnames to the HTTP and HTTPS origins
+    // (other ports stay as requested so tests can hit dedicated raw TCP servers). createPinnedFetch connects with
+    // http(s).request({ agent: false, lookup }), which opens the socket through createConnection on http.Agent.prototype
+    // or https.Agent.prototype; each has its own. Patch those rather than net.createConnection: Node 22.19 and 22.20
+    // copy net.createConnection onto the prototype when node:http loads, so a later net patch would never be called
     const toOrigin = (address: string): string => (address === THUMBNAIL_TEST_PUBLIC_ADDRESS ? "127.0.0.1" : address);
-    http.Agent.prototype.createConnection = function (this: http.Agent, options: net.TcpNetConnectOpts, ...rest: unknown[]) {
-        const checkedLookup = options?.lookup;
-        if (options && typeof options === "object" && options.host && isTestHostname(options.host) && checkedLookup) {
-            // The answer is swapped only after createPinnedFetch's lookup has checked it
-            const lookup: net.LookupFunction = (hostname, lookupOptions, callback) =>
-                checkedLookup(hostname, lookupOptions, (error, address, family) => {
-                    if (error) callback(error, address, family);
-                    else if (Array.isArray(address))
-                        callback(
-                            null,
-                            address.map((entry) => ({ ...entry, address: toOrigin(entry.address) })),
-                            family
-                        );
-                    else callback(null, toOrigin(address), family);
-                });
-            const targetPort = !options.port || Number(options.port) === 80 ? originPort : options.port;
-            options = { ...options, port: targetPort, lookup };
-        }
-        return Reflect.apply(createConnection, this, [options, ...rest]);
-    } as typeof http.Agent.prototype.createConnection;
+    const redirectToOrigin = (agentPrototype: http.Agent, defaultPort: number, targetOriginPort: number): (() => void) => {
+        const createConnection = agentPrototype.createConnection;
+        agentPrototype.createConnection = function (this: http.Agent, options: net.TcpNetConnectOpts, ...rest: unknown[]) {
+            const checkedLookup = options?.lookup;
+            if (options && typeof options === "object" && options.host && isTestHostname(options.host) && checkedLookup) {
+                // The answer is swapped only after createPinnedFetch's lookup has checked it
+                const lookup: net.LookupFunction = (hostname, lookupOptions, callback) =>
+                    checkedLookup(hostname, lookupOptions, (error, address, family) => {
+                        if (error) callback(error, address, family);
+                        else if (Array.isArray(address))
+                            callback(
+                                null,
+                                address.map((entry) => ({ ...entry, address: toOrigin(entry.address) })),
+                                family
+                            );
+                        else callback(null, toOrigin(address), family);
+                    });
+                const targetPort = !options.port || Number(options.port) === defaultPort ? targetOriginPort : options.port;
+                options = { ...options, port: targetPort, lookup };
+            }
+            return Reflect.apply(createConnection, this, [options, ...rest]);
+        } as typeof http.Agent.prototype.createConnection;
+        return () => {
+            agentPrototype.createConnection = createConnection;
+        };
+    };
+    const restoreHttpConnections = redirectToOrigin(http.Agent.prototype, 80, originPort);
+    const restoreHttpsConnections = redirectToOrigin(https.Agent.prototype, 443, httpsOriginPort);
 
     return {
         originPort,
@@ -403,7 +410,8 @@ export const createThumbnailLinkServers = async (): Promise<ThumbnailLinkServers
             hugePageBytesSent = 0;
         },
         close: async () => {
-            http.Agent.prototype.createConnection = createConnection;
+            restoreHttpConnections();
+            restoreHttpsConnections();
             tls.setDefaultCACertificates(defaultCaCertificates);
             for (const server of servers) server.closeAllConnections();
             for (const server of servers) await new Promise((resolve) => server.close(resolve));
