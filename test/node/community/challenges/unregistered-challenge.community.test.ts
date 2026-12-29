@@ -4,6 +4,7 @@ import { getCommunityChallengeFromCommunityChallengeSettings } from "../../../..
 import { syncChallengesWithRegistry } from "../../../../dist/node/runtime/node/community/local-community/registry-sync.js";
 import { updateDbInternalState } from "../../../../dist/node/runtime/node/community/local-community/db-state.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
+import { spyOnSignerKeyGivenToHost } from "../../../helpers/community-host.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { ChallengeFileFactoryInput, CommunityChallengeSetting } from "../../../../dist/node/community/types.js";
@@ -79,7 +80,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
         delete pkc.settings.challenges!["my-challenge"];
         delete pkc.settings.challenges!["other-challenge"];
 
-        const keyImportSpy = vi.spyOn(pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
+        const keyImportSpy = spyOnSignerKeyGivenToHost(community);
         // a failed start must not run the running-community teardown either: it unsubscribes from pubsub and unpins
         const unsubscribeSpy = vi.spyOn(community._clientsManager, "pubsubUnsubscribe");
         const startedStates: string[] = [];
@@ -105,7 +106,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
             [2, "other-challenge", "ERR_CHALLENGE_NOT_REGISTERED"]
         ]);
 
-        // nothing went online: no key import into kubo, no publishing state
+        // nothing went online: the host was not given the key, no publishing state
         expect(keyImportSpy).not.toHaveBeenCalled();
         expect(startedStates).to.not.include("publishing-ipns");
         expect(unsubscribeSpy).not.toHaveBeenCalled();
@@ -119,7 +120,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
         await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD" });
 
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "other-challenge" }] } });
-        const keyImportSpy = vi.spyOn(pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
+        const keyImportSpy = spyOnSignerKeyGivenToHost(community);
         await community.start();
         expect(keyImportSpy).toHaveBeenCalledOnce();
         expect(community.started).to.be.true;

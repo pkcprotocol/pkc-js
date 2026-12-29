@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { Key } from "interface-datastore";
 import { unixfs } from "@helia/unixfs";
@@ -7,6 +8,7 @@ import type { PKC } from "../../dist/node/pkc/pkc.js";
 import type { InputPKCOptions } from "../../dist/node/types.js";
 import type { Libp2pJsClient } from "../../dist/node/helia/libp2pjsClient.js";
 import { isHeliaHostTestMode } from "../../dist/node/test/test-util.js";
+import { getCommunityIpfsBackend } from "../../dist/node/runtime/node/community/ipfs-backend/index.js";
 import { itSkipIfRpc, describeSkipIfRpc } from "./conditional-tests.js";
 
 // What a community's host holds, asked of the host itself: the test server's Kubo, or the PKC's own libp2p-js (Helia) node
@@ -116,4 +118,11 @@ export function ipfsOptionsForRpcServer(
 // mockPKC makes the node a Helia host: a Kubo host there is on mock pubsub, which the libp2p-js readers never see
 export function kuboOptionsUnlessHeliaHost(kuboUrl = "http://localhost:15001/api/v0"): Pick<InputPKCOptions, "kuboRpcClientsOptions"> {
     return isHeliaHostTestMode() ? {} : { kuboRpcClientsOptions: [kuboUrl] };
+}
+
+// A spy on the host being given the community's signer key, which start() does once it goes online: Kubo's key import. A
+// Helia host signs with the key itself and imports nothing, so there it is the step of start() that stands in its place
+export function spyOnSignerKeyGivenToHost(community: LocalCommunity) {
+    if (heliaHostOf(community._pkc)) return vi.spyOn(getCommunityIpfsBackend(community), "ensureSignerKey");
+    return vi.spyOn(community._pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
 }
