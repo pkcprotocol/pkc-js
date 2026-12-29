@@ -2,7 +2,7 @@
 
 ## Summary
 
-A `communityQuery` is a publication that reads private community data (issue #717). It travels through the normal challenge exchange, so the community knows who is asking from the signature and its roles, and it stores nothing. The community answers inside the `CHALLENGEVERIFICATION`, encrypted to the key that signed the query.
+A `communityQuery` is a publication that reads private community data (issue #717). It travels through the normal challenge exchange, so the community knows who is asking from the signature and its roles, and it stores nothing. The community answers inside the `CHALLENGEVERIFICATION`, encrypted to a key the client made for that one query.
 
 The first and only query is `modQueue`. It lets a community keep its mod queue private: what is waiting for approval is not published in the record, and a role holder reads it by asking.
 
@@ -29,13 +29,14 @@ const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
 Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication fields:
 
 ```json
-{ "communityQuery": { "query": { "name": "modQueue" }, "communityPublicKey": "...", "timestamp": 0, "protocolVersion": "...", "signature": {} } }
+{ "communityQuery": { "query": { "name": "modQueue" }, "encryption": { "type": "ed25519-aes-gcm", "publicKey": "<32 bytes, base64>" }, "communityPublicKey": "...", "timestamp": 0, "protocolVersion": "...", "signature": {} } }
 ```
 
 | Rule | Detail |
 |---|---|
 | One query per publication | `query` is `{ name, options? }`. A client that needs two things publishes two queries. This keeps one type per field, needs no rule for duplicates or partial answers, and lets a community challenge or rate-limit by query name later |
 | `options` is absent when a query takes none | Empty objects are stripped from every record before it is signed (`removeNullUndefinedEmptyObjectsValuesRecursively`), so `options: {}` is sent as no `options`. `name` keeps `query` from ever being empty. `modQueue` takes no options |
+| A key per query | `encryption` is `{ type, publicKey }`, the shape of a community record's `encryption`. `createCommunityQuery` makes a new ed25519 key pair for every query (`newCommunityQueryEncryption`), signs the public half into the query and keeps the private half on the instance (`_encryptionPrivateKey`): not in `toJSON`, never sent to an RPC server. A user cannot pass `encryption`. A query without it fails the schema, and a `type` other than `ed25519-aes-gcm` is refused with `ERR_COMMUNITY_QUERY_ENCRYPTION_TYPE_IS_NOT_SUPPORTED` |
 | Named queries only | There are no field paths. Each name is defined here and has a fixed meaning |
 | Strict | An unknown name, or one the signer has no role for, is refused. The `reason` ends with `: <queryName>` (`ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED`, `ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE`) |
 | Refused before challenges | The check is in `checkPublicationValidity`, so a stranger costs the community one decrypt and one signature check |
@@ -51,9 +52,15 @@ Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication
 { "queryResult": { "ciphertext": "...", "iv": "...", "tag": "...", "type": "ed25519-aes-gcm" } }
 ```
 
-`queryResult` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.signature.publicKey`, so only the signer of the query opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the signer (`createCommunityQuery(signedMessage)`, which is what the RPC server builds) leaves `result` unset and does not fail.
+`queryResult` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.encryption.publicKey`, so only the instance that made that key opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the private half (`createCommunityQuery(signedMessage)`, which is what the RPC server builds, or one recreated from JSON) leaves `result` unset and does not fail.
 
-The client decrypts it with the signer's private key and the public key that signed the verification, which is the community's. It decrypts to the result of the query that was asked. For `modQueue`:
+Why a key per query and not the key that signed it:
+
+- **No replay.** Behind an RPC server the client checks nothing about the exchange, and the server picks the `challengeRequestId`. With a fixed key, a server could hand back the answer to an earlier query and it would decrypt. An answer to an earlier query was encrypted to a key that no longer exists.
+- **Old answers stay closed.** The private half is dropped with the instance, so a moderator's key stolen later opens no recorded answer. The community's key still would, as for every challenge exchange.
+- **A signer only signs.** The key that signed the query says who is asking and decrypts nothing.
+
+The client decrypts it with the private half of the query's key and the public key that signed the verification, which is the community's. It decrypts to the result of the query that was asked. For `modQueue`:
 
 ```json
 { "stateId": "p7Xq2mE4vT9sKc1LhR8dZw", "pageCids": { "pendingApproval": "Qm..." }, "key": "<32 bytes, base64>" }
@@ -85,7 +92,7 @@ A moderator's client watches `queries.modQueue.stateId` in the record it already
 - It is random, not a hash: someone whose own comment is pending cannot confirm a guess about what else is queued.
 - It leaks that the queue changed between two record updates, and nothing else.
 - The answer carries the `stateId` of the state it describes, because the queue can move between the record a client read and the answer it gets. The client remembers the answer's value.
-- A state is identified by the set of pending comment cids, `community.roles` and the roles allowed to read. A change of any of them makes a new state.
+- A state is identified by the set of pending comment cids, `community.roles`, the roles allowed to read and the key that signs comment updates (`community.signer.publicKey`). A change of any of them makes a new state. The key is there because a reader refuses comment updates signed by another key than the one of the record it holds, so pages built under an earlier key must not be kept.
 
 ### Pages and key
 
@@ -110,7 +117,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 
 ## What stays exposed
 
-- **Key delivery.** The key travels in the verification. Someone who recorded that message, kept the encrypted pages and later obtains the community private key can open that state. Every challenge exchange has this exposure today (issue #472).
+- **Key delivery.** The key travels in the verification. Someone who recorded that message, kept the encrypted pages and later obtains the community private key can open that state. Every challenge exchange has this exposure today (issue #472). A moderator's key does not open it: the answer is encrypted to a key made for the query and dropped after it.
 - **Size and churn.** The encrypted pages are announced like other content, so a network observer who learns a cid sees its size and how often it changes.
 - **The RPC server** learns that a query was made, the cid and size of the pages it fetched, and the domain names it resolved.
 - **Role holders.** Anyone allowed to read can leak the queue, and a removed moderator keeps what they already downloaded.
@@ -132,5 +139,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 - Reading `community.modQueue` on a community whose record has `queries.modQueue`. It is empty by design.
 - Treating `settings.queries.modQueue` as the switch. It only names the roles; `settings.modQueue.visibility` is the switch.
 - Editing `settings` without spreading the current ones on a community restricted to some roles, which opens the queue to every role (it stays private).
+- Storing `challengeVerification.queryResult` to decrypt it later, or recreating a `CommunityQuery` from JSON to read its answer. The key is gone with the instance; keep `query.result` or `query.raw.queryResult`.
+- Reusing one `encryption` key for two queries, or passing the signer's key as `encryption`. The key is single use, which is what stops a replayed answer.
 - Expecting the node owner to read the queue without a role. The query is authorized by `community.roles`, not by hosting the community.
 - Adding a query that returns a field path or anything from `settings.challenges`. Queries are named, each with its own rule for who may ask.

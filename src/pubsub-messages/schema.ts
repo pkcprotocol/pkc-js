@@ -142,7 +142,7 @@ export const EncryptedEncodedSchema = z
     .strict();
 
 // What `encrypted` decrypts to in the verification of a communityQuery (issue #717). `queryResult` is encrypted once
-// more, to the key that signed the query (`communityQuery.signature.publicKey`), so only the signer can read the answer.
+// more, to the key made for that one query (`communityQuery.encryption.publicKey`), so only its maker can read the answer.
 // Whoever merely runs the exchange with its own pubsub key, such as an RPC server, forwards it unread. It decrypts to
 // the result of the query that was asked, ModQueueQueryResultSchema for `modQueue`
 export const DecryptedCommunityQueryChallengeVerificationSchema = z

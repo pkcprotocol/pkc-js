@@ -19,7 +19,13 @@ import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-loca
 import type { SignerType } from "../../../../dist/node/signer/types.js";
 import type { DecryptedChallengeVerificationMessageType } from "../../../../dist/node/pubsub-messages/types.js";
 import type CommunityQuery from "../../../../dist/node/publications/community-query/community-query.js";
+import { decodeEncrypted, decryptEd25519AesGcm } from "../../../../dist/node/signer/encryption.js";
+import { signCommunityQuery } from "../../../../dist/node/signer/signatures.js";
+import Logger from "@pkcprotocol/pkc-logger";
+import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
+import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 
+const testLog = Logger({ namespace: "pkc-js:test:private-mod-queue" });
 const pendingApprovalCommentProps = { challengeRequest: { challengeAnswers: { "0": "pending" } } };
 
 async function publishQuery({
@@ -153,7 +159,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
             signer: modSigner
         });
         expect(challengeVerification.challengeSuccess).to.be.true;
-        // the answers are encrypted to the signer: the verification carries an envelope, not the answers
+        // the answers are encrypted to the query's key: the verification carries an envelope, not the answers
         expect(challengeVerification.queryResult).to.have.keys(["ciphertext", "iv", "tag", "type"]);
         expect(challengeVerification.queryResult!.type).to.equal("ed25519-aes-gcm");
 
@@ -261,8 +267,121 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         expect(query.getType()).to.equal("communityQuery");
     });
 
-    it("an instance without the signer's key cannot read the answer", async () => {
-        // What an RPC server holds: the signed query, not the signer. It runs the exchange and forwards the envelope
+    it("every query carries a signed encryption key of its own, whose private half is not in its JSON", async () => {
+        const create = () =>
+            remotePKC.createCommunityQuery({ communityPublicKey: community.publicKey, signer: modSigner, query: { name: "modQueue" } });
+        const [first, second] = [await create(), await create()];
+        for (const query of [first, second]) {
+            const signed = query.raw.pubsubMessageToPublish!;
+            expect(signed.encryption.type).to.equal("ed25519-aes-gcm");
+            expect(uint8ArrayFromString(signed.encryption.publicKey, "base64").length).to.equal(32);
+            expect(signed.signature.signedPropertyNames).to.include("encryption");
+            expect(query.encryption).to.deep.equal(signed.encryption);
+            expect(signed.encryption.publicKey).to.not.equal(modSigner.publicKey); // not the key that signed
+            expect(query._encryptionPrivateKey).to.be.a("string");
+            expect(JSON.stringify(query)).to.not.include(query._encryptionPrivateKey!);
+        }
+        expect(second.encryption.publicKey).to.not.equal(first.encryption.publicKey);
+    });
+
+    it("createCommunityQuery refuses an encryption key from the user, and a signed query without one", async () => {
+        try {
+            await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" },
+                encryption: { type: "ed25519-aes-gcm", publicKey: modSigner.publicKey }
+            } as Parameters<PKCType["createCommunityQuery"]>[0]);
+            expect.fail("createCommunityQuery should have refused the user's encryption");
+        } catch (e) {
+            expect((e as { code?: string }).code).to.equal("ERR_INVALID_CREATE_COMMUNITY_QUERY_ARGS_SCHEMA");
+        }
+
+        const signed = (
+            await remotePKC.createCommunityQuery({
+                communityPublicKey: community.publicKey,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            })
+        ).raw.pubsubMessageToPublish!;
+        const { encryption, ...withoutEncryption } = signed;
+        expect(encryption).to.be.an("object");
+        await expect(
+            remotePKC.createCommunityQuery(withoutEncryption as Parameters<PKCType["createCommunityQuery"]>[0])
+        ).rejects.toMatchObject({ code: "ERR_INVALID_CREATE_COMMUNITY_QUERY_ARGS_SCHEMA" });
+    });
+
+    it("an answer opens only with the key of its own query: not with a later query's key, nor with the signer's", async () => {
+        const first = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
+        const second = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
+        const firstAnswer = decodeEncrypted(first.challengeVerification.queryResult!);
+        const communityKey = uint8ArrayToString(first.challengeVerification.signature.publicKey, "base64");
+
+        const opened = await decryptEd25519AesGcm(firstAnswer, first.query._encryptionPrivateKey!, communityKey);
+        expect(JSON.parse(opened)).to.deep.equal(first.query.raw.queryResult);
+
+        // What a replayed answer meets: the key of the query it is passed off as the answer to
+        await expect(decryptEd25519AesGcm(firstAnswer, second.query._encryptionPrivateKey!, communityKey)).rejects.toThrow();
+        // A moderator's key, also one stolen later, opens nothing
+        await expect(decryptEd25519AesGcm(firstAnswer, modSigner.privateKey, communityKey)).rejects.toThrow();
+    });
+
+    it("refuses a query whose encryption type the community does not have, with a reason that names it", async () => {
+        const template = (
+            await remotePKC.createCommunityQuery({
+                communityPublicKey: community.publicKey,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            })
+        ).raw.pubsubMessageToPublish!;
+        const { signature: _signature, ...unsigned } = template;
+        const toSign = {
+            ...unsigned,
+            encryption: { ...template.encryption, type: "not-a-type" },
+            signer: modSigner,
+            communityAddress: community.address
+        };
+        const signature = await signCommunityQuery({ communityQuery: toSign, pkc: remotePKC, log: testLog });
+        const { signer: _signer, communityAddress: _communityAddress, ...wire } = toSign;
+        const query = await remotePKC.createCommunityQuery({ ...wire, signature });
+        const verificationPromise = new Promise<DecryptedChallengeVerificationMessageType>((resolve) =>
+            query.once("challengeverification", resolve)
+        );
+        await query.publish();
+        const challengeVerification = await verificationPromise;
+        expect(challengeVerification.challengeSuccess).to.be.false;
+        expect(challengeVerification.reason).to.equal(`${messages.ERR_COMMUNITY_QUERY_ENCRYPTION_TYPE_IS_NOT_SUPPORTED}: not-a-type`);
+        expect(challengeVerification.queryResult).to.be.undefined;
+    });
+
+    it("the stateId changes when the key that signs comment updates does", async () => {
+        // A reader refuses comment updates signed by another key than the one of the record it holds, so the pages
+        // built under an earlier key must not be handed out again. pkc-js does not change the key of a running
+        // community, so the key is swapped on the instance for the length of one read
+        const local = community as LocalCommunity;
+        const before = (await local._privateModQueue.queriesForRecord())!.stateId;
+        const realPublicKey = local.signer.publicKey;
+        local.signer.publicKey = strangerSigner.publicKey;
+        let during: string;
+        try {
+            during = (await local._privateModQueue.queriesForRecord())!.stateId;
+        } finally {
+            local.signer.publicKey = realPublicKey;
+        }
+        expect(during).to.not.equal(before);
+
+        // Back under the real key the queue is in a state of its own. Let the record name it before the next test
+        const current = (await local._privateModQueue.queriesForRecord())!.stateId;
+        expect(current).to.not.equal(during);
+        local._communityUpdateTrigger = true;
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community.queries?.modQueue?.stateId === current
+        });
+    });
+
+    it("an instance that did not make the query's key cannot read the answer", async () => {
+        // What an RPC server holds: the signed query, not its key. It runs the exchange and forwards the envelope
         const signed = await remotePKC.createCommunityQuery({
             communityPublicKey: community.publicKey,
             signer: modSigner,
@@ -271,6 +390,7 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         expect(signed.raw.pubsubMessageToPublish).to.be.an("object"); // signed at creation: the community's key was known
         const withoutSigner = await remotePKC.createCommunityQuery(signed.raw.pubsubMessageToPublish!);
         expect(withoutSigner.signer).to.be.undefined;
+        expect(withoutSigner._encryptionPrivateKey).to.be.undefined;
         const verificationPromise = new Promise<DecryptedChallengeVerificationMessageType>((resolve) =>
             withoutSigner.once("challengeverification", resolve)
         );

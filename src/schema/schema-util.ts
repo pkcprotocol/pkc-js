@@ -355,7 +355,7 @@ export function parseDecryptedCommunityQueryChallengeVerification(
     else return decryptedChallengeVerificationJson;
 }
 
-// `queryResult`, once decrypted with the signer of the query. `modQueue` is the only query a community answers
+// `queryResult`, once decrypted with the key of the query. `modQueue` is the only query a community answers
 export function parseCommunityQueryResultWithPKCErrorIfItFails(queryResult: z.infer<typeof ModQueueQueryResultSchema>) {
     const parseRes = ModQueueQueryResultSchema.safeParse(queryResult);
     if (!parseRes.success) throw new PKCError("ERR_INVALID_COMMUNITY_QUERY_RESULT_SCHEMA", { zodError: parseRes.error, queryResult });

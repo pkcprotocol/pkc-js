@@ -1,6 +1,6 @@
 // Issue #717: a communityQuery published through an RPC client. The client signs the query and the server runs the
 // challenge exchange for it, so the server decrypts the verification. The community therefore encrypts the answers a
-// second time, to the key that signed the query, and the server forwards an envelope it cannot open. The client opens
+// second time, to a key the client made for that query, and the server forwards an envelope it cannot open. The client opens
 // it with its signer, fetches the encrypted mod queue page through the server by cid, and decrypts and verifies the page
 // itself. Runs its own in-process RPC server so the server-side publication can be inspected.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
@@ -98,16 +98,18 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         expect(challengeVerification.challengeSuccess).to.be.true;
         expect(challengeVerification.queryResult).to.have.keys(["ciphertext", "iv", "tag", "type"]);
 
-        // the client, which holds the signer, read the answers and decrypts the page it fetched through the server
+        // the client, which made the query's key, read the answers and decrypts the page it fetched through the server
         const modQueue = query.result!;
         expect(query.raw.queryResult!.key).to.be.a("string");
         const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
         expect(page.comments.map((pending) => pending.cid)).to.deep.equal([comment.cid]);
         expect(page.comments[0].pendingApproval).to.be.true;
 
-        // the server ran the exchange with a query it was handed already signed: no signer, so no answers
+        // the server ran the exchange with a query it was handed already signed: it never had the query's key
         const serverSideQuery = serverSideQueries.at(-1)!;
         expect(serverSideQuery.signer).to.be.undefined;
+        expect(serverSideQuery._encryptionPrivateKey).to.be.undefined;
+        expect(serverSideQuery.encryption).to.deep.equal(query.encryption);
         expect(serverSideQuery.publishingState).to.equal("succeeded");
         expect(serverSideQuery.raw.queryResult).to.be.undefined;
         expect(serverSideQuery.result).to.be.undefined;

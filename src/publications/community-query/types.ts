@@ -33,5 +33,5 @@ export interface CommunityQueryPublicationPubsubMessageWithCommunityAuthor exten
 
 export type ModQueueQueryResult = z.infer<typeof ModQueueQueryResultSchema>;
 
-// The wire form of the answer, as the community encrypts it to the signer of the query. One member per query name
+// The wire form of the answer, as the community encrypts it to the key of the query. One member per query name
 export type CommunityQueryResultWire = ModQueueQueryResult;

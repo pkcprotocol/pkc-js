@@ -413,7 +413,7 @@ class Publication extends TypedEmitter<PublicationEvents> {
             }
         }
         if (verification.queryResult) {
-            // The RPC server ran the exchange and could not read these: they are encrypted to the signer this client holds
+            // The RPC server ran the exchange and could not read these: they are encrypted to a key only this client holds
             try {
                 await this._decryptQueryResultAndUpdateProps({
                     queryResult: verification.queryResult,

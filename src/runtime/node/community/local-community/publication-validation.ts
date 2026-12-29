@@ -39,7 +39,10 @@ import { CommentPubsubMessageReservedFields } from "../../../../publications/com
 import { crosspostChainDepthUpTo, effectiveMaxCrosspostDepth } from "../../../../publications/comment/crosspost-depth.js";
 import { CommentModerationReservedFields } from "../../../../publications/comment-moderation/schema.js";
 import { CommunityEditPublicationPubsubReservedFields } from "../../../../publications/community-edit/schema.js";
-import { CommunityQueryPublicationPubsubReservedFields } from "../../../../publications/community-query/schema.js";
+import {
+    COMMUNITY_QUERY_ENCRYPTION_TYPE,
+    CommunityQueryPublicationPubsubReservedFields
+} from "../../../../publications/community-query/schema.js";
 import { defaultModQueueQueryRoles } from "../../../../community/schema.js";
 import { CommunityIpfsSchema } from "../../../../community/schema.js";
 import { VotePubsubReservedFields } from "../../../../publications/vote/schema.js";
@@ -684,6 +687,10 @@ async function checkCommunityQueryPublication(
     const communityQuery = request.communityQuery;
     if (intersection(CommunityQueryPublicationPubsubReservedFields, keys(communityQuery)).length > 0)
         return messages.ERR_COMMUNITY_QUERY_HAS_RESERVED_FIELD;
+
+    // The answer can only be encrypted the one way this community has
+    if (communityQuery.encryption.type !== COMMUNITY_QUERY_ENCRYPTION_TYPE)
+        return `${messages.ERR_COMMUNITY_QUERY_ENCRYPTION_TYPE_IS_NOT_SUPPORTED}: ${communityQuery.encryption.type}`;
 
     const queryName = communityQuery.query.name;
     const rolesAllowedToAsk = queryName === "modQueue" ? modQueueQueryRoles(community) : undefined;

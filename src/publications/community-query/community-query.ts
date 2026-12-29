@@ -20,13 +20,27 @@ import type { EncryptedEncoded } from "../../pubsub-messages/types.js";
 import { decodeEncrypted, decryptEd25519AesGcmPublicKeyBuffer } from "../../signer/encryption.js";
 import { parseCommunityQueryResultWithPKCErrorIfItFails, parseJsonWithPKCErrorIfFails } from "../../schema/schema-util.js";
 import { PrivateModQueuePages } from "../../pages/pages.js";
+import { COMMUNITY_QUERY_ENCRYPTION_TYPE } from "./schema.js";
+import { generatePrivateKey, getPublicKeyFromPrivateKey } from "../../signer/util.js";
+
+// A key pair for one query: the public half goes into the signed query as `encryption`, the private half stays on the
+// instance. Never reused, so that an answer can only be the answer to the query that carries its key
+export async function newCommunityQueryEncryption(): Promise<{
+    encryption: CommunityQueryPubsubMessagePublication["encryption"];
+    privateKey: string;
+}> {
+    const privateKey = await generatePrivateKey();
+    return { encryption: { type: COMMUNITY_QUERY_ENCRYPTION_TYPE, publicKey: await getPublicKeyFromPrivateKey(privateKey) }, privateKey };
+}
 
 // A read of private community data (issue #717). It travels through the challenge exchange like every publication, so
 // the community knows who is asking from the signature and its roles, and it stores nothing. The community answers in
-// the challenge verification, encrypted to the key that signed this query: `result` is filled in only on an instance
-// that holds that signer. communityQuery.signer is inherited from Publication
+// the challenge verification, encrypted to `encryption.publicKey`, a key made for this one query: `result` is filled in
+// only on the instance that made that key, pkc.createCommunityQuery() with the options of a user.
+// communityQuery.signer is inherited from Publication
 class CommunityQuery extends Publication implements CommunityQueryPubsubMessagePublication {
     query!: CommunityQueryPubsubMessagePublication["query"];
+    encryption!: CommunityQueryPubsubMessagePublication["encryption"];
     override signature!: CommunityQueryPubsubMessagePublication["signature"];
 
     // The answer, once the challenge verification arrived. For the `modQueue` query it is the community's private mod
@@ -35,9 +49,13 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
 
     override raw: {
         pubsubMessageToPublish?: CommunityQueryPubsubMessagePublication;
-        // The answer as the community sent it, after decrypting it with the signer
+        // The answer as the community sent it, after decrypting it
         queryResult?: CommunityQueryResultWire;
     } = {};
+
+    // The private half of `encryption.publicKey`. It exists only here, in memory: it is not part of toJSON, it is never
+    // sent to an RPC server, and an instance made from a signed query or from JSON does not have it
+    _encryptionPrivateKey?: string = undefined;
     override challengeRequest?: CreateCommunityQueryPublicationOptions["challengeRequest"];
 
     protected override _logNamespace(): string {
@@ -65,6 +83,7 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
         super._initUnsignedLocalProps(opts);
         const o = opts.unsignedOptions as unknown as CommunityQueryPublicationOptionsToSign;
         this.query = o.query;
+        this.encryption = o.encryption;
     }
 
     _initLocalProps(props: {
@@ -90,6 +109,7 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
     _initRemoteProps(props: CommunityQueryPubsubMessagePublication): void {
         super._initBaseRemoteProps(props);
         this.query = props.query;
+        this.encryption = props.encryption;
         this.raw.pubsubMessageToPublish = props;
     }
 
@@ -107,9 +127,10 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
         if (!signatureValidity.valid) throw new PKCError("ERR_SIGNATURE_IS_INVALID", { signatureValidity });
     }
 
-    // The community encrypted `queryResult` to the key that signed this query, with its own key: the one that signed the
-    // verification, `communityMessagePublicKey`. An instance without the signer cannot read it and is not meant to: an
-    // RPC server runs the exchange for a client with a query the client signed, and forwards the answer unread
+    // The community encrypted `queryResult` to `encryption.publicKey`, with its own key: the one that signed the
+    // verification, `communityMessagePublicKey`. An instance without the private half cannot read it and is not meant
+    // to: an RPC server runs the exchange for a client with a query the client signed, and forwards the answer unread.
+    // The key is made for one query, so an answer to an earlier query does not decrypt here
     protected override async _decryptQueryResultAndUpdateProps({
         queryResult,
         communityMessagePublicKey
@@ -117,15 +138,15 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
         queryResult: EncryptedEncoded;
         communityMessagePublicKey: Uint8Array;
     }): Promise<void> {
-        if (!this.signer?.privateKey) {
-            this._log("_decryptQueryResultAndUpdateProps: This instance has no signer, leaving the query result encrypted");
+        if (!this._encryptionPrivateKey) {
+            this._log("_decryptQueryResultAndUpdateProps: This instance did not make the query's key, leaving the result encrypted");
             return;
         }
         let decrypted: string;
         try {
             decrypted = await decryptEd25519AesGcmPublicKeyBuffer(
                 decodeEncrypted(queryResult),
-                this.signer.privateKey,
+                this._encryptionPrivateKey,
                 communityMessagePublicKey
             );
         } catch (e) {

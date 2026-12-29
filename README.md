@@ -96,6 +96,7 @@ CommunityEdit extends Publication {
 }
 CommunityQuery extends Publication /* a read of private community data, nothing is stored. See docs/protocol/community-queries.md */ {
   query: {name: string, options?: object} // one query per publication. The only query is modQueue, which takes no options
+  encryption: {type: 'ed25519-aes-gcm', publicKey: string} // the key the community encrypts its answer to. pkc.createCommunityQuery() makes a new one for every query and keeps the private half in memory, so an answer cannot be replayed for another query, and cannot be decrypted once the instance is gone
 }
 CommentUpdate /* (IPFS file) */ {
   cid: string // cid of the comment, need it in signature to prevent attack
@@ -380,7 +381,7 @@ ChallengeVerificationMessage extends PubsubMessage /* (sent by community owner) 
     commentUpdate: CommentUpdate // only cid, signature, protocolVersion, author, number, postNumber and pendingApproval
   }
   or, for a communityQuery, to JSON {
-    queryResult: {ciphertext: string, iv: string, tag: string, type: 'ed25519-aes-gcm'} // base64 bytes. Encrypted again, to the key that signed the query, so only its signer reads the answer (an RPC server relaying the exchange cannot). Decrypts to the result of the query, for modQueue: {stateId: string, pageCids?: {pendingApproval: string}, key?: string}
+    queryResult: {ciphertext: string, iv: string, tag: string, type: 'ed25519-aes-gcm'} // base64 bytes. Encrypted again, to communityQuery.encryption.publicKey, a key made for that one query, so only the instance that created the query reads the answer (an RPC server relaying the exchange cannot). Decrypts to the result of the query, for modQueue: {stateId: string, pageCids?: {pendingApproval: string}, key?: string}
   }
   pkc-js should decrypt the encrypted fields when possible, and add `ChallengeVerificationMessage.comment` and `ChallengeVerificationMessage.commentUpdate` properties for convenience (not part of the broadcasted pubsub message) */
 }
@@ -1024,7 +1025,7 @@ await communityEdit.publish()
 
 ### `pkc.createCommunityQuery(createCommunityQueryOptions)`
 
-> Create a `CommunityQuery` instance, which reads private community data, such as a mod queue the community does not publish. A `CommunityQuery` is a regular `Publication`: it is published once and goes through the challenge handshake, and the community stores nothing. The community answers in the challenge verification, encrypted to `signer`, and the answer lands on `communityQuery.result`. See [docs/protocol/community-queries.md](docs/protocol/community-queries.md).
+> Create a `CommunityQuery` instance, which reads private community data, such as a mod queue the community does not publish. A `CommunityQuery` is a regular `Publication`: it is published once and goes through the challenge handshake, and the community stores nothing. The community answers in the challenge verification, encrypted to a key made for this one query (`communityQuery.encryption`), and the answer lands on `communityQuery.result`. The private half of that key exists only in memory on the instance, so keep `communityQuery.result`, not the encrypted `queryResult`: an instance recreated from JSON cannot decrypt it. See [docs/protocol/community-queries.md](docs/protocol/community-queries.md).
 
 A community's record says what can be asked. When `community.queries.modQueue` is present, its mod queue is private: `community.modQueue` stays empty, `community.queries.modQueue.roles` are the roles that may ask, and `community.queries.modQueue.stateId` changes whenever the queue does, so a client only needs to publish a new query when that value differs from the `stateId` of its last answer.
 
@@ -1045,7 +1046,7 @@ An object which may have the following keys:
 | communityName | `string` or `undefined` | Domain name of the community, e.g. `'memes.bso'` (can identify the community instead of `communityAddress`) |
 | timestamp | `number` or `undefined` | Time of publishing in seconds, `Math.round(Date.now() / 1000)` if undefined |
 | author | `Author` | Author metadata for the query. Role checks authenticate the signer; a claimed author address alone does not grant permissions |
-| signer | `Signer` | Signer of the query. Its key must hold a role the community allows for the query, and it is the only key that can read the answer |
+| signer | `Signer` | Signer of the query. Its key must hold a role the community allows for the query. It only says who is asking: the answer is encrypted to another key, made for the query |
 | query | `{name: string, options?: object}` | The query to ask, one per publication. `name` picks it and `options` carries what it takes. The only query is `modQueue`, which takes no options. If the community does not answer it, or the signer has no role for it, the request is refused and `challengeVerification.reason` names it |
 
 #### Returns

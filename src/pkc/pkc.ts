@@ -131,7 +131,7 @@ import type {
 } from "../publications/comment-moderation/types.js";
 import { setupKuboHttpRouters } from "../runtime/node/setup-kubo-http-routers.js";
 import CommunityEdit from "../publications/community-edit/community-edit.js";
-import CommunityQuery from "../publications/community-query/community-query.js";
+import CommunityQuery, { newCommunityQueryEncryption } from "../publications/community-query/community-query.js";
 import type {
     CreateCommunityQueryPublicationOptions,
     CommunityQueryJson,
@@ -1378,9 +1378,13 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
                 challengeRequest: jsonfied.challengeRequest
             });
         else if (unsignedOpts && jsonfied.signer) {
-            const finalOptions = <CommunityQueryPublicationOptionsToSign>(
-                await this._initMissingFieldsOfPublicationBeforeSigning({ ...unsignedOpts, signer: jsonfied.signer })
-            );
+            // Not signed yet, so it gets a key of its own: the private half of the one in the JSON is not in the JSON
+            const { encryption, privateKey } = await newCommunityQueryEncryption();
+            const finalOptions = <CommunityQueryPublicationOptionsToSign>{
+                ...(await this._initMissingFieldsOfPublicationBeforeSigning({ ...unsignedOpts, signer: jsonfied.signer })),
+                encryption
+            };
+            communityQueryInstance._encryptionPrivateKey = privateKey;
             communityQueryInstance._initUnsignedLocalProps({
                 unsignedOptions: finalOptions,
                 challengeRequest: jsonfied.challengeRequest
@@ -1391,7 +1395,8 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     }
 
     // A read of private community data, such as a mod queue the community does not publish (issue #717). The community
-    // answers in the challenge verification, encrypted to `signer`, and the answer lands on `communityQuery.result`
+    // answers in the challenge verification, encrypted to a key made here for this one query, and the answer lands on
+    // `communityQuery.result`
     async createCommunityQuery(
         options: CreateCommunityQueryPublicationOptions | CommunityQueryPubsubMessagePublication | CommunityQueryJson
     ): Promise<CommunityQuery> {
@@ -1404,9 +1409,12 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
             communityQueryInstance._initRemoteProps(parsedOptions);
         } else {
             const parsedOptions = parseCreateCommunityQueryPublicationOptionsSchemaWithPKCErrorIfItFails(options);
-            const finalOptions = <CommunityQueryPublicationOptionsToSign>(
-                await this._initMissingFieldsOfPublicationBeforeSigning(parsedOptions)
-            );
+            const { encryption, privateKey } = await newCommunityQueryEncryption();
+            const finalOptions = <CommunityQueryPublicationOptionsToSign>{
+                ...(await this._initMissingFieldsOfPublicationBeforeSigning(parsedOptions)),
+                encryption
+            };
+            communityQueryInstance._encryptionPrivateKey = privateKey;
             communityQueryInstance._initUnsignedLocalProps({
                 unsignedOptions: finalOptions,
                 challengeRequest: parsedOptions.challengeRequest

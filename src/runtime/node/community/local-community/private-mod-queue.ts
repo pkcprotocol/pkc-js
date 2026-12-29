@@ -130,7 +130,10 @@ export class PrivateModQueue {
             JSON.stringify([
                 this._community._dbHandler.queryCombinedHashOfPendingComments(),
                 deterministicStringify(this._community.roles ?? {}),
-                modQueueQueryRoles(this._community) ?? []
+                modQueueQueryRoles(this._community) ?? [],
+                // The key that signs the comment updates in the pages. A reader refuses updates signed by another key
+                // than the one of the record it holds, so pages built under an earlier key must not be kept
+                this._community.signer.publicKey
             ])
         );
         if (this._state?.signature === signature) return this._state;

@@ -304,8 +304,8 @@ export async function storePublicationAndEncryptForChallengeVerification({
     | undefined
 > {
     if (request.communityQuery) {
-        // Nothing is stored for a query: it is answered. The answer is encrypted to the key that signed the query, so
-        // only its signer reads it, and then, like every verification, to the pubsub key of this exchange. A party
+        // Nothing is stored for a query: it is answered. The answer is encrypted to the key the asker made for this
+        // query, so only they read it, and then, like every verification, to the pubsub key of this exchange. A party
         // that only runs the exchange (an RPC server publishing for a client) opens the outer layer and nothing more
         const result = await answerCommunityQuery({
             community,
@@ -317,7 +317,7 @@ export async function storePublicationAndEncryptForChallengeVerification({
                 await encryptEd25519AesGcm(
                     deterministicStringify(result),
                     community.signer.privateKey,
-                    request.communityQuery.signature.publicKey
+                    request.communityQuery.encryption.publicKey // made for this one query, not the key that signed it
                 )
             )
         };
