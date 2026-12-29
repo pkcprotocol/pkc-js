@@ -35,7 +35,11 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-latest, windows-latest, macos-latest]
+                # macos-15-intel, not macos-latest: GitHub's hosted macOS arm64 pool has been short of
+                # machines since December 2026, and a job that gets none within 15 minutes is cancelled
+                # with no steps run, which blocks the release. The Intel pool hands out machines at once.
+                # Go back to macos-latest (arm64, what most Mac users run) once that pool recovers.
+                os: [ubuntu-latest, windows-latest, macos-15-intel]
         timeout-minutes: 40
         steps:
             - uses: actions/checkout@v4
