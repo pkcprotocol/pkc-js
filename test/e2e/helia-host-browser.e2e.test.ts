@@ -8,7 +8,7 @@
 //
 // Not in the default test run, since it needs Chromium (`npx playwright install chromium`, or PLAYWRIGHT_EXECUTABLE_PATH
 // for a browser already on the machine). It needs no test server:
-//   node test/run-test-config.js --pkc-config local-kubo-rpc test/e2e/helia-host-browser.e2e.test.ts
+//   node test/run-test-config.js --no-test-server --pkc-config local-kubo-rpc test/e2e/helia-host-browser.e2e.test.ts
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import http from "node:http";

@@ -119,7 +119,7 @@ jobs:
             - name: Run the browser e2e
               id: run_e2e
               timeout-minutes: 10
-              run: DEBUG="pkc*" node test/run-test-config.js --pkc-config local-kubo-rpc --environment node --log-prefix test_e2e test/e2e
+              run: DEBUG="pkc*" node test/run-test-config.js --no-test-server --pkc-config local-kubo-rpc --environment node --log-prefix test_e2e test/e2e
             - name: Print failed tests
               if: ${{ !success() && steps.run_e2e.outcome != 'skipped' }}
               run: node .github/workflows/print-vitest-failures.cjs
