@@ -10,6 +10,7 @@ import { createFakeUnpinQueue } from "../../../helpers/fake-unpin-queue.js";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import Logger from "@pkcprotocol/pkc-logger";
 import {
+    REPO_GC_TIMEOUT_MS,
     _describeReclaimedSpace,
     _resetRepoGcSchedulingState,
     addAllCidsUnderPurgedCommentToBeRemoved,
@@ -438,6 +439,34 @@ describe("cleanup: cleanUpIpfsRepoIfDue", () => {
     it("GCs on the interval alone, whatever the repo size", async () => {
         const { community, gc } = makeCommunity({ repoSize: 1n });
 
+        await cleanUpIpfsRepoIfDue(community);
+
+        expect(gc).toHaveBeenCalledTimes(1);
+    });
+
+    // A GC waits for every upload in progress on the kubo node, and the publish cycle of every community on
+    // that node awaits the GC. kubo ends a request when the `timeout` it was sent runs out; without one the
+    // only bound was the hour every request of the client has (issue #748).
+    it("sends kubo a timeout for the sweep", async () => {
+        const { community, gc } = makeCommunity();
+
+        await cleanUpIpfsRepoIfDue(community);
+
+        expect(gc).toHaveBeenCalledTimes(1);
+        expect(gc.mock.calls[0]).to.deep.equal([{ quiet: true, timeout: REPO_GC_TIMEOUT_MS }]);
+        expect(REPO_GC_TIMEOUT_MS).to.be.lessThan(HOUR_MS);
+    });
+
+    it("leaves a sweep that kubo timed out to the next interval", async () => {
+        const timedOut = Object.assign(new Error("request timed out"), { name: "TimeoutError" });
+        const { community, gc } = makeCommunity({
+            gcImpl: () =>
+                (async function* (): AsyncGenerator<{ cid: string }> {
+                    throw timedOut;
+                })()
+        });
+
+        await cleanUpIpfsRepoIfDue(community);
         await cleanUpIpfsRepoIfDue(community);
 
         expect(gc).toHaveBeenCalledTimes(1);

@@ -7,6 +7,7 @@ import assert from "assert";
 import scraper from "open-graph-scraper";
 import { HttpProxyAgent, HttpsProxyAgent } from "hpagent";
 import { PKCError } from "../../pkc-error.js";
+import { importKeyIntoKuboNodeOnce, throwIfKeyImportArgsAreInvalid, type ImportSignerIntoKuboNodeOptions } from "../../kubo-key-import.js";
 import probe from "probe-image-size";
 import { PKC } from "../../pkc/pkc.js";
 import { STORAGE_KEYS } from "../../constants.js";
@@ -321,67 +322,36 @@ export function markLocalCommunityDbAsBeingWritten(pkc: PKC, communityAddress: s
     return markCommunityDbAsBeingWritten({ dataPath: pkc.dataPath!, communityAddress });
 }
 
-export async function importSignerIntoKuboNode(
-    ipnsKeyName: string,
-    ipfsKey: Uint8Array,
-    kuboRpcClientOptions: KuboRpcClient["_clientOptions"],
-    log: Logger
-): Promise<{ id: string; name: string } | undefined> {
-    if (typeof ipnsKeyName !== "string") throw Error("ipnsKeyName needs to be defined before importing key into IPFS node");
-    if (!ipfsKey || ipfsKey.constructor?.name !== "Uint8Array" || ipfsKey.byteLength <= 0)
-        throw Error("ipfsKey needs to be defined before importing key into IPFS node");
-
-    const normalizedKey = Uint8Array.from(ipfsKey);
-    const kuboRpcUrl = kuboRpcClientOptions.url;
-    if (!kuboRpcUrl) throw Error(`Can't figure out ipfs node URL from ipfsNode (${JSON.stringify(kuboRpcClientOptions)}`);
-    const url = `${kuboRpcUrl}/key/import?arg=${ipnsKeyName}&ipns-base=b58mh`;
-
+// Retries when Kubo gave no answer (a network error). An answer that refuses the key is final.
+export async function importSignerIntoKuboNode({
+    log,
+    ...importOptions
+}: ImportSignerIntoKuboNodeOptions & { log: Logger }): Promise<{ id: string; name: string } | undefined> {
+    throwIfKeyImportArgsAreInvalid(importOptions);
     const numOfRetries = 3;
     return new Promise((resolve, reject) => {
         const operation = retry.operation({ retries: numOfRetries, factor: 2, minTimeout: 2000 });
         operation.attempt(async (currentAttempt) => {
-            let res: Response;
             try {
-                const data = new FormData();
-                data.append("file", new Blob([normalizedKey.buffer]));
-                res = await fetch(url, { method: "POST", body: data, headers: kuboRpcClientOptions.headers });
+                const importedKey = await importKeyIntoKuboNodeOnce(importOptions);
+                if (importedKey)
+                    log("importSignerIntoKuboNode: Imported IPNS' signer", importedKey, "into kubo node", importOptions.kuboRpcClient.url);
+                resolve(importedKey);
             } catch (error) {
                 log.error(
                     `importSignerIntoKuboNode: Failed attempt ${currentAttempt}/${numOfRetries + 1} to import key into kubo node:`,
                     error
                 );
-                if (operation.retry(error as Error)) return;
-                reject(operation.mainError() || error);
-                return;
-            }
-
-            if (res.status === 500) {
-                resolve(undefined); // key already imported
-                return;
-            }
-            if (res.status !== 200) {
-                reject(new PKCError("ERR_FAILED_TO_IMPORT_IPFS_KEY", { url, status: res.status, statusText: res.statusText, ipnsKeyName }));
-                return;
-            }
-
-            try {
-                const resJson = (await res.json()) as { Id: string; Name: string };
-                log("importSignerIntoKuboNode: Imported IPNS' signer into kubo node", resJson, " Onto kubo rpc URL", kuboRpcUrl);
-                resolve({ id: resJson.Id, name: resJson.Name });
-            } catch (error) {
-                log.error(
-                    `importSignerIntoKuboNode: Failed attempt ${currentAttempt}/${numOfRetries + 1} to parse kubo key/import response:`,
-                    error
-                );
-                if (operation.retry(error as Error)) return;
-                reject(operation.mainError() || error);
+                if (!(error instanceof PKCError) && operation.retry(error as Error)) return;
+                reject(error);
             }
         });
     });
 }
 
 export type BackupCommunityDbOptions = {
-    sourcePath: string;
+    // `release` closes the connection. It is called as soon as the copy is made, before the copy is hashed
+    openSource: () => Promise<{ db: Database.Database; release: () => void }>;
     destPath: string;
     includePrivateKey: boolean;
     onProgress?: (progress: number) => void;
@@ -398,7 +368,7 @@ export class BackupAbortError extends Error {
 }
 
 export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise<{ size: number; sha256: string }> {
-    const { sourcePath, destPath, includePrivateKey, onProgress, signal } = opts;
+    const { openSource, destPath, includePrivateKey, onProgress, signal } = opts;
     if (signal?.aborted) throw new BackupAbortError();
 
     await fsPromises.mkdir(path.dirname(destPath), { recursive: true });
@@ -410,11 +380,16 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
         // .partial may not exist; ignore
     }
 
-    let sourceDb: Database.Database | undefined;
+    let source: Awaited<ReturnType<typeof openSource>> | undefined;
     try {
-        sourceDb = new Database(sourcePath, { fileMustExist: true, readonly: true });
+        source = await openSource();
+        if (signal?.aborted) throw new BackupAbortError();
+        // SQLite starts a copy over when another connection writes to the DB before it is done, which a running
+        // community does all the time. Within a read transaction the source stays the snapshot of its first read
+        source.db.exec("BEGIN");
+        source.db.prepare("SELECT count(*) FROM sqlite_master").get();
 
-        await sourceDb.backup(partialPath, {
+        await source.db.backup(partialPath, {
             progress: ({ totalPages, remainingPages }) => {
                 if (signal?.aborted) throw new BackupAbortError();
                 if (onProgress && totalPages > 0) {
@@ -428,25 +403,27 @@ export async function backupCommunityDb(opts: BackupCommunityDbOptions): Promise
             }
         });
 
-        sourceDb.close();
-        sourceDb = undefined;
+        source.release();
 
         if (signal?.aborted) throw new BackupAbortError();
 
+        removeExportRecordsFromBackup(partialPath);
         if (!includePrivateKey) {
             await scrubPrivateKeyFromBackup(partialPath);
             if (signal?.aborted) throw new BackupAbortError();
         }
 
-        const { size, sha256 } = await statAndHashFile(partialPath);
+        const { size, sha256 } = await statAndHashFile(partialPath, signal);
         if (signal?.aborted) throw new BackupAbortError();
 
+        // The backup is made from here on, whatever is cancelled meanwhile. It may have replaced an older one, so
+        // removing it would leave the caller with neither
         await fsPromises.rename(partialPath, destPath);
 
         return { size, sha256 };
     } catch (err) {
         try {
-            sourceDb?.close();
+            source?.release();
         } catch {
             // already closed
         }
@@ -476,6 +453,38 @@ function isKeyvSignerPayload(v: unknown): v is KeyvSignerPayload {
 // The pseudonymityAliases table stores per-comment aliasPrivateKey values and is intentionally
 // NOT scrubbed — those keys belong to the alias identities themselves and are part of the
 // publication record, not the community's own signing material.
+// Whether a backup file holds the community's private key. The file itself is asked and not its export record: a path
+// can be written again by a later export, and a file outlives its record. One that can't be read is taken to hold it
+export function backupHoldsPrivateKey(filePath: string): boolean {
+    try {
+        const db = new Database(filePath, { fileMustExist: true, readonly: true });
+        try {
+            const row = db.prepare("SELECT value FROM keyv WHERE key = ?").get("keyv:" + STORAGE_KEYS[STORAGE_KEYS.INTERNAL_COMMUNITY]) as
+                | { value: string }
+                | undefined;
+            if (!row) return false;
+            const parsed: unknown = JSON.parse(row.value);
+            if (!isKeyvSignerPayload(parsed)) return true;
+            const { signer } = parsed.value;
+            return signer?.privateKey !== undefined || signer?.ipfsKey !== undefined;
+        } finally {
+            db.close();
+        }
+    } catch {
+        return true;
+    }
+}
+
+// The list of earlier exports names files of this node, and an export's id is all it takes to download it
+function removeExportRecordsFromBackup(dbPath: string): void {
+    const db = new Database(dbPath, { fileMustExist: true });
+    try {
+        db.prepare("DELETE FROM keyv WHERE key = ?").run("keyv:" + STORAGE_KEYS[STORAGE_KEYS.EXPORTS]);
+    } finally {
+        db.close();
+    }
+}
+
 async function scrubPrivateKeyFromBackup(dbPath: string): Promise<void> {
     const db = new Database(dbPath, { fileMustExist: true });
     try {
@@ -491,11 +500,11 @@ async function scrubPrivateKeyFromBackup(dbPath: string): Promise<void> {
     }
 }
 
-async function statAndHashFile(filePath: string): Promise<{ size: number; sha256: string }> {
+async function statAndHashFile(filePath: string, signal?: AbortSignal): Promise<{ size: number; sha256: string }> {
     const stat = await fsPromises.stat(filePath);
     const hash = createHash("sha256");
     await new Promise<void>((resolve, reject) => {
-        const stream = createReadStream(filePath);
+        const stream = createReadStream(filePath, { signal });
         stream.on("data", (chunk) => hash.update(chunk));
         stream.on("end", resolve);
         stream.on("error", reject);
