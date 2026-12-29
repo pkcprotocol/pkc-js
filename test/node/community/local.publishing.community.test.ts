@@ -1,4 +1,4 @@
-import { beforeAll, afterAll } from "vitest";
+import { beforeAll, afterAll, vi } from "vitest";
 import {
     mockPKC,
     generatePostToAnswerMathQuestion,
@@ -75,6 +75,7 @@ describeSkipIfRpc("Local publishing to community", async () => {
         // Listen for challenge verification to ensure the challenge succeeded
         const challengeVerificationPromise = new Promise((resolve) => comment.once("challengeverification", resolve));
 
+        const pubsubPublish = vi.spyOn((community as LocalCommunity)._clientsManager, "pubsubPublish");
         // Publish the comment
         await comment.publish();
 
@@ -104,6 +105,9 @@ describeSkipIfRpc("Local publishing to community", async () => {
         // Verify that no pubsub messages were received during local publishing
         // If we receive any messages, it means pubsub was used when it shouldn't be for local publishing
         expect(receivedPubsubMessages.length).to.equal(0);
+        // Nor sent: a message can arrive after this test is done
+        expect(pubsubPublish.mock.calls.map(([, message]) => message.type)).to.deep.equal([]);
+        pubsubPublish.mockRestore();
     });
 
     it("Should be able to publish comment without needing to await for updatedAt to be defined", async () => {
