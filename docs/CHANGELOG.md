@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.0.200](https://github.com/pkcprotocol/pkc-js/compare/v0.0.199...v0.0.200) (2026-12-29)
+
+### Bug Fixes
+
+* **deps:** bump probe-image-size ([#754](https://github.com/pkcprotocol/pkc-js/issues/754)) ([96a5035](https://github.com/pkcprotocol/pkc-js/commit/96a503552119a42fd006b8e3daa2321b03d212a7))
+* **publication:** let RPC verification report the publication outcome once ([#753](https://github.com/pkcprotocol/pkc-js/issues/753)) ([65f3371](https://github.com/pkcprotocol/pkc-js/commit/65f337116b5b0d2e0e2a85da75707b8ab10ff90f))
+
 ## [0.0.199](https://github.com/pkcprotocol/pkc-js/compare/v0.0.198...v0.0.199) (2026-12-29)
 
 ### ⚠ BREAKING CHANGES
