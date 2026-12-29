@@ -1072,7 +1072,7 @@ if (community.queries?.modQueue?.roles.includes(myRole)) {
       console.log(page.comments)
     }
     // remember this to know when to ask again
-    console.log(communityQuery.raw.queryResult.modQueue.stateId)
+    console.log(communityQuery.raw.queryResult.stateId)
   })
   await communityQuery.publish()
 }
