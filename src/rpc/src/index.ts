@@ -7,6 +7,7 @@ import http, { type Server as HTTPServer, type ServerResponse } from "http";
 import type { Server as HTTPSServer } from "https";
 import { fileURLToPath } from "node:url";
 import path from "path";
+import { createHash, timingSafeEqual } from "node:crypto";
 import Database, { type Database as BetterSqlite3Database } from "better-sqlite3";
 import PKCJs, { setPKCJs } from "./lib/pkc-js/index.js";
 import {
@@ -318,42 +319,12 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         this.rpcWebsockets = new RpcWebsocketsServer({
             server: this._httpServer,
             verifyClient: ({ req }, callback) => {
-                // block non-localhost requests without auth key for security
-
-                const requestOriginatorIp = this._getIpFromConnectionRequest(req);
-                // req.url is never logged: it holds the auth key, or a mistyped one
-                this._log.trace("pkc-ws-server: Received new connection request from", requestOriginatorIp);
-                const xForwardedFor = Boolean(req.rawHeaders.find((item, i) => item.toLowerCase() === "x-forwarded-for" && i % 2 === 0));
-
-                // client is on localhost and server is not forwarded by a proxy
-                // req.socket.localAddress is the local address of the rpc server
-                const isLocalhost = req.socket.localAddress && req.socket.localAddress === requestOriginatorIp && !xForwardedFor;
-
                 // the request path is the auth key, e.g. localhost:9138/some-random-auth-key (not secure on http)
-                const hasAuth = this.authKey && `/${this.authKey}` === req.url;
-
-                if (this._requireAuthKey && !hasAuth) {
-                    this._log("Rejecting RPC connection request from", requestOriginatorIp, "because requireAuthKey is on");
-                    callback(false, 403, "You need to set the auth key to connect");
-                    return;
-                }
-
-                // if isn't localhost and doesn't have auth, block access
-                if (!isLocalhost && !hasAuth) {
-                    this._log(
-                        `pkc-ws-server: Rejecting RPC connection request from`,
-                        requestOriginatorIp,
-                        `because it has no auth key or a wrong one`
-                    );
-                    callback(false, 403, "You need to set the auth key to connect remotely");
-                    return;
-                }
-
-                // a web page connects from localhost too, so a page from a remote origin also needs the auth key
-                const origin = req.headers.origin;
-                if (!hasAuth && !isOriginTrustedWithoutAuthKey(origin)) {
-                    this._log(`Rejecting RPC connection request from web page origin`, origin, `because it has no auth key or a wrong one`);
-                    callback(false, 403, "You need to set the auth key to connect from this web page origin");
+                // req.url is never logged: it holds the auth key, or a mistyped one
+                const hasAuth = Boolean(this.authKey) && `/${this.authKey}` === req.url;
+                const refusal = this._refusalOfRequestWithoutAuthKey({ req, hasAuth });
+                if (refusal !== undefined) {
+                    callback(false, 403, `You need to set the auth key to connect${refusal}`);
                     return;
                 }
 
@@ -2432,6 +2403,47 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         }
     }
 
+    // The one rule for who may use this server, shared by the WebSocket connection and the export download so that
+    // they cannot drift apart (#743). Returns undefined when the request is allowed, and otherwise the words that
+    // finish "You need to set the auth key to connect". `hasAuth` is whether the request carried the right auth key,
+    // which each of the two reads from its own place.
+    private _refusalOfRequestWithoutAuthKey({ req, hasAuth }: { req: IncomingMessage; hasAuth: boolean }): string | undefined {
+        if (hasAuth) return undefined;
+        const requestOriginatorIp = this._getIpFromConnectionRequest(req);
+        this._log.trace("pkc-ws-server: Received new request from", requestOriginatorIp);
+
+        if (this._requireAuthKey) {
+            this._log("Rejecting RPC request from", requestOriginatorIp, "because requireAuthKey is on");
+            return "";
+        }
+
+        // client is on localhost and server is not forwarded by a proxy
+        // req.socket.localAddress is the local address of the rpc server
+        const xForwardedFor = Boolean(req.rawHeaders.find((item, i) => item.toLowerCase() === "x-forwarded-for" && i % 2 === 0));
+        const isLocalhost = req.socket.localAddress && req.socket.localAddress === requestOriginatorIp && !xForwardedFor;
+        if (!isLocalhost) {
+            this._log(`pkc-ws-server: Rejecting RPC request from`, requestOriginatorIp, `because it has no auth key or a wrong one`);
+            return " remotely";
+        }
+
+        // a web page connects from localhost too, so a page from a remote origin also needs the auth key
+        const origin = req.headers.origin;
+        if (!isOriginTrustedWithoutAuthKey(origin)) {
+            this._log(`Rejecting RPC request from web page origin`, origin, `because it has no auth key or a wrong one`);
+            return " from this web page origin";
+        }
+        return undefined;
+    }
+
+    // The download takes the auth key from `Authorization: Bearer <authKey>` only, so that the key is in no URL
+    private _exportDownloadHasAuthKey(req: IncomingMessage): boolean {
+        if (!this.authKey) return false;
+        const given = /^Bearer +(.+)$/i.exec(req.headers.authorization ?? "")?.[1];
+        if (given === undefined) return false;
+        const digest = (value: string) => createHash("sha256").update(value).digest();
+        return timingSafeEqual(digest(given), digest(this.authKey));
+    }
+
     private async _handleExportsHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
         const httpLog = this._log;
         const requestUrl = new URL(req.url ?? "/", "http://localhost");
@@ -2449,6 +2461,13 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         if (req.method !== "GET") {
             res.statusCode = 405;
             res.setHeader("Allow", "GET");
+            res.end();
+            return;
+        }
+        // Decided before the export is looked up: a refused request learns nothing about the export and leaves it alone
+        if (this._refusalOfRequestWithoutAuthKey({ req, hasAuth: this._exportDownloadHasAuthKey(req) }) !== undefined) {
+            res.statusCode = 401;
+            res.setHeader("WWW-Authenticate", "Bearer");
             res.end();
             return;
         }

@@ -1626,7 +1626,7 @@ Each entry of `community.exports` and of the `exportschange` payload:
 | progress | `number` | From `0` to `1`; `1` means the file is complete |
 | size | `number` or `undefined` | Size of the file in bytes, once complete |
 | sha256 | `string` or `undefined` | Hex sha256 of the file, once complete |
-| url | `string` or `undefined` | Once complete: a `file://` URL locally, or an `http(s)://<rpc server>/exports/<exportId>` URL for an RPC client. The RPC server deletes the file after it has been downloaded once |
+| url | `string` or `undefined` | Once complete: a `file://` URL locally, or an `http(s)://<rpc server>/exports/<exportId>` URL for an RPC client. The RPC server deletes the file after it has been downloaded once. Where the RPC server asks for its auth key, send it with the download as an `Authorization: Bearer <authKey>` header |
 | error | `{code: string, message: string}` or `undefined` | Set if the export failed or was cancelled (`ERR_EXPORT_CANCELLED`) |
 
 #### Example

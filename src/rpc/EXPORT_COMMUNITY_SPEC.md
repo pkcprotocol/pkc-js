@@ -232,6 +232,8 @@ The signer lives inside the `internalCommunity` KeyV record. With the backup DB 
 - Returns `200` with `Content-Length` and `Content-Type: application/vnd.sqlite3`, streams file.
 - After streaming completes successfully, server deletes the file, removes the record from `community.exports`, and fires `exportschange`.
 - A backup made in the server's process at a custom `exportPath` is served, but its file and record are left alone: they are the owner's to remove.
+- Needs the auth key wherever a WebSocket connection does (see "Who can connect" in the RPC README): from another machine, behind a proxy that adds `X-Forwarded-For`, from a web page that is not on localhost, and from everywhere with `requireAuthKey`. The key is read from `Authorization: Bearer <authKey>` only, never from the URL. A request without it gets `401` with `WWW-Authenticate: Bearer`, decided before the export is looked up, so the answer does not tell whether the `exportId` exists, and neither the file nor the record is touched.
+- The server sends no CORS headers, so a web page on another origin cannot send the header. A page the server's own origin serves can.
 - Unknown `exportId`: `404`.
 - Any method other than `GET`: `405` with `Allow: GET`.
 - A file whose community is not loaded on the server (for example after a restart) is served straight from `<pkcDataPath>/exports/<exportId>.sqlite`. After that download only the file is deleted: no `exportschange` fires, and the record is pruned the next time the community is loaded.
@@ -239,7 +241,7 @@ The signer lives inside the `internalCommunity` KeyV record. With the backup DB 
 
 ### Capability via `exportId`
 
-The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it doubles as the HTTP capability. No separate token map is needed; the URL path is just the `exportId` and the file on disk is `<exportId>.sqlite`. Records persist with the community's KeyV state, so capabilities survive RPC server restart automatically.
+The `exportId` is unguessable (UUIDv4 = 122 bits of entropy), so it is the HTTP capability for the file. Where the server asks for the auth key, the download needs both. No separate token map is needed; the URL path is just the `exportId` and the file on disk is `<exportId>.sqlite`. Records persist with the community's KeyV state, so capabilities survive RPC server restart automatically.
 
 ## Private Key Policy (RPC Server)
 
