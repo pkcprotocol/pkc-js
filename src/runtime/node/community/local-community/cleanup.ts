@@ -302,6 +302,14 @@ export async function repinCommentUpdateIfNeeded(community: LocalCommunity) {
 // writes hold each other off, so that steady state would stall every postUpdates write on the node.
 const MIN_MS_BETWEEN_GC = 60 * 60 * 1000;
 
+// How long kubo may take over one sweep, the wait for its GC lock included. A GC waits for every upload in progress on
+// the node to end, and an upload whose client stopped sending holds it up for as long as that client stays connected.
+// kubo gets this as the request's `timeout` and ends the sweep itself, and the next interval tries again. Every
+// community on the node awaits the sweep in its publish cycle, and without this the only bound was the hour every
+// request of the client has (issue #748). It is far above the sweeps measured in production (issue #666), since it
+// also cuts short a sweep that is still deleting.
+export const REPO_GC_TIMEOUT_MS = 5 * 60 * 1000;
+
 // repo.gc and repo.stat are whole-daemon operations, but cleanUpIpfsRepoIfDue runs once per community
 // sync — a node hosting dozens of communities calls it dozens of times per interval against a single
 // shared daemon. The state is therefore keyed by Kubo RPC URL, not by community: the timestamp so the
@@ -460,7 +468,7 @@ async function _runRepoGcIfDue({
 
     let gcCids = 0;
     try {
-        for await (const res of kuboRpc._client.repo.gc({ quiet: true })) {
+        for await (const res of kuboRpc._client.repo.gc({ quiet: true, timeout: REPO_GC_TIMEOUT_MS })) {
             if (res.cid) gcCids++;
             else log.error("_cleanUpIpfsRepoIfDue: Failed to GC ipfs repo due to error", res.err);
         }
