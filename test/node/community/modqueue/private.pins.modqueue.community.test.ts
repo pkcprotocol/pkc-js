@@ -186,6 +186,109 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         expect(await isPinned(pageCidBeforeRestart)).to.be.false;
     });
 
+    // Holds the add of every encrypted page until the test lets it go, the way a slow Kubo would
+    const holdEncryptedPageAdds = () => {
+        const client = kubo();
+        const realAdd = client.add.bind(client);
+        let addReached = () => {};
+        const reached = new Promise<void>((resolve) => (addReached = resolve));
+        let letGo = () => {};
+        const mayGo = new Promise<void>((resolve) => (letGo = resolve));
+        const addedPageCids: string[] = [];
+        const spy = vi.spyOn(client, "add").mockImplementation(async (...args: Parameters<typeof client.add>) => {
+            const content = args[0];
+            if (typeof content !== "string" || !content.includes('"aes-256-gcm"')) return realAdd(...args);
+            addReached();
+            await mayGo;
+            const added = await realAdd(...args);
+            addedPageCids.push(added.path);
+            return added;
+        });
+        return { reached, letGo, addedPageCids, restore: () => spy.mockRestore() };
+    };
+
+    it("a flush that ignores the grace period while a query's pages are being added leaves no pin without a lease", async () => {
+        // Drop the current pages, so the next query builds them
+        await unpinStaleCids(community, { bypassGracePeriod: true });
+
+        const held = holdEncryptedPageAdds();
+        try {
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            });
+            const verification = new Promise((resolve) => query.once("challengeverification", resolve));
+            await query.publish();
+            await held.reached; // the lease row is written, the page is not pinned yet
+
+            // What a pending purge does in the publish cycle: it unpins everything queued, whatever its time
+            await unpinStaleCids(community, { bypassGracePeriod: true });
+            held.letGo();
+            await verification;
+
+            // The query is answered, with a page that is pinned and leased
+            const answer = query.raw.queryResult;
+            if (!answer) throw Error("the query was not answered: " + JSON.stringify(query.publishingState));
+            const answeredPageCid = pageCidOf(answer);
+            expect(await isPinned(answeredPageCid)).to.be.true;
+            expect(community._dbHandler.arePinsStillHeld([answeredPageCid])).to.be.true;
+
+            // And every page that was added is either unpinned or has a lease the flush will find
+            expect(held.addedPageCids.length).to.be.greaterThan(0);
+            for (const pageCid of held.addedPageCids)
+                if (await isPinned(pageCid))
+                    expect(community._dbHandler.arePinsStillHeld([pageCid]), `page ${pageCid} is pinned without a lease`).to.be.true;
+        } finally {
+            held.letGo();
+            held.restore();
+        }
+    });
+
+    it("a moderator whose role is removed while their query waits for the pages is not answered", async () => {
+        const secondModSigner = await pkc.createSigner();
+        await community.edit({
+            roles: { [modSigner.address]: { role: "moderator" }, [secondModSigner.address]: { role: "moderator" } }
+        });
+        const publishQueryOf = async (signer: SignerType) => {
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer,
+                query: { name: "modQueue" }
+            });
+            const verification = new Promise<{ challengeSuccess: boolean; reason?: string }>((resolve) =>
+                query.once("challengeverification", resolve)
+            );
+            await query.publish();
+            return { query, verification };
+        };
+
+        // The readers changed, so the next query builds the pages of a new state
+        const held = holdEncryptedPageAdds();
+        const answerSpy = vi.spyOn(community._privateModQueue, "answer");
+        try {
+            const first = await publishQueryOf(modSigner);
+            await held.reached; // the first query holds the queue while its page is added
+
+            // The second query passed its challenges and the role check, and waits behind the first
+            const second = await publishQueryOf(secondModSigner);
+            await vi.waitFor(() => expect(answerSpy.mock.calls.length).to.equal(2), { timeout: 30000, interval: 50 });
+
+            await community.edit({ roles: { [modSigner.address]: { role: "moderator" } } });
+            held.letGo();
+
+            expect((await first.verification).challengeSuccess).to.be.true;
+            const secondVerification = await second.verification;
+            expect(second.query.raw.queryResult).to.be.undefined;
+            expect(secondVerification.challengeSuccess).to.be.false;
+            expect(secondVerification.reason).to.be.a("string");
+        } finally {
+            held.letGo();
+            held.restore();
+            answerSpy.mockRestore();
+        }
+    });
+
     it("a stop() while a query's pages are being added to Kubo leaves no pin behind", async () => {
         // Drop the current pages, so the next query builds them
         await unpinStaleCids(community, { bypassGracePeriod: true });

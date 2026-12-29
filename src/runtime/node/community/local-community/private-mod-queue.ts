@@ -86,30 +86,41 @@ export class PrivateModQueue {
         });
     }
 
-    // The answer to a `modQueue` query. Builds the pages of the current state if no query asked for it yet
-    async answer(): Promise<ModQueueQueryResult> {
+    // The answer to a `modQueue` query. Builds the pages of the current state if no query asked for it yet.
+    // `refuseIfMayNoLongerAsk` throws if the asker lost the right to ask. It runs when the query's turn comes and again
+    // once the pages are there, right before they are handed out: a query waits here for the ones before it and for
+    // Kubo, and a role removed in that time must not be given the pages and their key
+    async answer({ refuseIfMayNoLongerAsk }: { refuseIfMayNoLongerAsk: () => Promise<void> }): Promise<ModQueueQueryResult> {
         return this._oneAtATime(async (): Promise<ModQueueQueryResult> => {
-            const state = this._currentState();
-            // The queue changed since the record was built: the record still names another state, so publish this one
-            if (this._community.queries?.modQueue?.stateId !== state.stateId) this._community._communityUpdateTrigger = true;
-
-            // Pages whose lease is about to end, or whose pins a flush already took (a pending purge and stop() unpin
-            // everything queued, whatever its time), are not handed out again: they are built anew under a new key
-            if (
-                state.pages &&
-                (state.pages.leaseUntilMs - Date.now() < LEASE_SAFETY_MARGIN_MS ||
-                    !this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
-            )
-                this._release(state);
-            if (!state.pages) state.pages = await this._buildPages();
-            if (!state.pages) return { stateId: state.stateId }; // an empty queue has no page and no key
-            this._renewLease(state);
-            return {
-                stateId: state.stateId,
-                pageCids: { pendingApproval: state.pages.firstPageCid },
-                key: uint8ArrayToString(state.pages.key, "base64")
-            };
+            await refuseIfMayNoLongerAsk(); // no page is built for an asker who may not read it
+            const result = await this._answerOfCurrentState();
+            await refuseIfMayNoLongerAsk();
+            return result;
         });
+    }
+
+    private async _answerOfCurrentState(): Promise<ModQueueQueryResult> {
+        const state = this._currentState();
+        // The queue changed since the record was built: the record still names another state, so publish this one
+        if (this._community.queries?.modQueue?.stateId !== state.stateId) this._community._communityUpdateTrigger = true;
+
+        // Pages whose lease is about to end, or whose pins a flush already took (a pending purge and stop() unpin
+        // everything queued, whatever its time), are not handed out again: they are built anew under a new key
+        if (
+            state.pages &&
+            (state.pages.leaseUntilMs - Date.now() < LEASE_SAFETY_MARGIN_MS ||
+                !this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
+        )
+            this._release(state);
+        if (!state.pages) state.pages = await this._buildPagesWithTheirLeases();
+        this._renewLease(state);
+        const pages = state.pages;
+        if (!pages) return { stateId: state.stateId }; // an empty queue has no page and no key
+        return {
+            stateId: state.stateId,
+            pageCids: { pendingApproval: pages.firstPageCid },
+            key: uint8ArrayToString(pages.key, "base64")
+        };
     }
 
     // The mod queue went public, or the community is stopping. The pages stay for the grace period every superseded
@@ -169,6 +180,19 @@ export class PrivateModQueue {
         if (this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
             this._community._dbHandler.holdPinsUntil(state.pages.allCids, Date.now() + UNPIN_GRACE_PERIOD_MS);
         state.pages = undefined;
+    }
+
+    // A flush that ignores the times (a pending purge in the publish cycle) can run while the pages are added to Kubo.
+    // It takes the lease of a page that is not pinned yet, which is then pinned with nothing left to unpin it, and it
+    // unpins a page that was. Such pages are not handed out: they are leased again, so that a later flush unpins
+    // whatever of them is pinned, and the queue is built anew
+    private async _buildPagesWithTheirLeases(): Promise<MaterializedPages | undefined> {
+        for (;;) {
+            const pages = await this._buildPages();
+            if (!pages || this._community._dbHandler.arePinsStillHeld(pages.allCids)) return pages;
+            this._log("A flush took the leases of the private mod queue pages while they were being added, building them again");
+            this._community._dbHandler.holdPinsUntil(pages.allCids, Date.now());
+        }
     }
 
     private async _buildPages(): Promise<MaterializedPages | undefined> {

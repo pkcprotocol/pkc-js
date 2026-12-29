@@ -23,7 +23,10 @@ const query = await pkc.createCommunityQuery({
 await query.publish();
 // once "challengeverification" arrived with challengeSuccess: true
 const modQueue = query.result; // a ModQueuePages, like community.modQueue
-const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
+// an empty queue has no page
+if (modQueue.pageCids.pendingApproval) {
+    const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
+}
 ```
 
 Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication fields:
@@ -40,7 +43,7 @@ Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication
 | Named queries only | There are no field paths. Each name is defined here and has a fixed meaning |
 | Strict | An unknown name, or one the signer has no role for, is refused. The `reason` ends with `: <queryName>` (`ERR_COMMUNITY_QUERY_NAME_IS_NOT_SUPPORTED`, `ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE`) |
 | Refused before challenges | The check is in `checkPublicationValidity`, so a stranger costs the community one decrypt and one signature check |
-| Checked again before answering | `answerCommunityQuery` repeats the role check: an interactive challenge can hold the exchange open for minutes, and a role removed meanwhile must not be answered |
+| Checked again before answering | `answerCommunityQuery` repeats the role check, inside the queue that answers one query at a time (`PrivateModQueue.answer`): when the query's turn comes, and once more when the pages are there, right before they are handed out. An interactive challenge can hold the exchange open for minutes, and the answer then waits for the queries before it and for Kubo; a role removed in that time must not be answered. An edit does not end an exchange that already has its verdict, so nothing else would stop it |
 | Challenges apply | Like every publication. `exclude.publicationType.communityQuery` excuses queries from a challenge |
 | Nothing is stored | No table. A query is single use like every publication, and pkc-js does not poll |
 
@@ -100,7 +103,7 @@ A moderator's client watches `queries.modQueue.stateId` in the record it already
 - The key is 32 random bytes per state. It is not derived from `community.encryption` or any stored secret, and is never written to the database.
 - Pages are built lazily, on the first query that asks for a state, and every moderator who asks while the state stands gets the same cid and key.
 - A page holds at most 700 KiB of the queue (`PRIVATE_MOD_QUEUE_PAGE_PLAINTEXT_BYTES`), every page alike. The client reads a page with `pkc.fetchCid()`, which refuses a file over 1 MiB, and base64 makes the envelope a third larger than its content.
-- The client (`PrivateModQueuePages`) fetches the envelope by cid, decrypts it and verifies the page itself, also through an RPC client: the server never has the key, so `getCommunityPage` is not used and did not change. An RPC client still resolves author names through the server, which therefore learns the domain names of queued authors.
+- The client (`PrivateModQueuePages`) fetches the envelope by cid, decrypts it and verifies the page itself, also through an RPC client: the server never has the key, so `getCommunityPage` is not used and did not change. Reading a page resolves no author name: `getPage()` sets `author.nameResolved` only from verdicts this instance already holds, as it does for a public page, and an RPC client holds none of its own. The server's verdicts do not reach a private page, since it never sees one.
 
 ### Pins
 
@@ -114,12 +117,13 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 | `stop()` | It first waits for pages a query is still adding to Kubo (`resetAfterPendingWork`): a page is leased before it is pinned, so a flush in between would take the lease and leave the pin for good. Then the state is dropped and the flush unpins the pages with everything else queued |
 | A restart | The key is gone, so the queue gets a new state, key and pages. The old rows run out and are unpinned. No pin is left behind |
 | A flush that ignores times (pending purge, issue #336) | It unpins leased pages too. `arePinsStillHeld` notices, and the next query builds the pages again under a new key, with the same `stateId` |
+| The same flush while a query's pages are being added to Kubo | It takes the lease of a page that is not pinned yet, and unpins one that is. The pages just built are checked before they are handed out (`_buildPagesWithTheirLeases`): if a lease is gone they are leased again, so a later flush unpins whatever of them got pinned, and the queue is built anew |
 
 ## What stays exposed
 
 - **Key delivery.** The key travels in the verification. Someone who recorded that message, kept the encrypted pages and later obtains the community private key can open that state. Every challenge exchange has this exposure today (issue #472). A moderator's key does not open it: the answer is encrypted to a key made for the query and dropped after it.
 - **Size and churn.** The encrypted pages are announced like other content, so a network observer who learns a cid sees its size and how often it changes.
-- **The RPC server** learns that a query was made, the cid and size of the pages it fetched, and the domain names it resolved.
+- **The RPC server** learns that a query was made and the cid and size of the pages it fetched.
 - **Role holders.** Anyone allowed to read can leak the queue, and a removed moderator keeps what they already downloaded.
 
 ## Key Files
