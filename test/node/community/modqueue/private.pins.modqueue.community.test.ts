@@ -185,4 +185,51 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         expect(await isPinned(pageCidOf(after.answer))).to.be.true;
         expect(await isPinned(pageCidBeforeRestart)).to.be.false;
     });
+
+    it("a stop() while a query's pages are being added to Kubo leaves no pin behind", async () => {
+        // Drop the current pages, so the next query builds them
+        await unpinStaleCids(community, { bypassGracePeriod: true });
+
+        // Hold the add of the encrypted page until the test lets it go, the way a slow Kubo would
+        const client = kubo();
+        const realAdd = client.add.bind(client);
+        let addReached = () => {};
+        const addReachedPromise = new Promise<void>((resolve) => (addReached = resolve));
+        let letAddGo = () => {};
+        const addMayGo = new Promise<void>((resolve) => (letAddGo = resolve));
+        let addDone = (_pageCid: string) => {};
+        const addDonePromise = new Promise<string>((resolve) => (addDone = resolve));
+        const addSpy = vi.spyOn(client, "add").mockImplementation(async (...args: Parameters<typeof client.add>) => {
+            const content = args[0];
+            if (typeof content !== "string" || !content.includes('"aes-256-gcm"')) return realAdd(...args);
+            addReached();
+            await addMayGo;
+            const added = await realAdd(...args);
+            addDone(added.path);
+            return added;
+        });
+
+        try {
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            });
+            await query.publish();
+            await addReachedPromise; // the lease row is written, the page is not pinned yet
+
+            // stop() flushes every lease. The add finishes once stop() is done, or, if stop() waits for the page
+            // being built, after a moment so that it can
+            const stopPromise = community.stop();
+            await Promise.race([stopPromise, new Promise((resolve) => setTimeout(resolve, 3000))]);
+            letAddGo();
+            const pageCid = await addDonePromise;
+            await stopPromise;
+
+            expect(await isPinned(pageCid)).to.be.false;
+        } finally {
+            letAddGo();
+            addSpy.mockRestore();
+        }
+    });
 });

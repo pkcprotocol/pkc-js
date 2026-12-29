@@ -111,7 +111,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 | Before a page is pinned | Its row is written with `unpinAfter = now + UNPIN_GRACE_PERIOD_MS`. A crash between the row and the pin leaves a row the flush clears |
 | Every publish cycle and every answer | The lease of the current pages is moved forward |
 | The state changes, or the queue goes public | The lease is set once more and not renewed: the pages stay for the grace period a superseded page gets (issue #305), then `unpinStaleCids` unpins them |
-| `stop()` | The state is dropped and the flush unpins the pages with everything else queued |
+| `stop()` | It first waits for pages a query is still adding to Kubo (`resetAfterPendingWork`): a page is leased before it is pinned, so a flush in between would take the lease and leave the pin for good. Then the state is dropped and the flush unpins the pages with everything else queued |
 | A restart | The key is gone, so the queue gets a new state, key and pages. The old rows run out and are unpinned. No pin is left behind |
 | A flush that ignores times (pending purge, issue #336) | It unpins leased pages too. `arePinsStillHeld` notices, and the next query builds the pages again under a new key, with the same `stateId` |
 

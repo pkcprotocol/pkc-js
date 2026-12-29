@@ -119,6 +119,12 @@ export class PrivateModQueue {
         this._state = undefined;
     }
 
+    // For stop(): the same, once a query that is being answered has finished building its pages. A page is leased
+    // before it is added to Kubo, so a flush that ran in between would take the lease and leave the pin for good
+    async resetAfterPendingWork(): Promise<void> {
+        await this._oneAtATime(async () => this.reset());
+    }
+
     private _oneAtATime<T>(work: () => Promise<T>): Promise<T> {
         const result = this._pending.then(work, work);
         this._pending = result.catch(() => {});
