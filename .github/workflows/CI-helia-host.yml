@@ -84,3 +84,51 @@ jobs:
                       test_server.log
                       test_node.stdout.log
                   if-no-files-found: ignore
+
+    # A real browser against a Helia host: Chromium runs pkc-js's browser build, finds the host through a router and reaches
+    # it over WebSocket Secure at the address a host with an AutoTLS certificate announces. No test server and no Kubo
+    test-e2e-browser:
+        name: test-e2e-helia-host-browser
+        # pinned as the browser jobs of CI.yml are: playwright 1.56.1 installs no browser on ubuntu 26.04
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: "npm"
+            - name: npm ci (with retry)
+              run: |
+                  for attempt in 1 2 3; do
+                    npm ci && exit 0
+                    echo "npm ci attempt $attempt failed; retrying in 15s..."
+                    sleep 15
+                  done
+                  exit 1
+            - run: npm run build
+            # Without --with-deps, as in CI.yml: its apt-get has stalled past the job timeout (issue #217)
+            - name: Install Chromium (with retry)
+              run: |
+                  for attempt in 1 2 3; do
+                    timeout --kill-after=30 300 npx playwright install chromium && exit 0
+                    echo "playwright install attempt $attempt failed or stalled; retrying in 15s..."
+                    sleep 15
+                  done
+                  exit 1
+            - name: Run the browser e2e
+              id: run_e2e
+              timeout-minutes: 10
+              run: DEBUG="pkc*" node test/run-test-config.js --pkc-config local-kubo-rpc --environment node --log-prefix test_e2e test/e2e
+            - name: Print failed tests
+              if: ${{ !success() && steps.run_e2e.outcome != 'skipped' }}
+              run: node .github/workflows/print-vitest-failures.cjs
+            - name: Upload logs
+              if: ${{ !success() && steps.run_e2e.outcome != 'skipped' }}
+              uses: actions/upload-artifact@v4
+              with:
+                  name: logs-e2e-helia-host-browser
+                  path: |
+                      test_e2e.stdout.log
+                      test_e2e.stderr.log
+                  if-no-files-found: ignore
