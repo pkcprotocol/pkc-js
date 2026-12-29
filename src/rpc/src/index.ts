@@ -2081,12 +2081,15 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         return communityQuery;
     }
 
-    async publishCommunityQuery(params: any, connectionId: string): Promise<RpcSubscriptionIdResult> {
-        const publishOptions = parseCommunityQueryChallengeRequestToEncryptSchemaWithPKCErrorIfItFails(params[0]);
+    async publishCommunityQuery(params: unknown[], connectionId: string): Promise<RpcSubscriptionIdResult> {
+        // The parser is the check: it takes what the client sent, whatever that is, and throws unless it is a query
+        const publishOptions = parseCommunityQueryChallengeRequestToEncryptSchemaWithPKCErrorIfItFails(
+            params[0] as CommunityQueryChallengeRequestToEncryptType
+        );
 
         const subscriptionId = generateSubscriptionId();
 
-        const sendEvent = (event: string, result: any) =>
+        const sendEvent = (event: string, result: unknown) =>
             this.jsonRpcSendNotification({
                 method: "publishCommunityQueryNotification",
                 subscription: subscriptionId,
