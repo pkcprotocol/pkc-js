@@ -52,6 +52,8 @@ It does not protect against a program running as the same OS user as the server,
 
 Downloads from `/exports/<exportId>` follow the same rule: wherever a connection needs the key, so does the download. It takes the key from an `Authorization: Bearer <authKey>` header and never from the URL, and answers `401` without it. The random `exportId` is needed as well.
 
+**Not supported: a web page hosted on another site downloading an export that needs the key.** A link cannot carry the header, and the server sends no CORS headers, so the browser blocks a scripted request that does. This affects a page on another origin whose server is on another machine or runs with `requireAuthKey`. It does not affect non-browser clients, pages this server's own origin serves, or a link to a server on the user's machine with default settings, which needs no key.
+
 ## Name resolution
 
 Name resolution (`.bso` domains) happens **server-side**. The RPC server must have `nameResolvers` configured in its `pkcOptions` — for example, by registering `@bitsocial/bso-resolver`. RPC clients do **not** need `nameResolvers`; they pass domain names directly to methods like `communityUpdateSubscribe` and the server resolves them.
