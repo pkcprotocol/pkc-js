@@ -698,14 +698,17 @@ describe(`community.statsCid`, function () {
             const insertedAt = currentTimestamp();
             for (let start = 0; start < aliasCount; start += 5_000)
                 dbHandler.insertPseudonymityAliases(
-                    Array.from({ length: Math.min(5_000, aliasCount - start) }, (_, offset): AliasRowInsert => ({
-                        commentCid: `QmManyAliases${start + offset}`,
-                        aliasPrivateKey: `alias-private-key-${start + offset}`,
-                        originalAuthorPublicKey: signers[0].publicKey,
-                        originalAuthorName: null,
-                        mode: "per-reply",
-                        insertedAt
-                    }))
+                    Array.from(
+                        { length: Math.min(5_000, aliasCount - start) },
+                        (_, offset): AliasRowInsert => ({
+                            commentCid: `QmManyAliases${start + offset}`,
+                            aliasPrivateKey: `alias-private-key-${start + offset}`,
+                            originalAuthorPublicKey: signers[0].publicKey,
+                            originalAuthorName: null,
+                            mode: "per-reply",
+                            insertedAt
+                        })
+                    )
                 );
             const stats = queryStats();
             activeUserCountKeys.forEach((key) => expect(stats[key]).to.equal(aliasCount + 1));

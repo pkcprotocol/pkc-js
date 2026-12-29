@@ -205,7 +205,9 @@ describeSkipIfRpc("db-handler: queryCommunityAuthor joins an author's key with t
                     (domain !== undefined && moderation.targetAuthorDomain === domain)
             )
             .reverse();
-        const ban = newestFirst.find((moderation) => typeof moderation.author.banExpiresAt === "number" && moderation.author.banExpiresAt > 0);
+        const ban = newestFirst.find(
+            (moderation) => typeof moderation.author.banExpiresAt === "number" && moderation.author.banExpiresAt > 0
+        );
         const flairs = newestFirst.find((moderation) => moderation.author.flairs);
         if (ban) modEdits.banExpiresAt = ban.author.banExpiresAt;
         if (flairs) modEdits.flairs = flairs.author.flairs;
@@ -434,7 +436,11 @@ describeSkipIfRpc("db-handler: queryCommunityAuthor joins an author's key with t
                           parent
                       });
             if (!parent) posts.push(comment);
-            if (random(2) === 0) insertVotes(comment, Array.from({ length: random(4) }, () => (random(4) === 0 ? -1 : 1)));
+            if (random(2) === 0)
+                insertVotes(
+                    comment,
+                    Array.from({ length: random(4) }, () => (random(4) === 0 ? -1 : 1))
+                );
             if (random(8) === 0) moderate(comment, { banExpiresAt: [FUTURE + i, PAST + i, 0][random(3)] });
             if (random(10) === 0) moderate(comment, { flairs: [{ text: `flair-${i}` }] });
             if (random(25) === 0) moderate(comment, { banExpiresAt: FUTURE + i }, { targetAuthorDomain: domains[random(domains.length)] });
