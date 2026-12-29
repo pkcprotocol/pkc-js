@@ -272,9 +272,9 @@ export class PublicationClientsManager extends PKCClientsManager {
 
         this._communityForUpdating.community.on("error", this._communityForUpdating.error);
 
-        if (directCommunityInstance) {
-            directCommunityInstance._numOfListenersForUpdatingInstance++;
-        }
+        // A freshly created local community can become the tracked instance itself.
+        // Count the creating post as well as later posts that find the same instance.
+        community._numOfListenersForUpdatingInstance++;
         return this._communityForUpdating!;
     }
 
@@ -338,18 +338,11 @@ export class PublicationClientsManager extends PKCClientsManager {
         entry.community.removeListener("error", entry.error);
         entry.community.removeListener("update", entry.update);
 
-        if (entry.community._updatingCommunityInstanceWithListeners)
-            // should only stop when _communityForUpdating is not pkc._updatingCommunities
+        entry.community._numOfListenersForUpdatingInstance--;
+        if (entry.community._numOfListenersForUpdatingInstance === 0 && entry.community.state === "updating") {
+            // Untrack before the async stop. This is a no-op for a private mirror.
+            untrackUpdatingCommunity(this._pkc, entry.community);
             await entry.community.stop();
-        else {
-            // _communityForUpdating is actually pkc._updatingCommunities or pkc._startedCommunities
-            entry.community._numOfListenersForUpdatingInstance--;
-            if (entry.community._numOfListenersForUpdatingInstance <= 0 && entry.community.state === "updating") {
-                // Untrack before stop() to prevent findUpdatingCommunity from returning a dying entry
-                // during the async stop window
-                untrackUpdatingCommunity(this._pkc, entry.community);
-                await entry.community.stop();
-            }
         }
     }
 

@@ -7,8 +7,10 @@ import { deepMergeRuntimeFields, hideClassPrivateProps } from "../util.js";
 import type { PKC } from "../pkc/pkc.js";
 import { RpcLocalCommunity } from "./rpc-local-community.js";
 import {
+    detachRpcStartup,
+    joinRpcStartup,
+    startRpcUpdate,
     findStartedCommunity,
-    findUpdatingCommunity,
     refreshTrackedCommunityAliases,
     trackUpdatingCommunity,
     untrackUpdatingCommunity
@@ -214,14 +216,8 @@ export class RpcRemoteCommunity extends RemoteCommunity {
             this._updatingRpcCommunityInstanceWithListeners.startedstatechange
         );
 
-        const clientKeys = keys(this.clients);
-
-        for (const clientType of clientKeys)
-            if (updatingCommunity.clients[clientType])
-                for (const clientUrl of Object.keys(updatingCommunity.clients[clientType]))
-                    this.clients[clientType][clientUrl].mirror(updatingCommunity.clients[clientType][clientUrl]);
-
-        this._updatingRpcCommunityInstanceWithListeners.community._numOfListenersForUpdatingInstance++;
+        const stopCount = this._stopCount;
+        if (!this._mirrorCommunityClients(updatingCommunity, () => this._stopCount !== stopCount)) return;
         if (updatingCommunity.raw.communityIpfs && updatingCommunity.updateCid) {
             const nameMismatch = this._findRecordNameMismatch(updatingCommunity.raw.communityIpfs);
             if (nameMismatch) {
@@ -287,6 +283,9 @@ export class RpcRemoteCommunity extends RemoteCommunity {
             log.error("_initRpcUpdateSubscription: Failed to receive communityUpdate from RPC due to error", e);
             // stop() already set the states of the cancelled run, and the instance may be on a new run by now
             if (stoppedWhileSubscribing()) return;
+            // The stopped event detaches every mirror. Remove the failed entry first so a
+            // retry from a listener cannot join it and end up without a subscription.
+            untrackUpdatingCommunity(this._pkc, this);
             this._setState("stopped");
             this._setUpdatingStateWithEventEmissionIfNewState("failed");
             throw e;
@@ -339,23 +338,42 @@ export class RpcRemoteCommunity extends RemoteCommunity {
             log("stop() was called while creating the updating entry, not subscribing", this.address);
             return;
         }
-        trackUpdatingCommunity(this._pkc, updatingSub);
+        if (this._pkc.destroyed) throw new PKCError("ERR_PKC_IS_DESTROYED");
+        if (updatingSub !== this) {
+            const concurrent = this._findUpdatingCommunity() as RpcRemoteCommunity | undefined;
+            if (
+                concurrent &&
+                (this.publicKey === undefined || concurrent.publicKey === this.publicKey) &&
+                this._sharesRequestedIdentityWith(concurrent)
+            )
+                return this._subscribeOrMirror(concurrent);
+        }
+        trackUpdatingCommunity(this._pkc, updatingSub, { snapshotOnly: updatingSub === this });
         log("_createNewUpdatingCommunity: Creating a new entry for this._pkc._updatingCommunities", this.address);
 
+        return startRpcUpdate({ owner: updatingSub, mirror: this, subscribe: () => this._mirrorAndSubscribe(updatingSub) });
+    }
+
+    private async _mirrorAndSubscribe(updatingSub: RpcRemoteCommunity) {
         if (updatingSub !== this) {
-            // in pkc.createCommunity() this function is called with the community instance itself
             await this._initMirroringUpdatingCommunity(updatingSub);
-            // A stop() right after the mirror was installed took it down again, but left the entry alone: stop() only
-            // stops and untracks an entry that is "updating", and this one has not subscribed yet. Subscribing it now
-            // would start a server subscription that nothing ever stops. If another instance began mirroring the entry
-            // in the meantime it still needs the subscription, and its own stop() will end it
-            if (!updatingCommunity && this._stopCount !== stopCountBeforeCreate && updatingSub._numOfListenersForUpdatingInstance === 0) {
-                log("stop() was called after mirroring the new updating entry, not subscribing it", this.address);
+            // The creating mirror may have stopped before the subscribe. A concurrent mirror
+            // still needs the subscription, and its own stop() will end it.
+            if (updatingSub._numOfListenersForUpdatingInstance === 0) {
                 untrackUpdatingCommunity(this._pkc, updatingSub);
                 return;
             }
         }
         await updatingSub._initRpcUpdateSubscription();
+    }
+
+    private async _subscribeOrMirror(existingSub: RpcRemoteCommunity) {
+        // The server checks records against the requested name. An incompatible loader must
+        // keep its own subscription and leave the existing entry's aliases alone.
+        if (existingSub === this || !this._sharesRequestedIdentityWith(existingSub)) return this._initRpcUpdateSubscription();
+        const startup = joinRpcStartup(existingSub, this);
+        await this._initMirroringUpdatingCommunity(existingSub);
+        return startup;
     }
 
     private _sharesRequestedIdentityWith(other: RpcRemoteCommunity): boolean {
@@ -374,16 +392,9 @@ export class RpcRemoteCommunity extends RemoteCommunity {
         this._setState("updating");
         if (this._stopCount !== stopCountBeforeAnnouncing) return;
         try {
-            const existingSub = findUpdatingCommunity(this._pkc, this._registryLookup()) as RpcRemoteCommunity | undefined;
-            if (existingSub) {
-                if (existingSub === this) await this._initRpcUpdateSubscription();
-                else if (this._sharesRequestedIdentityWith(existingSub)) await this._initMirroringUpdatingCommunity(existingSub);
-                // The entry's server subscription checks records against the name the entry asked for, so a
-                // loader asking for another identity (e.g. by key, joining a by-name entry that key-migrated
-                // onto its key) would never receive records that do not claim that name. Subscribe this
-                // instance on its own instead, untracked, since the entry already owns the registry aliases.
-                else await this._initRpcUpdateSubscription();
-            } else {
+            const existingSub = this._findUpdatingCommunity() as RpcRemoteCommunity | undefined;
+            if (existingSub) await this._subscribeOrMirror(existingSub);
+            else {
                 const startedSub = findStartedCommunity(this._pkc, this._registryLookup());
                 if (startedSub) await this._initMirroringUpdatingCommunity(startedSub as RpcLocalCommunity);
                 else {
@@ -393,7 +404,7 @@ export class RpcRemoteCommunity extends RemoteCommunity {
                 }
             }
         } catch (e) {
-            await this.stop();
+            if (this._stopCount === stopCountBeforeAnnouncing) await this.stop();
             throw e;
         }
     }
@@ -401,6 +412,8 @@ export class RpcRemoteCommunity extends RemoteCommunity {
     private async _cleanupMirroringUpdatingCommunity() {
         if (!this._updatingRpcCommunityInstanceWithListeners)
             throw Error("rpcRemoteCommunity.state is updating but no mirroring updating community");
+        const owner = this._updatingRpcCommunityInstanceWithListeners.community;
+        if (this._pkc._updatingCommunities.has(owner)) detachRpcStartup(owner, this);
         this._updatingRpcCommunityInstanceWithListeners.community.removeListener(
             "update",
             this._updatingRpcCommunityInstanceWithListeners.update

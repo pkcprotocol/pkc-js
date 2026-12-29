@@ -4,24 +4,21 @@
 // ordinary. The updating instance has no subscription id yet when stop() runs, so there is nothing to
 // unsubscribe; when the subscribe response then arrives, the id must not be adopted by an instance that
 // nobody can reach any more.
-import { beforeAll, afterAll, it, expect } from "vitest";
-import { describe } from "vitest";
+import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import { mockRpcRemotePKC, publishStaticCommunityWithPostInPages, isRpcFlagOn } from "../../../dist/node/test/test-util.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 
-// it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
-// starts failing once the leak is fixed: remove the .fails then.
-
 type StaticFixture = Awaited<ReturnType<typeof publishStaticCommunityWithPostInPages>>;
-type RpcClientInternals = { _subscriptionEvents: Record<string, unknown>; _resubscribeCalls: Map<unknown, unknown> };
+type RpcClientInternals = { _subscriptionEvents: Record<string, unknown>; _resubscribeCalls: Map<number, { method: string }> };
 
 const rpcRegistries = (pkc: PKCType) => {
     const client = pkc._pkcRpcClient as unknown as RpcClientInternals;
     return {
         subscriptionEvents: Object.keys(client._subscriptionEvents).length,
         resubscribeCalls: client._resubscribeCalls.size,
-        updatingComments: Object.keys(pkc._updatingComments).length,
-        updatingCommunities: Object.keys(pkc._updatingCommunities).length
+        resubscribeMethods: [...client._resubscribeCalls.values()].map(({ method }) => method).sort(),
+        updatingComments: pkc._updatingComments.size(),
+        updatingCommunities: pkc._updatingCommunities.size()
     };
 };
 
@@ -33,6 +30,11 @@ describe.runIf(isRpcFlagOn())("leak: stop() during an in-flight RPC update()", (
     beforeAll(async () => {
         fixture = await publishStaticCommunityWithPostInPages();
         pkc = await mockRpcRemotePKC();
+        // The RPC client starts both lifetime subscriptions in the background. Wait for
+        // them before taking the baseline so their arrival cannot look like a leaked update.
+        await vi.waitFor(() => expect(rpcRegistries(pkc).resubscribeMethods).toEqual(["communitiesSubscribe", "settingsSubscribe"]), {
+            timeout: 5000
+        });
     });
 
     afterAll(async () => {
@@ -40,7 +42,7 @@ describe.runIf(isRpcFlagOn())("leak: stop() during an in-flight RPC update()", (
         await fixture?.ipnsObj.pkc.destroy();
     });
 
-    it.fails("comment.update() then comment.stop() before the subscribe response", async () => {
+    it("comment.update() then comment.stop() before the subscribe response", async () => {
         const before = rpcRegistries(pkc);
         const comment = await pkc.createComment({ cid: fixture.commentCid });
         const updating = comment.update();
