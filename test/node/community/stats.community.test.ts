@@ -59,6 +59,8 @@ type InsertReplyOptions = Omit<InsertCommentOptions, "parent"> & { parent: Inser
 
 type InsertVoteOptions = Partial<Pick<VotesTableRowInsert, "authorSignerAddress" | "timestamp" | "vote">>;
 
+type AliasRowInsert = Parameters<DbHandler["insertPseudonymityAliases"]>[0][number];
+
 type InsertCommentUpdateOptions = Partial<Omit<CommentUpdatesTableRowInsert, "cid" | "protocolVersion" | "signature" | "author">>;
 
 function createMockEdit(
@@ -340,7 +342,10 @@ describe(`community.statsCid`, function () {
             expectDelta(activeUserCountKeys, statsBefore, statsAfter, 0);
         });
 
-        it(`ActiveUserCount dedupes aliases that map to the same original author`, () => {
+        // The active user counts are the signer addresses readers see on comments, plus the signers of votes. On a
+        // pseudonymous board a comment is stored under its alias, so every alias is a user of its own: a count that
+        // followed the alias back to the original author would tell every reader which aliases are one person.
+        it(`ActiveUserCount counts each per-post alias of the same original author as its own user`, () => {
             const originalSigner = signers[0];
             const statsBefore = queryStats();
             const firstAliasPost = insertPost({ authorSignerAddress: "alias-author-one" });
@@ -354,10 +359,10 @@ describe(`community.statsCid`, function () {
                 originalAuthorPublicKey: originalSigner.publicKey
             });
             const statsAfter = queryStats();
-            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 1);
+            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 2);
         });
 
-        it(`ActiveUserCount merges pseudonymous history with later non-pseudonymous activity`, () => {
+        it(`ActiveUserCount counts an author's alias and their later non-pseudonymous comments as two users`, () => {
             const originalSigner = signers[1];
             const pseudonymousPost = insertPost({ authorSignerAddress: "alias-transition-author" });
             insertPseudonymityAlias({
@@ -367,10 +372,10 @@ describe(`community.statsCid`, function () {
             const statsBefore = queryStats();
             insertPost({ authorSignerAddress: originalSigner.address });
             const statsAfter = queryStats();
-            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 0);
+            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 1);
         });
 
-        it(`ActiveUserCount dedupes per-reply aliases that map to the same original author`, () => {
+        it(`ActiveUserCount counts each per-reply alias of the same original author as its own user`, () => {
             const originalSigner = signers[3];
             const post = insertPost({ authorSignerAddress: "per-reply-thread-owner" });
             const statsBefore = queryStats();
@@ -387,10 +392,10 @@ describe(`community.statsCid`, function () {
                 mode: "per-reply"
             });
             const statsAfter = queryStats();
-            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 1);
+            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 2);
         });
 
-        it(`ActiveUserCount merges per-author pseudonymous activity with later non-pseudonymous activity`, () => {
+        it(`ActiveUserCount counts a per-author alias and the author's later non-pseudonymous comments as two users`, () => {
             const originalSigner = signers[4];
             const pseudonymousPost = insertPost({ authorSignerAddress: "per-author-alias" });
             insertPseudonymityAlias({
@@ -401,12 +406,14 @@ describe(`community.statsCid`, function () {
             const statsBefore = queryStats();
             insertPost({ authorSignerAddress: originalSigner.address });
             const statsAfter = queryStats();
-            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 0);
+            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 1);
         });
 
-        it(`ActiveUserCount merges pseudonymous comment activity with non-pseudonymous vote activity`, () => {
+        it(`ActiveUserCount counts an alias and the vote its author signs with their own key as two users`, () => {
+            // A vote is stored under the key that signed it, never under an alias
             const originalSigner = signers[2];
             const post = insertPost({ authorSignerAddress: "vote-target-author" });
+            const anotherPost = insertPost({ authorSignerAddress: "second-vote-target-author" });
             const pseudonymousReply = insertReply({ parent: post, authorSignerAddress: "alias-comment-author" });
             insertPseudonymityAlias({
                 commentCid: pseudonymousReply.cid,
@@ -414,17 +421,295 @@ describe(`community.statsCid`, function () {
             });
             const statsBefore = queryStats();
             insertVote(post, { authorSignerAddress: originalSigner.address });
-            const statsAfter = queryStats();
-            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 0);
+            const statsAfterFirstVote = queryStats();
+            expectDelta(activeUserCountKeys, statsBefore, statsAfterFirstVote, 1);
+            insertVote(anotherPost, { authorSignerAddress: originalSigner.address });
+            expectDelta(activeUserCountKeys, statsAfterFirstVote, queryStats(), 0);
         });
 
-        it(`ActiveUserCount throws when an active alias row has an invalid original signer public key`, () => {
+        it(`ActiveUserCount does not read the alias row: an unusable original public key changes nothing`, () => {
+            const statsBefore = queryStats();
             const pseudonymousPost = insertPost({ authorSignerAddress: "invalid-alias-author" });
             insertPseudonymityAlias({
                 commentCid: pseudonymousPost.cid,
                 originalAuthorPublicKey: "invalid-public-key"
             });
-            expect(() => queryStats()).to.throw("Failed to resolve original author address for alias signer address invalid-alias-author");
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 1);
+        });
+    });
+
+    describe(`community.stats.ActiveUserCount on a pseudonymous board`, () => {
+        // What the community stores for a comment it re-signed with an alias
+        function insertAliasedComment(opts: {
+            original: (typeof signers)[number];
+            alias: string;
+            mode: "per-post" | "per-reply" | "per-author";
+            parent?: InsertedComment;
+            timestamp?: number;
+            overrides?: Partial<CommentsTableRowInsert>;
+        }): InsertedComment {
+            const comment = insertComment({
+                parent: opts.parent ?? null,
+                authorSignerAddress: opts.alias,
+                timestamp: opts.timestamp,
+                overrides: opts.overrides
+            });
+            insertPseudonymityAlias({ commentCid: comment.cid, originalAuthorPublicKey: opts.original.publicKey, mode: opts.mode });
+            return comment;
+        }
+
+        // The distinct signer addresses a reader would collect from the pages
+        function signerAddressesInComments(comments: InsertedComment[]): number {
+            return new Set(comments.map((comment) => comment.authorSignerAddress)).size;
+        }
+
+        it(`per-post: 50 posts of one author are 50 users, and their replies inside their own threads add none`, () => {
+            const original = signers[0];
+            const statsBefore = queryStats();
+            const comments: InsertedComment[] = [];
+            for (let i = 0; i < 50; i++) {
+                const alias = `per-post-alias-${i}`;
+                const post = insertAliasedComment({ original, alias, mode: "per-post" });
+                comments.push(post);
+                // per-post gives the author the same alias for everything inside one thread
+                const reply = insertAliasedComment({ original, alias, mode: "per-post", parent: post });
+                comments.push(reply, insertAliasedComment({ original, alias, mode: "per-post", parent: reply }));
+            }
+            expect(signerAddressesInComments(comments)).to.equal(50);
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 50);
+        });
+
+        it(`per-post: the same author replying in two threads of other authors is two users`, () => {
+            const original = signers[1];
+            const firstThread = insertPost({ authorSignerAddress: "first-thread-owner" });
+            const secondThread = insertPost({ authorSignerAddress: "second-thread-owner" });
+            const statsBefore = queryStats();
+            insertAliasedComment({ original, alias: "alias-in-first-thread", mode: "per-post", parent: firstThread });
+            insertAliasedComment({ original, alias: "alias-in-first-thread", mode: "per-post", parent: firstThread });
+            insertAliasedComment({ original, alias: "alias-in-second-thread", mode: "per-post", parent: secondThread });
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 2);
+        });
+
+        it(`per-reply: 40 replies of one author are 40 users`, () => {
+            const original = signers[2];
+            const post = insertPost({ authorSignerAddress: "per-reply-thread-owner" });
+            const statsBefore = queryStats();
+            const replies: InsertedComment[] = [];
+            for (let i = 0; i < 40; i++)
+                replies.push(insertAliasedComment({ original, alias: `per-reply-alias-${i}`, mode: "per-reply", parent: post }));
+            expect(signerAddressesInComments(replies)).to.equal(40);
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 40);
+        });
+
+        it(`per-author: many posts and replies of one author are one user`, () => {
+            const original = signers[3];
+            const statsBefore = queryStats();
+            const comments: InsertedComment[] = [];
+            for (let i = 0; i < 20; i++) {
+                const post = insertAliasedComment({ original, alias: "per-author-alias", mode: "per-author" });
+                comments.push(post, insertAliasedComment({ original, alias: "per-author-alias", mode: "per-author", parent: post }));
+            }
+            expect(signerAddressesInComments(comments)).to.equal(1);
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 1);
+        });
+
+        it(`two authors posting under aliases are counted apart, as many users as aliases`, () => {
+            const statsBefore = queryStats();
+            for (let i = 0; i < 3; i++) insertAliasedComment({ original: signers[0], alias: `first-author-alias-${i}`, mode: "per-post" });
+            for (let i = 0; i < 4; i++) insertAliasedComment({ original: signers[1], alias: `second-author-alias-${i}`, mode: "per-post" });
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 7);
+        });
+
+        it(`each alias is active in the windows of its own comments, not in those of the author's other aliases`, () => {
+            const original = signers[4];
+            const now = currentTimestamp();
+            const ages = [
+                0,
+                TIMEFRAMES_TO_SECONDS.HOUR + BUFFER_SECONDS,
+                TIMEFRAMES_TO_SECONDS.DAY + BUFFER_SECONDS,
+                TIMEFRAMES_TO_SECONDS.WEEK + BUFFER_SECONDS,
+                TIMEFRAMES_TO_SECONDS.MONTH + BUFFER_SECONDS,
+                TIMEFRAMES_TO_SECONDS.YEAR + BUFFER_SECONDS
+            ];
+            ages.forEach((age, i) => insertAliasedComment({ original, alias: `aged-alias-${i}`, mode: "per-post", timestamp: now - age }));
+            const stats = queryStats();
+            expect(stats.hourActiveUserCount).to.equal(1);
+            expect(stats.dayActiveUserCount).to.equal(2);
+            expect(stats.weekActiveUserCount).to.equal(3);
+            expect(stats.monthActiveUserCount).to.equal(4);
+            expect(stats.yearActiveUserCount).to.equal(5);
+            expect(stats.allActiveUserCount).to.equal(6);
+        });
+
+        it(`an alias with an old and a new comment is one user in every window`, () => {
+            const original = signers[5];
+            const now = currentTimestamp();
+            const post = insertAliasedComment({
+                original,
+                alias: "returning-alias",
+                mode: "per-post",
+                timestamp: now - TIMEFRAMES_TO_SECONDS.YEAR - BUFFER_SECONDS
+            });
+            insertAliasedComment({ original, alias: "returning-alias", mode: "per-post", parent: post, timestamp: now });
+            const stats = queryStats();
+            activeUserCountKeys.forEach((key) => expect(stats[key]).to.equal(1));
+        });
+
+        it(`a vote signed by the author's own key is active in the vote's windows, the alias in the comment's`, () => {
+            const original = signers[6];
+            const now = currentTimestamp();
+            const target = insertPost({
+                authorSignerAddress: "old-vote-target",
+                timestamp: now - TIMEFRAMES_TO_SECONDS.YEAR - BUFFER_SECONDS
+            });
+            insertAliasedComment({
+                original,
+                alias: "old-alias",
+                mode: "per-post",
+                timestamp: now - TIMEFRAMES_TO_SECONDS.MONTH - BUFFER_SECONDS
+            });
+            insertVote(target, { authorSignerAddress: original.address, timestamp: now });
+            const stats = queryStats();
+            // the voter in every window, the alias from the year window on, the target's author only in "all"
+            expect(stats.hourActiveUserCount).to.equal(1);
+            expect(stats.dayActiveUserCount).to.equal(1);
+            expect(stats.weekActiveUserCount).to.equal(1);
+            expect(stats.monthActiveUserCount).to.equal(1);
+            expect(stats.yearActiveUserCount).to.equal(2);
+            expect(stats.allActiveUserCount).to.equal(3);
+        });
+
+        it(`an author who comments and votes with the same key is one user`, () => {
+            const post = insertPost({ authorSignerAddress: "same-key-target" });
+            const statsBefore = queryStats();
+            insertReply({ parent: post, authorSignerAddress: signers[7].address });
+            insertVote(post, { authorSignerAddress: signers[7].address });
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 1);
+        });
+
+        it(`removed, deleted and pending comments of an alias are not counted, and the author's other aliases still are`, () => {
+            const original = signers[0];
+            const statsBefore = queryStats();
+            insertAliasedComment({ original, alias: "kept-alias", mode: "per-post" });
+            const removed = insertAliasedComment({ original, alias: "removed-alias", mode: "per-post" });
+            insertCommentUpdate(removed, { removed: true });
+            const deleted = insertAliasedComment({ original, alias: "deleted-alias", mode: "per-post" });
+            insertCommentUpdate(deleted, { edit: createMockEdit(deleted, communityAddress, true) });
+            insertAliasedComment({ original, alias: "pending-alias", mode: "per-post", overrides: { pendingApproval: true } });
+            const statsAfter = queryStats();
+            expectDelta(activeUserCountKeys, statsBefore, statsAfter, 1);
+            expectDelta(postCountKeys, statsBefore, statsAfter, 1);
+        });
+
+        it(`an alias with one removed comment and one visible comment is still a user`, () => {
+            const original = signers[1];
+            const statsBefore = queryStats();
+            const post = insertAliasedComment({ original, alias: "half-removed-alias", mode: "per-post" });
+            const reply = insertAliasedComment({ original, alias: "half-removed-alias", mode: "per-post", parent: post });
+            insertCommentUpdate(reply, { removed: true });
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 1);
+        });
+
+        it(`votes on a removed comment of an alias are not counted`, () => {
+            const original = signers[2];
+            const removed = insertAliasedComment({ original, alias: "removed-alias-with-votes", mode: "per-post" });
+            insertCommentUpdate(removed, { removed: true });
+            const statsBefore = queryStats();
+            insertVote(removed, { authorSignerAddress: "voter-on-removed-alias-comment" });
+            expectDelta(activeUserCountKeys, statsBefore, queryStats(), 0);
+        });
+    });
+
+    // Issue #767: the lookup of pseudonymity aliases bound one SQL variable per author who ever commented or voted, and
+    // SQLite refuses a statement with more than 32,766 of them ("too many SQL variables"), so the community stopped
+    // publishing records.
+    describe(`community.stats on a board with more authors than one SQL statement can name (issue #767)`, () => {
+        const SQLITE_MAX_VARIABLE_NUMBER = 32_766;
+
+        function insertManyComments(count: number, rowFor: (index: number) => Partial<CommentsTableRowInsert> & { cid: string }): void {
+            assert(dbHandler, "DbHandler not initialised");
+            const timestamp = currentTimestamp();
+            let rows: CommentsTableRowInsert[] = [];
+            for (let i = 0; i < count; i++) {
+                const row = rowFor(i);
+                const authorSignerAddress = row.authorSignerAddress ?? `12D3KooManyAuthors${i}`;
+                rows.push({
+                    authorSignerAddress,
+                    author: { address: authorSignerAddress },
+                    parentCid: null,
+                    postCid: row.cid,
+                    communityPublicKey: communityAddress,
+                    content: `content-${row.cid}`,
+                    title: `title-${row.cid}`,
+                    timestamp,
+                    depth: 0,
+                    signature: { type: "ed25519", signature: "sig", publicKey: "pk", signedPropertyNames: [] },
+                    protocolVersion: PROTOCOL_VERSION,
+                    insertedAt: timestamp,
+                    ...row
+                } as CommentsTableRowInsert);
+                if (rows.length === 5_000) {
+                    dbHandler.insertComments(rows);
+                    rows = [];
+                }
+            }
+            dbHandler.insertComments(rows);
+        }
+
+        for (const authorCount of [SQLITE_MAX_VARIABLE_NUMBER, SQLITE_MAX_VARIABLE_NUMBER + 1, 100_000])
+            it(`counts ${authorCount} authors with one post each`, () => {
+                insertManyComments(authorCount, (i) => ({ cid: `QmManyAuthors${i}` }));
+                const stats = queryStats();
+                activeUserCountKeys.forEach((key) => expect(stats[key]).to.equal(authorCount));
+                postCountKeys.forEach((key) => expect(stats[key]).to.equal(authorCount));
+            });
+
+        it(`counts ${SQLITE_MAX_VARIABLE_NUMBER + 1} authors who only voted`, () => {
+            assert(dbHandler, "DbHandler not initialised");
+            const post = insertPost({ authorSignerAddress: "post-with-many-voters" });
+            const timestamp = currentTimestamp();
+            const votes: VotesTableRowInsert[] = [];
+            for (let i = 0; i < SQLITE_MAX_VARIABLE_NUMBER + 1; i++)
+                votes.push({
+                    commentCid: post.cid,
+                    authorSignerAddress: `12D3KooManyVoters${i}`,
+                    timestamp,
+                    vote: 1,
+                    protocolVersion: PROTOCOL_VERSION,
+                    insertedAt: timestamp
+                });
+            dbHandler.insertVotes(votes);
+            const stats = queryStats();
+            activeUserCountKeys.forEach((key) => expect(stats[key]).to.equal(SQLITE_MAX_VARIABLE_NUMBER + 2));
+        });
+
+        it(`counts ${SQLITE_MAX_VARIABLE_NUMBER + 1} per-reply aliases of one author`, () => {
+            assert(dbHandler, "DbHandler not initialised");
+            const aliasCount = SQLITE_MAX_VARIABLE_NUMBER + 1;
+            const post = insertPost({ authorSignerAddress: "post-with-many-aliased-replies" });
+            insertManyComments(aliasCount, (i) => ({
+                cid: `QmManyAliases${i}`,
+                authorSignerAddress: `12D3KooManyAliases${i}`,
+                parentCid: post.cid,
+                postCid: post.cid,
+                depth: 1,
+                title: undefined
+            }));
+            const insertedAt = currentTimestamp();
+            for (let start = 0; start < aliasCount; start += 5_000)
+                dbHandler.insertPseudonymityAliases(
+                    Array.from({ length: Math.min(5_000, aliasCount - start) }, (_, offset): AliasRowInsert => ({
+                        commentCid: `QmManyAliases${start + offset}`,
+                        aliasPrivateKey: `alias-private-key-${start + offset}`,
+                        originalAuthorPublicKey: signers[0].publicKey,
+                        originalAuthorName: null,
+                        mode: "per-reply",
+                        insertedAt
+                    }))
+                );
+            const stats = queryStats();
+            activeUserCountKeys.forEach((key) => expect(stats[key]).to.equal(aliasCount + 1));
+            replyCountKeys.forEach((key) => expect(stats[key]).to.equal(aliasCount));
         });
     });
 
