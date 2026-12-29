@@ -569,4 +569,28 @@ describeSkipIfRpc.sequential("Private mod queue on a community that has no roles
         const { challengeVerification } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: ownerSigner });
         expect(challengeVerification.challengeSuccess).to.be.true;
     });
+
+    it("a role of the community's own, listed in settings.queries.modQueue.roles, reads it, and an owner not listed does not", async () => {
+        // The roles that may ask are whatever the community lists: owner, admin and moderator are not built in here
+        const reviewerSigner = await pkc.createSigner();
+        const ownerSigner = await pkc.createSigner();
+        await community.edit({
+            roles: { [reviewerSigner.address]: { role: "reviewer" }, [ownerSigner.address]: { role: "owner" } },
+            settings: { ...community.settings, queries: { modQueue: { roles: ["reviewer"] } } }
+        });
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community.queries?.modQueue?.roles?.join() === "reviewer"
+        });
+
+        const asReviewer = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: reviewerSigner });
+        expect(asReviewer.challengeVerification.challengeSuccess).to.be.true;
+        expect(asReviewer.query.result).to.exist;
+
+        const asOwner = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: ownerSigner });
+        expect(asOwner.challengeVerification.challengeSuccess).to.be.false;
+        expect(asOwner.challengeVerification.reason).to.equal(
+            `${messages.ERR_COMMUNITY_QUERY_ATTEMPTED_WITHOUT_AN_ALLOWED_ROLE}: modQueue`
+        );
+    });
 });
