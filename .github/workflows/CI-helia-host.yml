@@ -1,5 +1,6 @@
-# The whole Node suite with the communities the tests create hosted on Kubo, as CI.yml runs it, and on the PKC's own
-# libp2p-js (Helia) node (PKC_TEST_COMMUNITY_HOST=helia, see heliaHostTestOptions in src/test/test-util.ts). Issue #708.
+# The whole Node suite and the RPC server's own tests, with the communities the tests create hosted on Kubo, as CI.yml
+# runs it, and on the PKC's own libp2p-js (Helia) node (PKC_TEST_COMMUNITY_HOST=helia, see heliaHostTestOptions in
+# src/test/test-util.ts). Issue #708.
 #
 # Also for pull requests into the branches of the #708 stack, which CI.yml does not run for. The test server's own
 # communities stay on Kubo in both.
@@ -60,7 +61,7 @@ jobs:
                   # Enough for every test that works; one that cannot work on this host should not take minutes to say so
                   VITEST_TIMEOUT: 90000
               run: |
-                  files=$(git ls-files 'test/node/*.test.ts' | awk "NR % 3 == ${{ matrix.part }} - 1")
+                  files=$(git ls-files 'test/node/*.test.ts' 'src/rpc/test/*.test.ts' | awk "NR % 3 == ${{ matrix.part }} - 1")
                   DEBUG="pkc*" PKC_CONFIGS=local-kubo-rpc node test/run-test-config.js --parallel --environment node --log-prefix test_node --per-test-logs "${{ runner.temp }}/per-test-logs" $files
             - name: Print failed tests
               if: ${{ !success() && steps.run_tests.outcome != 'skipped' }}

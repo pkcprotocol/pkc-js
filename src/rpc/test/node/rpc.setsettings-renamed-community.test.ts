@@ -19,6 +19,7 @@ import {
 import { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
+import { kuboOptionsUnlessHeliaHost } from "../../../../test/helpers/community-host.js";
 
 const { PKCWsServer: createPKCWsServer, setPKCJs } = PKCWsServerModule;
 type PKCWsServerType = Awaited<ReturnType<typeof createPKCWsServer>>;
@@ -51,7 +52,7 @@ describe("setSettings and a name-only update subscription to a renamed community
         setPKCJs(async (options: Record<string, unknown>) =>
             mockPKCV2({
                 pkcOptions: {
-                    kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+                    ...kuboOptionsUnlessHeliaHost(),
                     dataPath,
                     nameResolvers: nameResolvers(),
                     ...(options || {}),

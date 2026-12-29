@@ -24,6 +24,7 @@ import PKCWsServer from "../../../../dist/node/rpc/src/index.js";
 import { mockPKC } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../../test/helpers/conditional-tests.js";
 import { temporaryDirectory } from "tempy";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import PKC from "../../../../dist/node/index.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
@@ -67,7 +68,7 @@ describeSkipIfRpc(`RPC auto-start survives boot-time Kubo restart (issue #158)`,
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
             pkcOptions: {
-                kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(basePKC),
                 httpRoutersOptions: basePKC.httpRoutersOptions,
                 dataPath
             },
@@ -91,7 +92,7 @@ describeSkipIfRpc(`RPC auto-start survives boot-time Kubo restart (issue #158)`,
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
             pkcOptions: {
-                kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(basePKC),
                 httpRoutersOptions: basePKC.httpRoutersOptions,
                 dataPath
             },

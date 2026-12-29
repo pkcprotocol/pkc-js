@@ -96,14 +96,24 @@ export async function removeTreeFromHostIfAny({ pkc, address }: { pkc: PKC; addr
 }
 
 // The IPFS options for an RPC server of the test's own that hosts as this PKC does. On Helia it gets a node of its own: the
-// PKC's node keeps what it hosts under the PKC's dataPath, not the server's
-export function ipfsOptionsForRpcServer(pkc: PKC): Pick<InputPKCOptions, "kuboRpcClientsOptions" | "libp2pJsClientsOptions"> {
+// PKC's node keeps what it hosts under the PKC's dataPath, not the server's. It brings the PKC's routers too, which a node
+// cannot start without
+export function ipfsOptionsForRpcServer(
+    pkc: PKC
+): Pick<InputPKCOptions, "kuboRpcClientsOptions" | "libp2pJsClientsOptions" | "httpRoutersOptions"> {
     if (!heliaHostOf(pkc)) return { kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as InputPKCOptions["kuboRpcClientsOptions"] };
     return {
         kuboRpcClientsOptions: [],
+        httpRoutersOptions: pkc.httpRoutersOptions as InputPKCOptions["httpRoutersOptions"],
         libp2pJsClientsOptions: pkc.libp2pJsClientsOptions!.map((options) => ({
             ...options,
             key: `rpc-server-of:${options.key}:${randomUUID()}`
         }))
     };
+}
+
+// For a test that gives its own nodes the test server's Kubo. Under PKC_TEST_COMMUNITY_HOST=helia it gives nothing, and
+// mockPKC makes the node a Helia host: a Kubo host there is on mock pubsub, which the libp2p-js readers never see
+export function kuboOptionsUnlessHeliaHost(kuboUrl = "http://localhost:15001/api/v0"): Pick<InputPKCOptions, "kuboRpcClientsOptions"> {
+    return isHeliaHostTestMode() ? {} : { kuboRpcClientsOptions: [kuboUrl] };
 }

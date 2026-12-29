@@ -18,6 +18,7 @@ import path from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import PKCWsServerModule from "../../../../dist/node/rpc/src/index.js";
 import { mockPKC, createSubWithNoChallenge } from "../../../../dist/node/test/test-util.js";
@@ -76,8 +77,8 @@ describeSkipIfRpc("RPC server HTTP export download endpoint", () => {
     let serverPkc: PKCType;
 
     const basePkcOptions = (dataPath: string): CreatePKCWsServerOptions["pkcOptions"] => ({
-        kuboRpcClientsOptions: serverPkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
         httpRoutersOptions: [],
+        ...ipfsOptionsForRpcServer(serverPkc),
         dataPath
     });
 

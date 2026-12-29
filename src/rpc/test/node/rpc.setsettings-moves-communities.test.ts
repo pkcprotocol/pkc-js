@@ -18,12 +18,14 @@ import {
     publishRandomPost,
     publishRandomReply,
     generateMockPost,
-    resolveWhenConditionIsTrue
+    resolveWhenConditionIsTrue,
+    isHeliaHostTestMode
 } from "../../../../dist/node/test/test-util.js";
 import { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import { findUpdatingComment } from "../../../../dist/node/pkc/tracked-instance-registry-util.js";
 import { PKCError } from "../../../../dist/node/pkc-error.js";
+import { kuboOptionsUnlessHeliaHost } from "../../../../test/helpers/community-host.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
 
@@ -65,7 +67,12 @@ describe("setSettings moves started communities to the new pkc", () => {
     beforeAll(() => {
         setPKCJs(async (options: Record<string, unknown>) =>
             mockPKCV2({
-                pkcOptions: { kuboRpcClientsOptions: [defaultKuboUrl], dataPath, ...(options || {}), pkcRpcClientsOptions: undefined },
+                pkcOptions: {
+                    ...kuboOptionsUnlessHeliaHost(defaultKuboUrl),
+                    dataPath,
+                    ...(options || {}),
+                    pkcRpcClientsOptions: undefined
+                },
                 mockResolve: true,
                 forceMockPubsub: true,
                 remotePKC: false,
@@ -223,7 +230,7 @@ describe("setSettings moves started communities to the new pkc", () => {
     // instance they already have, which is the pattern that broke started communities (#537)
     it("an update subscription to a community another node runs keeps receiving its updates after the swap", async () => {
         const { client, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
-        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), ...kuboOptionsUnlessHeliaHost(defaultKuboUrl) });
         pkcsToDestroy.push(otherNode);
         const otherCommunity = await createSubWithNoChallenge({}, otherNode);
         await otherCommunity.start();
@@ -258,7 +265,7 @@ describe("setSettings moves started communities to the new pkc", () => {
 
     it("a comment update subscription under a community another node runs keeps receiving updates after the swap", async () => {
         const { client, remote, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
-        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+        const otherNode = await mockPKC({ dataPath: temporaryDirectory(), ...kuboOptionsUnlessHeliaHost(defaultKuboUrl) });
         pkcsToDestroy.push(otherNode);
         const otherCommunity = await createSubWithNoChallenge({}, otherNode);
         await otherCommunity.start();
@@ -558,7 +565,7 @@ describe("setSettings moves started communities to the new pkc", () => {
                 updateInterval: current.updateInterval,
                 noData: current.noData,
                 httpRoutersOptions: current.httpRoutersOptions,
-                kuboRpcClientsOptions: [defaultKuboUrl],
+                ...kuboOptionsUnlessHeliaHost(defaultKuboUrl),
                 ...extra
             }
         });
@@ -658,7 +665,7 @@ describe("setSettings moves started communities to the new pkc", () => {
 
         it("a publication to another node's community that is waiting for its challenge answer survives the swap", async () => {
             const { client, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
-            const otherNode = await mockPKC({ dataPath: temporaryDirectory(), kuboRpcClientsOptions: [defaultKuboUrl] });
+            const otherNode = await mockPKC({ dataPath: temporaryDirectory(), ...kuboOptionsUnlessHeliaHost(defaultKuboUrl) });
             pkcsToDestroy.push(otherNode);
             const otherCommunity = await otherNode.createCommunity({});
             await otherCommunity.edit(questionChallenge);
@@ -759,17 +766,22 @@ describe("setSettings moves started communities to the new pkc", () => {
         expect(code, "the fetch must get as far as reading the content").to.equal("ERR_INVALID_PAGE_IPFS_SCHEMA");
     }, 300_000);
 
-    it("a setSettings that changes the kubo provider moves the community to that provider", async () => {
-        const { community, remote, startedCommunity, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
-        const { newPKC } = await swapPkcAndRetireOldOne({ kuboRpcClientsOptions: [otherKuboUrl] });
-        expect(Object.keys(newPKC.clients.kuboRpcClients)).to.deep.equal([otherKuboUrl]);
+    // A Helia host has no Kubo provider to change: its node is the PKC's own, and a swap with the same options reuses it
+    (isHeliaHostTestMode() ? it.skip : it)(
+        "a setSettings that changes the kubo provider moves the community to that provider",
+        async () => {
+            const { community, remote, startedCommunity, swapPkcAndRetireOldOne } = await setup({ startedBy: "auto-start" });
+            const { newPKC } = await swapPkcAndRetireOldOne({ kuboRpcClientsOptions: [otherKuboUrl] });
+            expect(Object.keys(newPKC.clients.kuboRpcClients)).to.deep.equal([otherKuboUrl]);
 
-        const started = startedCommunity();
-        expect(started._clientsManager.getDefaultKuboRpcClient()).to.equal(newPKC.clients.kuboRpcClients[otherKuboUrl]);
-        expect(Object.keys(started.clients.kuboRpcClients), "the community's own client states").to.deep.equal([otherKuboUrl]);
+            const started = startedCommunity();
+            expect(started._clientsManager.getDefaultKuboRpcClient()).to.equal(newPKC.clients.kuboRpcClients[otherKuboUrl]);
+            expect(Object.keys(started.clients.kuboRpcClients), "the community's own client states").to.deep.equal([otherKuboUrl]);
 
-        await publishRandomPost({ communityAddress: community.address, pkc: remote });
-    }, 300_000);
+            await publishRandomPost({ communityAddress: community.address, pkc: remote });
+        },
+        300_000
+    );
 
     it("a community whose restart fails ends up stopped, unlisted, and its subscriber is told", async () => {
         const { privateServer, client, community, startedCommunity, rpcUrl } = await setup({ startedBy: "client" });

@@ -12,6 +12,7 @@ import { temporaryDirectory } from "tempy";
 import net from "node:net";
 import path from "node:path";
 import { mkdir, writeFile, utimes, readdir } from "node:fs/promises";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import PKCWsServerModule from "../../../../dist/node/rpc/src/index.js";
 import { mockPKC } from "../../../../dist/node/test/test-util.js";
@@ -69,8 +70,8 @@ describeSkipIfRpc("RPC server export-file sweep (_sweepOldExportFiles + exportFi
         const opts: CreatePKCWsServerOptions = {
             port: await getAvailablePort(),
             pkcOptions: {
-                kuboRpcClientsOptions: serverPkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
                 httpRoutersOptions: [],
+                ...ipfsOptionsForRpcServer(serverPkc),
                 dataPath: temporaryDirectory()
             },
             ...(exportFileMaxAgeMs !== undefined ? { exportFileMaxAgeMs } : {})
