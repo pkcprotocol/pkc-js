@@ -133,6 +133,59 @@ describeSkipIfRpc("RPC server HTTP export download endpoint", () => {
         });
     });
 
+    // Issue #743: a download refused for lack of the auth key must leave the export of a loaded community as it was.
+    describe("a refused download of a loaded community's export", () => {
+        const authKey = "test-export-http-download-auth";
+        let server: PKCWsServerType;
+        let port: number;
+        let community: LocalCommunityType;
+        let exportId: string;
+        let filePath: string;
+        let expectedSha256: string;
+
+        beforeAll(async () => {
+            port = await getAvailablePort();
+            server = await createPKCWsServer({ port, authKey, requireAuthKey: true, pkcOptions: basePkcOptions(temporaryDirectory()) });
+            community = (await createSubWithNoChallenge({}, server.pkc)) as LocalCommunityType;
+            await community.start();
+            ({ exportId } = await community.export());
+            const rec = await waitForCompletedExport(community, exportId);
+            filePath = fileURLToPath(new URL(rec.url!));
+            expectedSha256 = rec.sha256!;
+        }, 180000);
+
+        afterAll(async () => {
+            try {
+                await server?.destroy();
+            } catch {}
+        });
+
+        it("keeps the record and the file, and the export is still downloadable with the key", async () => {
+            const recordBefore = community.exports.find((r) => r.exportId === exportId);
+            let exportsChanges = 0;
+            const onChange = () => exportsChanges++;
+            community.on("exportschange", onChange);
+            try {
+                for (const headers of [undefined, { authorization: `Bearer ${authKey}-typo` }]) {
+                    const refused = await fetch(`http://localhost:${port}/exports/${exportId}`, { headers });
+                    expect(refused.status).to.equal(401);
+                    expect(refused.headers.get("www-authenticate")).to.equal("Bearer");
+                    expect((await refused.arrayBuffer()).byteLength).to.equal(0);
+                }
+                expect(community.exports.find((r) => r.exportId === exportId)).to.deep.equal(recordBefore);
+                expect(exportsChanges).to.equal(0);
+                expect(existsSync(filePath)).to.equal(true);
+            } finally {
+                community.removeListener("exportschange", onChange);
+            }
+
+            const res = await fetch(`http://localhost:${port}/exports/${exportId}`, { headers: { authorization: `Bearer ${authKey}` } });
+            expect(res.status).to.equal(200);
+            const bytes = Buffer.from(await res.arrayBuffer());
+            expect(createHash("sha256").update(bytes).digest("hex")).to.equal(expectedSha256);
+        });
+    });
+
     // Bug 2: a completed export must stay downloadable after a daemon restart, when the owning
     // community has not been loaded back into memory yet.
     describe("download survives a daemon restart", () => {
