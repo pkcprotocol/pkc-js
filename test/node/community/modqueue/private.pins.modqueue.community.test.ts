@@ -13,6 +13,7 @@ import {
 } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { unpinStaleCids } from "../../../../dist/node/runtime/node/community/local-community/cleanup.js";
+import { calculateIpfsCidV0 } from "../../../../dist/node/util.js";
 import { describe, it, beforeAll, afterAll, expect, vi } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -242,6 +243,68 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         } finally {
             held.letGo();
             held.restore();
+        }
+    });
+
+    it("a flush that is still unpinning other cids when a query's page is added leaves no pin without a lease", async () => {
+        // Drop the current pages, so the next query builds them
+        await unpinStaleCids(community, { bypassGracePeriod: true });
+
+        // Something else for the flush to unpin, which the test holds, so that the flush is still running when the
+        // page is added. It was never added to Kubo, so unpinning it changes nothing
+        const otherCid = await calculateIpfsCidV0("a cid queued for unpin next to a private mod queue page " + Date.now());
+        community._dbHandler.holdPinsUntil([otherCid], Date.now() + 60 * 60 * 1000);
+
+        const held = holdEncryptedPageAdds();
+        const client = kubo();
+        const realPinRm = client.pin.rm.bind(client.pin);
+        let letOtherUnpinGo = () => {};
+        const otherUnpinMayGo = new Promise<void>((resolve) => (letOtherUnpinGo = resolve));
+        let otherUnpinReached = () => {};
+        const otherUnpinReachedPromise = new Promise<void>((resolve) => (otherUnpinReached = resolve));
+        const unpinsInFlight = new Set<Promise<unknown>>();
+        const pinRmSpy = vi.spyOn(client.pin, "rm").mockImplementation(async (...args: Parameters<typeof client.pin.rm>) => {
+            if (String(args[0]) === otherCid) {
+                otherUnpinReached();
+                await otherUnpinMayGo;
+                return realPinRm(...args);
+            }
+            const unpin = realPinRm(...args);
+            unpinsInFlight.add(unpin.catch(() => {}));
+            return unpin;
+        });
+        try {
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            });
+            const verification = new Promise((resolve) => query.once("challengeverification", resolve));
+            await query.publish();
+            await held.reached; // the lease row is written, the page is not pinned yet
+
+            // The flush has dealt with every cid but the held one, the page's lease included if it took it
+            const flush = unpinStaleCids(community, { bypassGracePeriod: true });
+            await otherUnpinReachedPromise;
+            await Promise.all(unpinsInFlight);
+
+            // The page is added and handed out while the flush is still running, then the flush finishes
+            held.letGo();
+            await verification;
+            const answer = query.raw.queryResult;
+            if (!answer) throw Error("the query was not answered: " + JSON.stringify(query.publishingState));
+            letOtherUnpinGo();
+            await flush;
+
+            expect(held.addedPageCids.length).to.be.greaterThan(0);
+            for (const pageCid of held.addedPageCids)
+                if (await isPinned(pageCid))
+                    expect(community._dbHandler.arePinsStillHeld([pageCid]), `page ${pageCid} is pinned without a lease`).to.be.true;
+        } finally {
+            held.letGo();
+            letOtherUnpinGo();
+            held.restore();
+            pinRmSpy.mockRestore();
         }
     });
 

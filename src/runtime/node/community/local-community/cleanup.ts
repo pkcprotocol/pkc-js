@@ -144,10 +144,15 @@ export async function unpinStaleCids(
     const purgeFlushArmedAtMs = communitiesWithPendingPurgeFlush.get(community);
     const flushGraceForPendingPurge = !options.neverNamedOnly && (purgeFlushArmedAtMs !== undefined || community._blocksToRm.length > 0);
     // Each queued cid carries the time its grace period ends, stored with it, so the wait survives a restart
-    const cidsToUnpinNow = dbHandler.queryCidsQueuedForUnpin(
-        options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now(),
-        { includeAwaitingPublish }
-    );
+    // Not the pages of a private mod queue that a query is adding to Kubo at this moment (issue #717): they are leased
+    // before they are pinned, so unpinning one now does nothing, and dropping its lease leaves it pinned for good once
+    // the add lands. They stay queued, which also keeps a pending purge flush armed for the next pass
+    const cidsToUnpinNow = dbHandler
+        .queryCidsQueuedForUnpin(
+            options.neverNamedOnly ? 0 : options.bypassGracePeriod || flushGraceForPendingPurge ? undefined : Date.now(),
+            { includeAwaitingPublish }
+        )
+        .filter((cid) => !community._privateModQueue?.isBeingAdded(cid));
     if (cidsToUnpinNow.length === 0) {
         log.trace(
             `unpinStaleCids: All ${queuedBefore} stale cids of community (${community.address}) are within their unpin grace period, keeping them pinned for now`

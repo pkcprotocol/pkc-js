@@ -117,7 +117,7 @@ Nothing stored names an encrypted page, so the usual bookkeeping (a pin is named
 | `stop()` | It first waits for pages a query is still adding to Kubo (`resetAfterPendingWork`): a page is leased before it is pinned, so a flush in between would take the lease and leave the pin for good. Then the state is dropped and the flush unpins the pages with everything else queued |
 | A restart | The key is gone, so the queue gets a new state, key and pages. The old rows run out and are unpinned. No pin is left behind |
 | A flush that ignores times (pending purge, issue #336) | It unpins leased pages too. `arePinsStillHeld` notices, and the next query builds the pages again under a new key, with the same `stateId` |
-| The same flush while a query's pages are being added to Kubo | It takes the lease of a page that is not pinned yet, and unpins one that is. The pages just built are checked before they are handed out (`_buildPagesWithTheirLeases`): if a lease is gone they are leased again, so a later flush unpins whatever of them got pinned, and the queue is built anew |
+| Any flush while a query's pages are being added to Kubo | It leaves those pages alone (`PrivateModQueue.isBeingAdded`, checked in `unpinStaleCids`). A page is leased before it is pinned, so the flush would find nothing to unpin and drop the lease, and the page would then be pinned with nothing left to unpin it. The rows stay queued, which keeps a pending purge flush armed, so the next pass takes them |
 
 ## What stays exposed
 

@@ -61,6 +61,8 @@ export class PrivateModQueue {
     // answer() and stateIdForRecord() both read the queue and may replace the state. One at a time, so two moderators
     // asking together are given the same pages and the same key
     private _pending: Promise<unknown> = Promise.resolve();
+    // The pages a query is adding to Kubo right now: leased, and not pinned yet or only just. See isBeingAdded()
+    private _cidsBeingAdded: Set<string> = new Set();
 
     constructor(community: LocalCommunity) {
         this._community = community;
@@ -112,7 +114,7 @@ export class PrivateModQueue {
                 !this._community._dbHandler.arePinsStillHeld(state.pages.allCids))
         )
             this._release(state);
-        if (!state.pages) state.pages = await this._buildPagesWithTheirLeases();
+        if (!state.pages) state.pages = await this._buildPages();
         this._renewLease(state);
         const pages = state.pages;
         if (!pages) return { stateId: state.stateId }; // an empty queue has no page and no key
@@ -121,6 +123,13 @@ export class PrivateModQueue {
             pageCids: { pendingApproval: pages.firstPageCid },
             key: uint8ArrayToString(pages.key, "base64")
         };
+    }
+
+    // Whether this page is being added to Kubo by a query that is being answered. The flush leaves such a page alone,
+    // whatever its time: its lease is written before it is pinned, so a flush would find nothing to unpin, drop the
+    // lease, and the page would then be pinned with nothing left to unpin it. It is flushed once it is built
+    isBeingAdded(cid: string): boolean {
+        return this._cidsBeingAdded.has(cid);
     }
 
     // The mod queue went public, or the community is stopping. The pages stay for the grace period every superseded
@@ -182,19 +191,6 @@ export class PrivateModQueue {
         state.pages = undefined;
     }
 
-    // A flush that ignores the times (a pending purge in the publish cycle) can run while the pages are added to Kubo.
-    // It takes the lease of a page that is not pinned yet, which is then pinned with nothing left to unpin it, and it
-    // unpins a page that was. Such pages are not handed out: they are leased again, so that a later flush unpins
-    // whatever of them is pinned, and the queue is built anew
-    private async _buildPagesWithTheirLeases(): Promise<MaterializedPages | undefined> {
-        for (;;) {
-            const pages = await this._buildPages();
-            if (!pages || this._community._dbHandler.arePinsStillHeld(pages.allCids)) return pages;
-            this._log("A flush took the leases of the private mod queue pages while they were being added, building them again");
-            this._community._dbHandler.holdPinsUntil(pages.allCids, Date.now());
-        }
-    }
-
     private async _buildPages(): Promise<MaterializedPages | undefined> {
         const pendingComments = this._community._dbHandler.queryCommentsPendingApproval();
         if (pendingComments.length === 0) return undefined;
@@ -207,22 +203,31 @@ export class PrivateModQueue {
         const kuboRpcClient = this._community._clientsManager.getDefaultKuboRpcClient();
         const cids: string[] = new Array(chunks.length);
         const leaseUntilMs = Date.now() + UNPIN_GRACE_PERIOD_MS;
-        // Last page first, so each page knows the cid of the encrypted page after it
-        for (let i = chunks.length - 1; i >= 0; i--) {
-            const page: ModQueuePageIpfs = { comments: chunks[i] };
-            if (cids[i + 1]) page.nextCid = cids[i + 1];
-            const content = deterministicStringify(encodeEncrypted(await encryptStringAes256Gcm(deterministicStringify(page), key)));
-            // Leased before it is pinned: if the process dies in between, the flush finds the row and unpins the page
-            this._community._dbHandler.holdPinsUntil([await calculateIpfsCidV0(content)], leaseUntilMs);
-            const addRes = await retryKuboIpfsAddAndProvide({
-                ipfsClient: kuboRpcClient._client,
-                log: this._log,
-                content,
-                addOptions: { pin: true },
-                provideOptions: { recursive: true },
-                provideInBackground: true
-            });
-            cids[i] = addRes.path;
+        const cidsBeingAdded: string[] = [];
+        try {
+            // Last page first, so each page knows the cid of the encrypted page after it
+            for (let i = chunks.length - 1; i >= 0; i--) {
+                const page: ModQueuePageIpfs = { comments: chunks[i] };
+                if (cids[i + 1]) page.nextCid = cids[i + 1];
+                const content = deterministicStringify(encodeEncrypted(await encryptStringAes256Gcm(deterministicStringify(page), key)));
+                // Leased before it is pinned: if the process dies in between, the flush finds the row and unpins the
+                // page. Until all pages are built the flush leaves them alone, see isBeingAdded()
+                const cid = await calculateIpfsCidV0(content);
+                cidsBeingAdded.push(cid);
+                this._cidsBeingAdded.add(cid);
+                this._community._dbHandler.holdPinsUntil([cid], leaseUntilMs);
+                const addRes = await retryKuboIpfsAddAndProvide({
+                    ipfsClient: kuboRpcClient._client,
+                    log: this._log,
+                    content,
+                    addOptions: { pin: true },
+                    provideOptions: { recursive: true },
+                    provideInBackground: true
+                });
+                cids[i] = addRes.path;
+            }
+        } finally {
+            for (const cid of cidsBeingAdded) this._cidsBeingAdded.delete(cid);
         }
         this._log(`Encrypted the private mod queue into ${cids.length} pages for ${queuedComments.length} pending comments`);
         return { key, firstPageCid: cids[0], allCids: cids, leaseUntilMs };
