@@ -48,7 +48,11 @@ Turn `requireAuthKey` on when:
 - **A reverse proxy or tunnel on the same machine forwards to the server.** Its connections come from localhost, so remote clients would not need the key. The server only notices a proxy that adds `X-Forwarded-For`, which SSH tunnels and TCP forwarders cannot do.
 - **The machine runs containers with host networking, or has OS users, that you do not trust.** Make sure they cannot read the key where you store it.
 
-It does not protect against a program running as the same OS user as the server, which can read the community databases directly. Downloads from `/exports/<exportId>` do not ask for the key in either mode: the random `exportId` is what protects them.
+It does not protect against a program running as the same OS user as the server, which can read the community databases directly.
+
+Downloads from `/exports/<exportId>` follow the same rule: wherever a connection needs the key, so does the download. It takes the key from an `Authorization: Bearer <authKey>` header and never from the URL, and answers `401` without it. The random `exportId` is needed as well.
+
+**Not supported: a web page hosted on another site downloading an export that needs the key.** A link cannot carry the header, and the server sends no CORS headers, so the browser blocks a scripted request that does. This affects a page on another origin whose server is on another machine or runs with `requireAuthKey`. It does not affect non-browser clients, pages this server's own origin serves, or a link to a server on the user's machine with default settings, which needs no key.
 
 ## Name resolution
 

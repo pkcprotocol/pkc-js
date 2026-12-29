@@ -34,14 +34,7 @@ import {
 //   E2E_REPORT_JSON     write the full report there (default .tmp/browser-reachability-<timestamp>.json), for the
 //                       external monitor (bitsocialnet/bitsocial-web#55) and for diffing runs from different networks
 
-const DEFAULT_ROUTERS = [
-    "https://peers.pleb.bot",
-    "https://routing.lol",
-    "https://peers.forumindex.com",
-    "https://peers.plebpubsub.xyz",
-    "https://routerofbitsocial.xyz",
-    "https://bsotracker.online"
-];
+const DEFAULT_ROUTERS = ["https://peers.pleb.bot", "https://routing.lol", "https://routerofbitsocial.xyz", "https://bsotracker.online"];
 
 function envList(name: string): string[] {
     return (process.env[name] ?? "")

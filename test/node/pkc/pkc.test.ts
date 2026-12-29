@@ -19,11 +19,11 @@ describe("await pkc()", () => {
     it("has default pkc options", async () => {
         const pkc = await PKC({ httpRoutersOptions: [] });
         expect(Object.keys(pkc.clients.ipfsGateways).sort()).to.deep.equal(
-            ["https://ipfsgateway.xyz", "https://gateway.plebpubsub.xyz", "https://gateway.forumindex.com"].sort()
+            ["https://ipfsgateway.xyz", "https://gateway.routing.lol", "https://gateway.routerofbitsocial.xyz"].sort()
         );
         expect(Object.keys(pkc.clients.pubsubKuboRpcClients)).to.deep.equal([
             "https://pubsubprovider.xyz/api/v0",
-            "https://plebpubsub.xyz/api/v0"
+            "https://pubsub.routing.lol/api/v0"
         ]);
         expect(pkc.clients.kuboRpcClients).to.deep.equal({});
         expect(pkc.kuboRpcClientsOptions).to.be.undefined;

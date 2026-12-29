@@ -79,7 +79,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
         delete pkc.settings.challenges!["my-challenge"];
         delete pkc.settings.challenges!["other-challenge"];
 
-        const fetchSpy = vi.spyOn(globalThis, "fetch");
+        const keyImportSpy = vi.spyOn(pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
         // a failed start must not run the running-community teardown either: it unsubscribes from pubsub and unpins
         const unsubscribeSpy = vi.spyOn(community._clientsManager, "pubsubUnsubscribe");
         const startedStates: string[] = [];
@@ -106,8 +106,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
         ]);
 
         // nothing went online: no key import into kubo, no publishing state
-        const kuboKeyImports = fetchSpy.mock.calls.filter(([url]) => String(url).includes("/key/import"));
-        expect(kuboKeyImports).to.have.length(0);
+        expect(keyImportSpy).not.toHaveBeenCalled();
         expect(startedStates).to.not.include("publishing-ipns");
         expect(unsubscribeSpy).not.toHaveBeenCalled();
         expect(states).to.not.include("started");
@@ -120,7 +119,9 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
         await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD" });
 
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "other-challenge" }] } });
+        const keyImportSpy = vi.spyOn(pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
         await community.start();
+        expect(keyImportSpy).toHaveBeenCalledOnce();
         expect(community.started).to.be.true;
         expect(community.challenges?.map((c) => c.description)).to.deep.equal(["other challenge"]);
     });

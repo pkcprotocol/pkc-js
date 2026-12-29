@@ -30,6 +30,7 @@ import type {
 import type { DbPostsFormat } from "../../../../publications/comment/types.js";
 import type { LocalCommunity } from "../local-community.js";
 import { generateDefaultChallenges, isDefaultChallengeStructure } from "./defaults.js";
+import { loadExportsFromKeyv } from "./export.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
 import { CommunitySignedPropertyNames } from "../../../../community/schema.js";
 import { DbHandler } from "../db-handler.js";
@@ -53,15 +54,12 @@ export async function importCommunitySignerIntoIpfsIfNeeded(community: LocalComm
     if (!community.signer.ipnsKeyName) throw Error("community.signer.ipnsKeyName is not defined");
     if (!community.signer.ipfsKey) throw Error("community.signer.ipfsKey is not defined");
 
-    await importSignerIntoKuboNode(
-        community.signer.ipnsKeyName,
-        community.signer.ipfsKey,
-        {
-            url: community._pkc.kuboRpcClientsOptions![0].url!.toString(),
-            headers: community._pkc.kuboRpcClientsOptions![0].headers
-        },
-        community._log
-    );
+    await importSignerIntoKuboNode({
+        ipnsKeyName: community.signer.ipnsKeyName,
+        ipfsKey: community.signer.ipfsKey,
+        kuboRpcClient: community._clientsManager.getDefaultKuboRpcClient(),
+        log: community._log
+    });
 }
 
 export function getDbInternalState(
@@ -206,13 +204,7 @@ export async function updateInstancePropsWithStartedCommunityOrDb(community: Loc
             await community.initInternalCommunityAfterFirstUpdateNoMerge(startedCommunity.toJSONInternalAfterFirstUpdate());
         else await community.initInternalCommunityBeforeFirstUpdateNoMerge(startedCommunity.toJSONInternalBeforeFirstUpdate());
         community.started = true;
-        // Read exports from the matched started instance, which is in-process and already holds
-        // the live (writer) DB connection with its exports loaded. Do NOT open a second connection
-        // to the same DB file here: it races with a concurrent stop()/edit() that is tearing the
-        // file down and throws "unable to open database file" on Windows/macOS (see the
-        // edit.community concurrency tests). The started instance is the canonical writer, so its
-        // in-memory exports are the freshest view of the keyv-persisted records.
-        community._exports = startedCommunity.exports;
+        // Its exports need no copying: the instances of a community share them (see export-state.ts)
         community.anchorRecordSequence = startedCommunity.anchorRecordSequence;
     } else {
         await community.initDbHandlerIfNeeded();
@@ -233,7 +225,7 @@ export async function updateInstancePropsWithStartedCommunityOrDb(community: Loc
             if (!community.signer)
                 throw new PKCError("ERR_LOCAL_COMMUNITY_HAS_NO_SIGNER_IN_INTERNAL_STATE", { address: community.address });
 
-            await community._loadExportsFromKeyv(); // Load community.exports from DB
+            loadExportsFromKeyv(community); // Load community.exports from DB
             // anchorRecordSequence is re-derived inside updateInstanceStateWithDbState above, from the
             // keyv slot publishAnchorRecord owns. Absent on a delegated community means no anchor
             // record has ever been accepted for it.

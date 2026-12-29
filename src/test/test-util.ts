@@ -1857,15 +1857,12 @@ export async function createNewIpns() {
     const signer = await pkc.createSigner();
     signer.ipfsKey = new Uint8Array(await getIpfsKeyFromPrivateKey(signer.privateKey));
 
-    await importSignerIntoKuboNode(
-        signer.address,
-        signer.ipfsKey,
-        {
-            url: pkc.kuboRpcClientsOptions![0].url!.toString(),
-            headers: pkc.kuboRpcClientsOptions![0].headers
-        },
-        pkc._log
-    );
+    await importSignerIntoKuboNode({
+        ipnsKeyName: signer.address,
+        ipfsKey: signer.ipfsKey,
+        kuboRpcClient: ipfsClient,
+        log: pkc._log
+    });
 
     // Publishes an arbitrary IPNS value under this signer's key. `value` may be a bare CID,
     // an "/ipfs/<cid>" path, or an "/ipns/<name>" path (the latter creates a recursive/
