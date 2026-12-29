@@ -46,7 +46,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate extras that collide with an 
     beforeAll(async () => {
         pkc = await mockPKC();
         reader = await mockRemotePKC();
-        pkc.settings = {
+        pkc.registerChallenges({
             challenges: {
                 "hostile-extra": () => ({
                     type: "text/plain" as const,
@@ -59,7 +59,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate extras that collide with an 
                     }
                 })
             }
-        };
+        });
         community = <LocalCommunity>await pkc.createCommunity();
         community.on("error", (e: Error & { code?: string }) => emittedErrors.push({ code: e.code, message: e.message }));
         await community.edit({ settings: { challenges: [{ name: "hostile-extra" }] } });

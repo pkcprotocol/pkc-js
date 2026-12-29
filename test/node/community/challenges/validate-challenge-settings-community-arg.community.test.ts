@@ -113,12 +113,14 @@ describeSkipIfRpc(`validateChallengeSettings receives the community and runs on 
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = {
-            [NO_PSEUDONYMITY]: noPseudonymityChallenge,
-            [MUTATES_SNAPSHOT]: mutatesSnapshotChallenge,
-            [TO_UNINSTALL]: noPseudonymityChallenge,
-            [RECORDS_ARGS]: recordsArgsChallenge
-        };
+        pkc.registerChallenges({
+            challenges: {
+                [NO_PSEUDONYMITY]: noPseudonymityChallenge,
+                [MUTATES_SNAPSHOT]: mutatesSnapshotChallenge,
+                [TO_UNINSTALL]: noPseudonymityChallenge,
+                [RECORDS_ARGS]: recordsArgsChallenge
+            }
+        });
     });
 
     afterAll(async () => {
@@ -199,7 +201,7 @@ describeSkipIfRpc(`validateChallengeSettings receives the community and runs on 
         // unaffected by its removal from the registry.
         it(`refuses a title-only edit while a challenge's package is uninstalled, and accepts the edit that removes it`, async () => {
             const community = (await pkc.createCommunity({ settings: { challenges: [{ name: TO_UNINSTALL }] } })) as LocalCommunity;
-            delete pkc.settings.challenges![TO_UNINSTALL];
+            pkc.unregisterChallenges({ names: [TO_UNINSTALL] });
 
             const titleBefore = community.title;
             const error = await editError(() => community.edit({ title: "unrelated" }));

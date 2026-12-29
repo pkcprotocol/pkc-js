@@ -144,8 +144,8 @@ export const PKCUserOptionBaseSchema = z.object({
     publishInterval: z.number().positive(), // in ms, the time to wait for community instances to publish updates. Default is 20s
     updateInterval: z.number().positive(), // in ms, the time to wait for comment/community instances to check for updates. Default is 1min
     noData: z.boolean(), // if true, dataPath is ignored, all database and cache data is saved in memory
-    challenges: z.record(z.string(), z.custom<ChallengeFileFactoryInput>()).optional(), // instance-level challenge registry, shadows built-in challenges by name
-    pageSorts: z.record(z.string(), z.custom<PageSortFileFactoryInput>()).optional() // instance-level page sort registry (PKC.pageSorts), shadows built-in sorts by name (issue #73)
+    challenges: z.record(z.string(), z.custom<ChallengeFileFactoryInput>()).optional(), // challenges registered on the instance (pkc.settings.challenges), each takes the place of the built-in of its name
+    pageSorts: z.record(z.string(), z.custom<PageSortFileFactoryInput>()).optional() // page sorts registered on the instance (pkc.settings.pageSorts), each takes the place of the built-in of its name (issue #73)
 });
 
 const defaultPubsubKuboRpcClientsOptions = [

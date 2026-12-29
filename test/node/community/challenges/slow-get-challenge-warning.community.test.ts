@@ -90,7 +90,7 @@ describeSkipIfRpc("slow getChallenge() warning (#362)", () => {
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "gated-automatic": gatedAutomaticChallenge };
+        pkc.registerChallenges({ challenges: { "gated-automatic": gatedAutomaticChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         await community.edit({ settings: { challenges: [{ name: "gated-automatic" }] } });
         community._slowGetChallengeWarningMs = SLOW_WARNING_MS;

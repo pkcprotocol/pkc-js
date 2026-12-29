@@ -98,7 +98,7 @@ describeSkipIfRpc("a CHALLENGE delivered twice to the publisher", () => {
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { gated: gatedChallenge };
+        pkc.registerChallenges({ challenges: { gated: gatedChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         await community.edit({ settings: { challenges: [{ name: "gated" }] } });
         await community.start();

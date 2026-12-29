@@ -75,7 +75,7 @@ Built-in challenges defined in `src/runtime/node/community/challenges/`:
 | `whitelist`         | Allow only from lists                       |
 | `fail`              | Always fails (for testing)                  |
 
-External challenges can be registered via `PKC.challenges` static object.
+External challenges are registered on the PKC instance: with the `challenges` PKC option, or with `pkc.registerChallenges({ challenges })` once it exists. `pkc.settings.challenges` lists every challenge a community of the instance can name, as `{ factory, source }` with `source` being `"built-in"` or `"registered"`; a registered entry takes the place of the built-in of its name. A change emits `challengeschange` with the names that changed, and a started community that names one of them republishes its record with the new `community.challenges` (issue #775).
 
 ## Exclude Rules
 

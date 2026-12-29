@@ -98,7 +98,7 @@ const describeInFlightDuplicates = (label: string, features: CommunityFeatures |
 
         beforeAll(async () => {
             pkc = await mockPKC();
-            pkc.settings.challenges = { "blocking-auto": blockingChallenge };
+            pkc.registerChallenges({ challenges: { "blocking-auto": blockingChallenge } });
             community = (await pkc.createCommunity()) as LocalCommunity;
             community.setMaxListeners(100);
             await community.edit({ settings: { challenges: [{ name: "blocking-auto" }] }, ...(features ? { features } : {}) });
@@ -372,7 +372,7 @@ describeSkipIfRpc("challenge exchange ttl bounds an overlapping request's wait (
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { interactive: interactiveChallenge };
+        pkc.registerChallenges({ challenges: { interactive: interactiveChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         community._challengeExchangeTtlMs = TTL_MS;

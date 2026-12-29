@@ -102,7 +102,7 @@ describeSkipIfRpc("no-response watchdog after a challenge was received (#340)", 
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "slow-interactive": slowInteractiveChallenge };
+        pkc.registerChallenges({ challenges: { "slow-interactive": slowInteractiveChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({ settings: { challenges: [{ name: "slow-interactive" }] } });

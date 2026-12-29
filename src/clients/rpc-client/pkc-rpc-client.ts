@@ -55,7 +55,7 @@ import type {
     RpcFetchCommunityListResult,
     PKCCommunitiesEntry
 } from "./types.js";
-import { RpcCommunitiesChangeEventResultSchema } from "./schema.js";
+import { RpcCommunitiesChangeEventResultSchema, RpcRegistryChangeEventResultSchema } from "./schema.js";
 import { toCommunitiesEntry } from "../../community/communities-entry-util.js";
 import {
     parseRpcCommunityIdentifierParam,
@@ -965,6 +965,22 @@ export default class PKCRpcClient extends TypedEmitter<PKCRpcClientEvents> {
             this.getSubscription(subscriptionId).on("settingschange", (res) => {
                 this.emit("settingschange", <PKCWsServerSettingsSerialized>res.params.result);
             });
+            // A challenge or a page sort was registered on, or removed from, the server (issue #775). The server sends
+            // `settingschange` before either, so this.settings already lists what the event names
+            for (const event of ["challengeschange", "pagesortschange"] as const)
+                this.getSubscription(subscriptionId).on(event, (res) => {
+                    const parsed = RpcRegistryChangeEventResultSchema.loose().safeParse(res.params.result);
+                    if (!parsed.success)
+                        return this.emit(
+                            "error",
+                            new PKCError("ERR_INVALID_RPC_REGISTRY_CHANGE_SCHEMA", {
+                                zodError: parsed.error,
+                                result: res.params.result,
+                                event
+                            })
+                        );
+                    this.emit(event, { names: parsed.data.names });
+                });
             this.emitAllPendingMessages(subscriptionId);
         });
     }

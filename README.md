@@ -418,6 +418,8 @@ PubsubSignature {
   - [`pkc.createVote(createVoteOptions)`](#pkccreatevotecreatevoteoptions)
   - [`pkc.createSigner(createSignerOptions)`](#pkccreatesignercreatesigneroptions)
   - `pkc.communities`
+  - [`pkc.settings`](#pkcsettings)
+  - [`pkc.registerChallenges({challenges})`, `pkc.unregisterChallenges({names})`, `pkc.registerPageSorts({pageSorts})`, `pkc.unregisterPageSorts({names})`](#pkcregisterchallengeschallenges)
   - [`pkc.getLogs(query)`](#pkcgetlogsquery)
   - `pkc.logger`
   - `pkc.clients`
@@ -429,11 +431,10 @@ PubsubSignature {
   - `PKC.getShortCid({cid})`
   - `PKC.setNativeFunctions(nativeFunctions)`
   - `PKC.nativeFunctions`
-  - `PKC.challenges`
-  - `PKC.pageSorts`
   - `PKC.createAnchorIpnsRecord({anchorSigner, minterIpnsName, sequence})`
 - [PKC Events](#pkc-events)
   - [`communitieschange`](#communitieschange)
+  - [`challengeschange`, `pagesortschange`](#challengeschange-pagesortschange)
   - `error`
 - [Community API](#community-api)
   - [Community roles and permissions](#community-roles-and-permissions)
@@ -571,8 +572,8 @@ An object which may have the following keys:
 | nameResolvers | `NameResolver[]` or `undefined` | `undefined` | Custom resolvers for crypto domain names. pkc-js ships none, so names like `memes.bso` do not load until you add one, see [Loading `.bso` names](#loading-bso-names). Each resolver: `{key, resolve, canResolve, normalize, provider, destroy?}`. `normalize({name})` is required, synchronous and local: it returns the one normalized spelling of a name the resolver can resolve (ENSIP-15 for `.bso`), and throws when the name has none. A name is valid only when `normalize({name}) === name`; any other spelling is refused with `ERR_AUTHOR_NAME_NOT_NORMALIZED` or `ERR_COMMUNITY_NAME_NOT_NORMALIZED` (the normalized spelling is in `error.details.normalizedName`), never rewritten, and never passed to `resolve()`. `resolve({name, abortSignal, log})` always receives a `log` from `@pkcprotocol/pkc-logger`, tagged with the `name` being resolved, whose lines land in `pkc.getLogs()`. `destroy({log})` receives the same `name-resolver:<key>` logger that `resolve()`'s `log` is a child of, without the `name` tag. |
 | validatePages | `boolean` or `undefined` | `true` | If `false`, pages returned in `commentUpdate` / `Community` / `getPage` are not validated. Use only when you trust the source. |
 | userAgent | `string` or `undefined` | `/pkc-js:<version>/` | User-agent string sent on outgoing HTTP requests. |
-| challenges | `Record<string, ChallengeFileFactory>` or `undefined` | `undefined` | Instance-level challenge registry; keys shadow built-in challenges with the same name. See [docs/protocol/challenge-flow.md](docs/protocol/challenge-flow.md). |
-| pageSorts | `Record<string, PageSortFileFactory>` or `undefined` | `undefined` | Instance-level page sort registry (`PKC.pageSorts`); keys shadow built-in sorts with the same name and are referenced by `settings.pages[].name`. See [docs/protocol/page-sorts.md](docs/protocol/page-sorts.md). |
+| challenges | `Record<string, ChallengeFileFactory>` or `undefined` | `undefined` | Challenges to register on the instance, by name; a name pkc-js ships a challenge under is taken over. The same as calling [`pkc.registerChallenges`](#pkcregisterchallengeschallenges) once the instance exists. See [`pkc.settings`](#pkcsettings) and [docs/protocol/challenge-flow.md](docs/protocol/challenge-flow.md). |
+| pageSorts | `Record<string, PageSortFileFactory>` or `undefined` | `undefined` | Page sorts to register on the instance, by the name `settings.pages[].name` refers to; a name pkc-js ships a sort under is taken over. The same as calling `pkc.registerPageSorts` once the instance exists. See [`pkc.settings`](#pkcsettings) and [docs/protocol/page-sorts.md](docs/protocol/page-sorts.md). |
 | logger | `{instance?: Logger, buffer?: {maxBytes: number}}` or `undefined` | `undefined` | The instance's root logger, see [`pkc.getLogs(query)`](#pkcgetlogsquery). `instance` is a root created with `createLogger()` from `@pkcprotocol/pkc-logger` (hand one over to attach listeners before the instance exists, or to share one buffer between instances); `buffer.maxBytes` sizes the buffer of the root pkc-js creates otherwise (default 4 MiB, `0` disables capture). Passing both is rejected. Never sent over RPC: a server keeps its own root across `setSettings`. |
 
 #### Returns
@@ -1458,6 +1459,50 @@ const allCommunityAddresses = allMultisub.map(community => community.address)
 console.log(allCommunityAddresses)
 ```
 
+### `pkc.settings`
+
+> The challenges and page sorts a community of this instance can name in `settings.challenges[].name` and `settings.pages[].name`: `{ challenges, pageSorts }`. Each is a map from name to `{ factory, source }` that holds what pkc-js ships and what was registered on the instance.
+
+| Field | Type | Description |
+| -------- | -------- | -------- |
+| `factory` | `ChallengeFileFactory` or `PageSortFileFactory` | The function a package exports |
+| `source` | `"built-in"` or `"registered"` | `"built-in"`: pkc-js ships it. `"registered"`: it was added on the instance, through the `challenges` / `pageSorts` options or a register function. A registered entry takes the place of the built-in of its name for as long as it is registered |
+
+`pkc.settings` and both maps are frozen: assigning to them throws. They change through the four functions below, which is what lets the instance say when they changed. There is no registry on the `PKC` class, and each instance has its own.
+
+In a browser no challenge is built in (challenges run on the node that hosts the community); the page sorts are, so a client can sort a page it loaded with `pkc.settings.pageSorts[name].factory`.
+
+On an RPC client `pkc.settings` holds what the client's own pkc-js ships. What its communities can name is on the server: see `Client.settings` under [Client Events](#client-events), whose entries carry the same `source`.
+
+### `pkc.registerChallenges({challenges})`
+
+> Register challenges on the instance, or replace the ones registered under the same names. `pkc.unregisterChallenges({names})` removes them, and `pkc.registerPageSorts({pageSorts})` / `pkc.unregisterPageSorts({names})` do the same for page sorts.
+
+| Function | Parameter | Description |
+| -------- | -------- | -------- |
+| `pkc.registerChallenges({challenges})` | `challenges: Record<string, ChallengeFileFactory>` | Adds or replaces entries. Emits `challengeschange` |
+| `pkc.unregisterChallenges({names})` | `names: string[]` | Removes registered entries. A built-in of the same name is listed again. Emits `challengeschange` |
+| `pkc.registerPageSorts({pageSorts})` | `pageSorts: Record<string, PageSortFileFactory>` | Adds or replaces entries. Emits `pagesortschange` |
+| `pkc.unregisterPageSorts({names})` | `names: string[]` | Removes registered entries. A built-in of the same name is listed again. Emits `pagesortschange` |
+
+- One call changes several entries and emits one event, with only the names that changed. Registering the factory that is already registered under a name, or unregistering a name that is not registered (or that is a built-in alone), does nothing and emits nothing.
+- A started community that names a changed entry follows it without a restart: its record is published again with the new `community.challenges` / `community.pageSorts`, and its pages are generated again with the new sort. An RPC server tells its clients.
+- A factory is called again only when its entry is replaced. To change what a challenge or a sort does while communities run, register it again; a factory that starts to return something else on its own is not noticed.
+- On an RPC client all four throw `ERR_CAN_NOT_CHANGE_REGISTRIES_OF_RPC_CLIENT`: a factory is a function, which cannot be sent to the server. Register on the PKC instance the server runs.
+
+#### Example
+
+```js
+import mintpass from 'a-challenge-package' // any package whose default export is a challenge factory
+
+const pkc = await PKC({ challenges: { mintpass } }) // registered from the start
+pkc.on('challengeschange', ({ names }) => console.log('changed:', names))
+
+pkc.registerChallenges({ challenges: { mintpass: newerMintpass } }) // changed: ['mintpass']
+pkc.unregisterChallenges({ names: ['mintpass'] }) // changed: ['mintpass']
+console.log(pkc.settings.challenges.question.source) // 'built-in'
+```
+
 ## PKC Events
 The PKC events.
 
@@ -1470,6 +1515,16 @@ The PKC events.
 | Type | Description |
 | -------- | -------- |
 | `{ communities: { name?: string, publicKey: string, address: string, started: boolean }[] }` | The new `pkc.communities` property |
+
+### `challengeschange`, `pagesortschange`
+
+> An entry of `pkc.settings.challenges` (or `pkc.settings.pageSorts`) was added, replaced or removed, see [`pkc.registerChallenges`](#pkcregisterchallengeschallenges). On an RPC client: the registries of its server changed, and `Client.settings` already lists them as they are now.
+
+#### Emits
+
+| Type | Description |
+| -------- | -------- |
+| `{ names: string[] }` | The names whose entry changed |
 
 ## Community API
 The community API for getting community updates, or creating, editing, running a community as an owner.
@@ -1548,7 +1603,7 @@ One entry of `settings.pages.posts` / `settings.pages.replies`, mirroring `Commu
 
 | Name | Type | Description |
 | ---- | ---- | ----------- |
-| name | `string` or `undefined` | (only if path is undefined) The key in `PKC.pageSorts`: a built-in (`hot`, `new`, `old`, `best`, `top`, `topHour`, `topDay`, `topWeek`, `topMonth`, `topYear`, `topAll`, `active`, `controversial`, `newFlat`, `oldFlat`) or a registered package |
+| name | `string` or `undefined` | (only if path is undefined) The key in `pkc.settings.pageSorts`: a built-in (`hot`, `new`, `old`, `best`, `top`, `topHour`, `topDay`, `topWeek`, `topMonth`, `topYear`, `topAll`, `active`, `controversial`, `newFlat`, `oldFlat`) or a registered package |
 | path | `string` or `undefined` | (only if name is undefined) The path to the page sort js file |
 | sortName | `string` or `undefined` | The key this entry publishes under (`posts.pages` / `posts.pageCids` / `community.pageSorts`, or `replies.*`), replacing the file's own `sortName`. Lets one file be listed more than once per scope, e.g. `{ name: "top", sortName: "topFortnight", options: { maxAge: "2w" } }`. Two entries of a scope resolving to the same key are rejected. Any non-empty string except `__proto__`, `constructor`, `prototype` and the other keys a plain object inherits (`toString`, `valueOf`, ...) |
 | options | `{[optionName: string]: string}` or `undefined` | Options passed to the file. `maxAge` (`"7d"`, `"2w"`), `pinnedFirst` (`"true"`/`"false"`) and the `exclude*` moderation flags are reserved options every sort accepts |
@@ -2127,4 +2182,4 @@ Errors during an outage:
 
 | Type | Description |
 | -------- | -------- |
-| `PKCRpcSettings` | The `Client.settings` property |
+| `PKCRpcSettings` | The `Client.settings` property: `{ pkcOptions, challenges, pageSorts }`. Each entry of `challenges` and `pageSorts` describes what the server can run under that name, with `source` (`"built-in"` or `"registered"`), see [`pkc.settings`](#pkcsettings) |

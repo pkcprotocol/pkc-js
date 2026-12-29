@@ -118,9 +118,11 @@ describe("pkc.settings.challenges over RPC", () => {
         serverPKC = await mockRpcServerPKC({
             dataPath: path.join(process.cwd(), ".pkc-rpc-settings-challenges-test")
         });
-        serverPKC.settings.challenges = {
-            "sky-color": customSkyChallenge
-        };
+        serverPKC.registerChallenges({
+            challenges: {
+                "sky-color": customSkyChallenge
+            }
+        });
 
         // Dynamically allocate a port to avoid EADDRINUSE in parallel test runs
         const rpcPort = await getAvailablePort();
@@ -144,8 +146,7 @@ describe("pkc.settings.challenges over RPC", () => {
                 dataPath: path.join(process.cwd(), ".pkc-rpc-settings-challenges-test"),
                 ...newOptions
             });
-            // Preserve the custom challenges on re-created pkc
-            newPKC.settings.challenges = serverPKC.settings.challenges;
+            // the server passes what was registered on the pkc it replaces in the options (issue #775)
             return newPKC;
         };
         mockRpcServerForTests(rpcServer);
@@ -217,10 +218,11 @@ describe("pkc.settings.challenges over RPC", () => {
 
     it(`user-defined challenge shadows built-in challenge with same name in RPC serialization`, async () => {
         // Add an override for "question" on the server side
-        serverPKC.settings.challenges = {
-            ...serverPKC.settings.challenges,
-            question: overriddenQuestionChallenge
-        };
+        serverPKC.registerChallenges({
+            challenges: {
+                question: overriddenQuestionChallenge
+            }
+        });
 
         // Re-serialize by creating a new client that receives fresh settings
         const clientPKC = await PKC({
@@ -273,10 +275,11 @@ describe("pkc.settings.challenges over RPC", () => {
 
     it(`modifying server pkc.settings.challenges at runtime is reflected to new RPC clients`, async () => {
         // Add a brand new challenge at runtime on the server
-        serverPKC.settings.challenges = {
-            ...serverPKC.settings.challenges,
-            "runtime-added": customSkyChallenge
-        };
+        serverPKC.registerChallenges({
+            challenges: {
+                "runtime-added": customSkyChallenge
+            }
+        });
 
         // Connect a new client — it should see the new challenge
         const clientPKC = await PKC({
@@ -314,7 +317,7 @@ describe("pkc.settings.challenges over RPC", () => {
 
         it(`the aggregated edit failure arrives intact on an RpcLocalCommunity`, async () => {
             // drop the "question" override an earlier test installed, so the built-in optionInputs apply
-            serverPKC.settings.challenges = { "sky-color": customSkyChallenge };
+            serverPKC.unregisterChallenges({ names: ["question"] });
             const clientPKC = await connectClient();
             const community = (await clientPKC.createCommunity({})) as RpcLocalCommunity;
 
@@ -362,7 +365,7 @@ describe("pkc.settings.challenges over RPC", () => {
                     if (community.features?.pseudonymityMode) throw Error("cannot work with features.pseudonymityMode");
                 }
             });
-            serverPKC.settings.challenges = { "sky-color": customSkyChallenge, "no-pseudonymity": noPseudonymityChallenge };
+            serverPKC.registerChallenges({ challenges: { "sky-color": customSkyChallenge, "no-pseudonymity": noPseudonymityChallenge } });
             const clientPKC = await connectClient();
             const community = (await clientPKC.createCommunity({
                 settings: { challenges: [{ name: "no-pseudonymity" }] }
@@ -387,7 +390,7 @@ describe("pkc.settings.challenges over RPC", () => {
         });
 
         it(`start-time validation errors reach an RPC subscriber and the community still starts`, async () => {
-            serverPKC.settings.challenges = { "sky-color": customSkyChallenge };
+            serverPKC.registerChallenges({ challenges: { "sky-color": customSkyChallenge } });
             // plant an already-broken persisted config server-side, the way a release predating these
             // checks could have left one behind
             const serverCommunity = (await serverPKC.createCommunity({})) as LocalCommunity;
@@ -431,9 +434,11 @@ describe("pkc.settings.challenges over RPC", () => {
 
     it(`RPC client can create a community with custom challenge and publish to it`, async () => {
         // Reset server challenges to only have sky-color (remove any overrides from prior tests)
-        serverPKC.settings.challenges = {
-            "sky-color": customSkyChallenge
-        };
+        serverPKC.registerChallenges({
+            challenges: {
+                "sky-color": customSkyChallenge
+            }
+        });
 
         const clientPKC = await PKC({
             pkcRpcClientsOptions: [RPC_URL],

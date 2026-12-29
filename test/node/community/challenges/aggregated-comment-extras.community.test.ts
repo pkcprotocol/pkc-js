@@ -52,7 +52,7 @@ describeSkipIfRpc("aggregatedComment extras must round-trip through DB into the 
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "flag-attach": flagAttachChallenge };
+        pkc.registerChallenges({ challenges: { "flag-attach": flagAttachChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({ settings: { challenges: [{ name: "flag-attach" }] } });

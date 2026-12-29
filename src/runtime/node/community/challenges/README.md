@@ -37,8 +37,8 @@ catch (e) {
 #### Types:
 
 ```javascript
-// list of challenges included with pkc-js
-PKC.challenges = {[challengeName: string]: ChallengeFile}
+// the challenges a community of the instance can name: the ones included with pkc-js and the ones registered on it
+pkc.settings.challenges = {[challengeName: string]: {factory: ChallengeFileFactory, source: 'built-in' | 'registered'}}
 
 // new props 
 ChallengeRequestMessage {
@@ -67,7 +67,7 @@ CommunityChallenge { // copy values from private community.settings and publish 
 }
 CommunityChallengeSettings { // the private settings of the challenge (community.settings.challenges)
   path?: string // (only if name is undefined) the path to the challenge js file, used to get the props ChallengeFile {optionInputs, type, getChallenge}
-  name?: string // (only if path is undefined) the challengeName from PKC.challenges to identify it
+  name?: string // (only if path is undefined) the challengeName from pkc.settings.challenges to identify it
   options?: [optionPropertyName: string]: string // the options to be used to the getChallenge function, all values must be strings for UI ease of use
   exclude?: Exclude[] // singular because it only has to match 1 exclude, the client must know the exclude setting to configure what challengeCommentCids to send
   description?: string // describe in the frontend what kind of challenge the user will receive when publishing

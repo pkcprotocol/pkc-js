@@ -50,7 +50,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate.reason on a regular comment"
     beforeAll(async () => {
         pkc = await mockPKC();
         remotePKC = await mockGatewayPKC();
-        pkc.settings = { challenges: { "reason-challenge": createReasonChallengeFactory() } };
+        pkc.registerChallenges({ challenges: { "reason-challenge": createReasonChallengeFactory() } });
 
         community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
         community.setMaxListeners(100);

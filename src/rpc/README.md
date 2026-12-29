@@ -582,7 +582,7 @@ Subscribe to the pkc rpc settings to receive notifications when they change
 
 #### Notification Format:
 
-The notification format is the same as seen in the pkc-js [PKC Events](https://github.com/pkcprotocol/pkc-js#pkc-events). `challenges` and `pageSorts` list the challenges and page sorts the server can run (built-in and registered), with their functions left out.
+The notification format is the same as seen in the pkc-js [PKC Events](https://github.com/pkcprotocol/pkc-js#pkc-events). `challenges` and `pageSorts` list the challenges and page sorts the server can run (built-in and registered), with their functions left out. Each entry has a `source`: `"built-in"` when the server's pkc-js ships it, `"registered"` when it was registered on the server, where it takes the place of a built-in of the same name.
 
 `settingschange` event:
 
@@ -594,13 +594,27 @@ The notification format is the same as seen in the pkc-js [PKC Events](https://g
     "result": {
       "pkcOptions": {...},
       "challenges": {
-        "challenge-name": {...}
+        "challenge-name": {"source": "built-in", ...}
       },
       "pageSorts": {
-        "sort-name": {...}
+        "sort-name": {"source": "registered", ...}
       }
     },
     "event": "settingschange",
+    "subscription": 23784
+  }
+}
+```
+
+`challengeschange` and `pagesortschange` events: a challenge or a page sort was registered on, replaced on or removed from the server while it runs (`pkc.registerChallenges`, `pkc.unregisterChallenges`, `pkc.registerPageSorts`, `pkc.unregisterPageSorts` on the server's PKC instance). `names` are the keys of `challenges` (or `pageSorts`) whose entry changed. The server sends a `settingschange` with the registries as they are now before the event, so a client that only needs the current registries can ignore both.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "settingsNotification",
+  "params": {
+    "result": { "names": ["challenge-name"] },
+    "event": "challengeschange",
     "subscription": 23784
   }
 }

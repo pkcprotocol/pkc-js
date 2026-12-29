@@ -88,11 +88,10 @@ describe("pkc.settings.challenges", async () => {
     let remotePKC: PKCType;
 
     beforeAll(async () => {
-        pkc = await mockPKC();
-        // Register custom challenges on the pkc instance
-        pkc.settings.challenges = {
-            "sky-color": customSkyChallenge
-        };
+        // Register a custom challenge on the pkc instance, through its options. Under RPC the instance is a client
+        // of the test server, whose own registry is what its communities use; the tests that need the challenge
+        // are skipped there
+        pkc = await mockPKC({ challenges: { "sky-color": customSkyChallenge } });
         remotePKC = await mockPKCNoDataPathWithOnlyKuboClient();
     });
 
@@ -104,18 +103,19 @@ describe("pkc.settings.challenges", async () => {
     it(`pkc.settings.challenges is initialized from constructor options`, async () => {
         expect(pkc.settings).to.be.an("object");
         expect(pkc.settings.challenges).to.be.an("object");
-        expect(pkc.settings.challenges!["sky-color"]).to.equal(customSkyChallenge);
+        expect(pkc.settings.challenges["sky-color"]).to.deep.equal({ factory: customSkyChallenge, source: "registered" });
     });
 
-    it(`pkc.settings.challenges can be modified at runtime`, async () => {
+    // Skipped under RPC: an RPC client cannot change registries, which live on its server (registries.pkc.test.ts)
+    itSkipIfRpc(`pkc.settings.challenges can be modified at runtime, through registerChallenges`, async () => {
         const newPKC = await mockPKC();
-        expect(newPKC.settings.challenges).to.be.undefined;
+        expect(newPKC.settings.challenges).to.not.have.property("sky-color");
 
-        newPKC.settings.challenges = { "sky-color": customSkyChallenge };
-        expect(newPKC.settings.challenges["sky-color"]).to.equal(customSkyChallenge);
+        newPKC.registerChallenges({ challenges: { "sky-color": customSkyChallenge } });
+        expect(newPKC.settings.challenges["sky-color"].factory).to.equal(customSkyChallenge);
 
-        newPKC.settings.challenges["another-challenge"] = overriddenQuestionChallenge;
-        expect(newPKC.settings.challenges["another-challenge"]).to.equal(overriddenQuestionChallenge);
+        newPKC.registerChallenges({ challenges: { "another-challenge": overriddenQuestionChallenge } });
+        expect(newPKC.settings.challenges["another-challenge"].factory).to.equal(overriddenQuestionChallenge);
         await newPKC.destroy();
     });
 
@@ -182,9 +182,7 @@ describe("pkc.settings.challenges", async () => {
 
     itSkipIfRpc(`user-defined challenge shadows a built-in challenge with the same name`, async () => {
         const pkcWithOverride = await mockPKC();
-        pkcWithOverride.settings.challenges = {
-            question: overriddenQuestionChallenge
-        };
+        pkcWithOverride.registerChallenges({ challenges: { question: overriddenQuestionChallenge } });
 
         const community = (await pkcWithOverride.createCommunity({})) as LocalCommunity;
         // Use the "question" name — should resolve to the overridden version

@@ -9,9 +9,10 @@ import { createCommunityWithDefaultDb, regenerateAllCommentUpdates, seedComments
 import type { ChallengeFileFactoryInput, PageSortFileFactoryInput } from "../../../../dist/node/community/types.js";
 
 // Issues #410 and #411: a consumer (bitsocial-cli's `page-sort install` / `challenge install`) replaces a factory in the
-// registry of a running node. The community must pick the new one up on its next cycle: re-resolve the sorts,
-// regenerate every CommentUpdate the way a settings.pages edit does, and republish the record with fresh
-// community.pageSorts / community.challenges. An unchanged registry must change nothing.
+// registry of a running node (pkc.registerPageSorts / pkc.registerChallenges, issue #775). The community's registry
+// sync must pick the new one up: re-resolve the sorts, regenerate every CommentUpdate the way a settings.pages edit
+// does, and republish the record with fresh community.pageSorts / community.challenges. An unchanged registry must
+// change nothing. What makes a started community run the sync is tested in test/node/pkc/registries.pkc.test.ts.
 
 const SORT_NAME = "registrySyncSort";
 const CHALLENGE_NAME = "registrySyncChallenge";
@@ -30,15 +31,12 @@ const makeChallenge = (version: string): ChallengeFileFactoryInput =>
         getChallenge: async () => ({ success: true })
     })) as unknown as ChallengeFileFactoryInput;
 
-// The registry is mutated in place, the way a consumer hot-swaps a package; a mocked pkc never reaches the RPC path.
+// The registry is changed on the instance, the way a consumer hot-swaps a package; a mocked pkc never reaches the RPC path.
 describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
     let context: CommunityContext;
-    let registry: Record<string, PageSortFileFactoryInput>;
 
     beforeEach(async () => {
-        registry = { [SORT_NAME]: makePageSort("v1") };
-        context = await createCommunityWithDefaultDb({ pageSorts: registry });
-        registry = context.pkc.settings.pageSorts!;
+        context = await createCommunityWithDefaultDb({ pageSorts: { [SORT_NAME]: makePageSort("v1") } });
         await context.community.edit({
             settings: { ...context.community.settings, pages: { posts: [{ name: SORT_NAME, preloaded: true }] } }
         });
@@ -64,7 +62,7 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
 
     it("re-resolves, regenerates every CommentUpdate and republishes when the factory is replaced", async () => {
         const forceUpdate = vi.spyOn(context.community._dbHandler, "forceUpdateOnAllComments");
-        registry[SORT_NAME] = makePageSort("v2");
+        context.pkc.registerPageSorts({ pageSorts: { [SORT_NAME]: makePageSort("v2") } });
         await syncPageSortsWithRegistry(context.community);
         expect(context.community._pageSorts!.posts[0].file.description).to.equal("registry sync sort v2");
         expect(context.community.pageSorts?.posts?.registrySync?.description).to.equal("registry sync sort v2");
@@ -75,7 +73,7 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
     it("reports a removed factory once and keeps publishing without it", async () => {
         const errors: unknown[] = [];
         context.community.on("error", (e) => errors.push(e));
-        delete registry[SORT_NAME];
+        context.pkc.unregisterPageSorts({ names: [SORT_NAME] });
         await syncPageSortsWithRegistry(context.community);
         expect(context.community._pageSorts!.posts).to.have.length(0);
         expect(errors).to.have.length(1);
@@ -91,7 +89,7 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
         // A restart: the in-memory snapshot is gone, only the fingerprint persisted in the db survives
         context.community._pageSorts = undefined;
         context.community._pageSortFactories = undefined;
-        registry[SORT_NAME] = makePageSort("v2");
+        context.pkc.registerPageSorts({ pageSorts: { [SORT_NAME]: makePageSort("v2") } });
         const forceUpdate = vi.spyOn(context.community._dbHandler, "forceUpdateOnAllComments");
         await syncPageSortsWithRegistry(context.community);
         expect(forceUpdate).toHaveBeenCalledTimes(1);
@@ -102,7 +100,7 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
     it("does not regenerate on a restart with the same factory code", async () => {
         context.community._pageSorts = undefined;
         context.community._pageSortFactories = undefined;
-        registry[SORT_NAME] = makePageSort("v1"); // a new function object (re-imported), same source
+        context.pkc.registerPageSorts({ pageSorts: { [SORT_NAME]: makePageSort("v1") } }); // a new function object (re-imported), same source
         const forceUpdate = vi.spyOn(context.community._dbHandler, "forceUpdateOnAllComments");
         await syncPageSortsWithRegistry(context.community);
         expect(forceUpdate).not.toHaveBeenCalled();
@@ -114,10 +112,11 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
     // community keeps the old sort until a restart.
     it("picks up a factory replaced in the registry while the previous one was being resolved", async () => {
         const v1 = makePageSort("v1") as unknown as (args: unknown) => unknown;
-        registry[SORT_NAME] = ((args: unknown) => {
-            registry[SORT_NAME] = makePageSort("v2"); // the reload lands mid-resolve
+        const replacedWhileItRuns = ((args: unknown) => {
+            context.pkc.registerPageSorts({ pageSorts: { [SORT_NAME]: makePageSort("v2") } }); // the reload lands mid-resolve
             return v1(args);
         }) as unknown as PageSortFileFactoryInput;
+        context.pkc.registerPageSorts({ pageSorts: { [SORT_NAME]: replacedWhileItRuns } });
         await syncPageSortsWithRegistry(context.community);
         expect(context.community._pageSorts!.posts[0].file.description).to.equal("registry sync sort v1");
 
@@ -128,11 +127,9 @@ describeSkipIfRpc("registry sync: page sorts (issue #411)", () => {
 
 describeSkipIfRpc("registry sync: community.challenges (issue #410)", () => {
     let context: CommunityContext;
-    let registry: Record<string, ChallengeFileFactoryInput>;
 
     beforeEach(async () => {
         context = await createCommunityWithDefaultDb({ challenges: { [CHALLENGE_NAME]: makeChallenge("v1") } });
-        registry = context.pkc.settings.challenges!;
         await context.community.edit({ settings: { ...context.community.settings, challenges: [{ name: CHALLENGE_NAME }] } });
         await context.community._dbHandler.initDbIfNeeded();
         context.community._communityUpdateTrigger = false;
@@ -149,14 +146,14 @@ describeSkipIfRpc("registry sync: community.challenges (issue #410)", () => {
     });
 
     it("recomputes community.challenges and republishes when the factory is replaced", async () => {
-        registry[CHALLENGE_NAME] = makeChallenge("v2");
+        context.pkc.registerChallenges({ challenges: { [CHALLENGE_NAME]: makeChallenge("v2") } });
         await syncChallengesWithRegistry(context.community);
         expect(context.community.challenges?.[0]?.description).to.equal("registry sync challenge v2");
         expect(context.community._communityUpdateTrigger).to.equal(true);
     });
 
     it("keeps the previous record when the factory is gone", async () => {
-        delete registry[CHALLENGE_NAME];
+        context.pkc.unregisterChallenges({ names: [CHALLENGE_NAME] });
         await syncChallengesWithRegistry(context.community);
         expect(context.community.challenges?.[0]?.description).to.equal("registry sync challenge v1");
         expect(context.community._communityUpdateTrigger).to.equal(false);

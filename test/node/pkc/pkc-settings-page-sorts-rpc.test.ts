@@ -58,7 +58,7 @@ describe("pkc.settings.pageSorts over RPC", () => {
 
     beforeAll(async () => {
         serverPKC = await mockRpcServerPKC({ dataPath: path.join(process.cwd(), ".pkc-rpc-settings-page-sorts-test") });
-        serverPKC.settings.pageSorts = { "custom-newest": customNewestFirst, "most-replies": mostReplies };
+        serverPKC.registerPageSorts({ pageSorts: { "custom-newest": customNewestFirst, "most-replies": mostReplies } });
 
         const rpcPort = await getAvailablePort();
         RPC_URL = `ws://localhost:${rpcPort}`;
@@ -77,7 +77,6 @@ describe("pkc.settings.pageSorts over RPC", () => {
                 dataPath: path.join(process.cwd(), ".pkc-rpc-settings-page-sorts-test"),
                 ...newOptions
             });
-            newPKC.settings.pageSorts = serverPKC.settings.pageSorts;
             return newPKC;
         };
         mockRpcServerForTests(rpcServer);
@@ -114,10 +113,10 @@ describe("pkc.settings.pageSorts over RPC", () => {
         await clientPKC.destroy();
     });
 
-    // A host that installs a sort package into the running server's registry (bitsocial-cli's `page-sort install`,
-    // issue #411) calls notifySettingsChange so connected clients see it without reconnecting. It must not run the
-    // other settings-change handlers, which restart every started community on the new pkc.
-    it("notifySettingsChange pushes a newly registered page sort to a connected client and nothing else", async () => {
+    // A host that installs a sort package into the running server (bitsocial-cli's `page-sort install`, issue #411)
+    // registers it on the server's pkc (issue #775). Connected clients see it without reconnecting, and are told which
+    // name changed. It must not run the other settings-change handlers, which restart every started community.
+    it("a page sort registered on the server reaches a connected client with pagesortschange, and nothing is restarted", async () => {
         const { clientPKC } = await connectClient();
         const rpcClient = clientPKC.clients.pkcRpcClients[RPC_URL];
         const server = rpcServer as unknown as {
@@ -125,25 +124,63 @@ describe("pkc.settings.pageSorts over RPC", () => {
         };
         let restartHandlerCalls = 0;
         server._onSettingsChange["fake-connection"] = { 1: async () => void restartHandlerCalls++ };
-        const registry = serverPKC.settings.pageSorts!;
-        registry["late-sort"] = (() => ({
-            sortName: "late-sort",
-            description: "Registered after the client connected",
-            score: ({ comment }: { comment: { timestamp: number } }) => comment.timestamp
-        })) as unknown as PageSortFileFactory;
+        const eventsOfClient: { names: string[] }[] = [];
+        const settingsWhenTheEventArrived: (string | undefined)[] = [];
+        clientPKC.on("pagesortschange", (event) => {
+            eventsOfClient.push(event);
+            settingsWhenTheEventArrived.push(rpcClient.settings?.pageSorts?.["late-sort"]?.description);
+        });
         try {
             expect(rpcClient.settings?.pageSorts?.["late-sort"]).to.be.undefined;
-            await rpcServer.notifySettingsChange();
-            await resolveWhenConditionIsTrue({
-                toUpdate: rpcClient,
-                predicate: async () => Boolean(rpcClient.settings?.pageSorts?.["late-sort"]),
-                eventName: "settingschange"
+            expect(rpcClient.settings?.pageSorts?.["custom-newest"]?.source).to.equal("registered");
+            expect(rpcClient.settings?.pageSorts?.["hot"]?.source).to.equal("built-in");
+            serverPKC.registerPageSorts({
+                pageSorts: {
+                    "late-sort": (() => ({
+                        sortName: "late-sort",
+                        description: "Registered after the client connected",
+                        score: ({ comment }: { comment: { timestamp: number } }) => comment.timestamp
+                    })) as unknown as PageSortFileFactory
+                }
             });
-            expect(rpcClient.settings!.pageSorts!["late-sort"].description).to.equal("Registered after the client connected");
+            await resolveWhenConditionIsTrue({
+                toUpdate: clientPKC,
+                predicate: async () => eventsOfClient.length > 0,
+                eventName: "pagesortschange"
+            });
+            expect(eventsOfClient).to.deep.equal([{ names: ["late-sort"] }]);
+            expect(settingsWhenTheEventArrived, "settingschange comes before the event").to.deep.equal([
+                "Registered after the client connected"
+            ]);
+            expect(rpcClient.settings!.pageSorts!["late-sort"].source).to.equal("registered");
             expect(restartHandlerCalls).to.equal(0);
+
+            serverPKC.unregisterPageSorts({ names: ["late-sort"] });
+            await resolveWhenConditionIsTrue({
+                toUpdate: clientPKC,
+                predicate: async () => eventsOfClient.length > 1,
+                eventName: "pagesortschange"
+            });
+            expect(eventsOfClient[1]).to.deep.equal({ names: ["late-sort"] });
+            expect(rpcClient.settings?.pageSorts?.["late-sort"]).to.be.undefined;
         } finally {
-            delete registry["late-sort"];
+            serverPKC.unregisterPageSorts({ names: ["late-sort"] });
             delete server._onSettingsChange["fake-connection"];
+            await clientPKC.destroy();
+        }
+    });
+
+    it("the four register functions throw on a client: a factory cannot be sent to the server", async () => {
+        const { clientPKC } = await connectClient();
+        try {
+            let thrown: PKCError | undefined;
+            try {
+                clientPKC.registerPageSorts({ pageSorts: { any: customNewestFirst } });
+            } catch (e) {
+                thrown = e as PKCError;
+            }
+            expect(thrown?.code).to.equal("ERR_CAN_NOT_CHANGE_REGISTRIES_OF_RPC_CLIENT");
+        } finally {
             await clientPKC.destroy();
         }
     });
@@ -329,6 +366,66 @@ describe("pkc.settings.pageSorts over RPC", () => {
             expect(community.settings?.pages).to.be.undefined; // nothing persisted
         } finally {
             await community.delete();
+            await clientPKC.destroy();
+        }
+    });
+
+    // Last in this file: setSettings replaces the server's pkc, and the tests above register on the first one.
+    // A factory is a function no client can send, so the server hands the instance that replaces its pkc what was
+    // registered on the old one, also what was registered after it was created (issue #775).
+    it("setSettings keeps what was registered on the server, and the server follows the registries of its new pkc", async () => {
+        const { clientPKC } = await connectClient();
+        const rpcClient = clientPKC.clients.pkcRpcClients[RPC_URL];
+        const makeSort = (description: string) =>
+            (() => ({
+                sortName: "carried-sort",
+                description,
+                score: ({ comment }: { comment: { timestamp: number } }) => comment.timestamp
+            })) as unknown as PageSortFileFactory;
+        try {
+            serverPKC.registerPageSorts({ pageSorts: { "carried-sort": makeSort("registered while running") } });
+            await resolveWhenConditionIsTrue({
+                toUpdate: rpcClient,
+                predicate: async () => Boolean(rpcClient.settings?.pageSorts?.["carried-sort"]),
+                eventName: "settingschange"
+            });
+
+            const currentOptions = rpcClient.settings!.pkcOptions;
+            const userAgent = "test-agent-" + Date.now(); // a different option, or the server takes the call for a no-op
+            await rpcClient.setSettings({
+                pkcOptions: {
+                    resolveAuthorNames: currentOptions.resolveAuthorNames,
+                    validatePages: currentOptions.validatePages,
+                    publishInterval: currentOptions.publishInterval,
+                    updateInterval: currentOptions.updateInterval,
+                    noData: currentOptions.noData,
+                    httpRoutersOptions: currentOptions.httpRoutersOptions,
+                    userAgent
+                }
+            });
+            await resolveWhenConditionIsTrue({
+                toUpdate: rpcClient,
+                predicate: async () => rpcClient.settings?.pkcOptions?.userAgent === userAgent,
+                eventName: "settingschange"
+            });
+            const newServerPKC = (rpcServer as unknown as { pkc: PKCType }).pkc;
+            expect(newServerPKC, "the server runs on a new instance").to.not.equal(serverPKC);
+            expect(newServerPKC.settings.pageSorts["carried-sort"]?.source).to.equal("registered");
+            expect(newServerPKC.settings.pageSorts["custom-newest"]?.source).to.equal("registered");
+            expect(rpcClient.settings!.pageSorts!["carried-sort"].description).to.equal("registered while running");
+
+            const events: { names: string[] }[] = [];
+            clientPKC.on("pagesortschange", (event) => events.push(event));
+            serverPKC.registerPageSorts({ pageSorts: { "carried-sort": makeSort("on the instance that was replaced") } });
+            newServerPKC.registerPageSorts({ pageSorts: { "carried-sort": makeSort("on the new instance") } });
+            await resolveWhenConditionIsTrue({
+                toUpdate: clientPKC,
+                predicate: async () => events.length > 0,
+                eventName: "pagesortschange"
+            });
+            expect(events, "the instance that was replaced is not followed any more").to.deep.equal([{ names: ["carried-sort"] }]);
+            expect(rpcClient.settings!.pageSorts!["carried-sort"].description).to.equal("on the new instance");
+        } finally {
             await clientPKC.destroy();
         }
     });
