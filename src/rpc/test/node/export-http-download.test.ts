@@ -16,12 +16,14 @@ import net from "node:net";
 import http from "node:http";
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
 import PKCWsServerModule from "../../../../dist/node/rpc/src/index.js";
 import { mockPKC, createSubWithNoChallenge } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../../test/helpers/conditional-tests.js";
+import { uniqueTmpDataPath } from "../../../../test/helpers/rpc-server-harness.js";
 
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity as LocalCommunityType } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -142,10 +144,12 @@ describeSkipIfRpc("RPC server HTTP export download endpoint", () => {
         let exportId: string;
         let filePath: string;
         let expectedSha256: string;
+        // Under the project's .tmp, never the system temp directory, which is RAM-backed on Linux
+        const dataPath = uniqueTmpDataPath("pkc-export-http-download-auth");
 
         beforeAll(async () => {
             port = await getAvailablePort();
-            server = await createPKCWsServer({ port, authKey, requireAuthKey: true, pkcOptions: basePkcOptions(temporaryDirectory()) });
+            server = await createPKCWsServer({ port, authKey, requireAuthKey: true, pkcOptions: basePkcOptions(dataPath) });
             community = (await createSubWithNoChallenge({}, server.pkc)) as LocalCommunityType;
             await community.start();
             ({ exportId } = await community.export());
@@ -158,6 +162,7 @@ describeSkipIfRpc("RPC server HTTP export download endpoint", () => {
             try {
                 await server?.destroy();
             } catch {}
+            await rm(dataPath, { recursive: true, force: true });
         });
 
         it("keeps the record and the file, and the export is still downloadable with the key", async () => {
