@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.201](https://github.com/pkcprotocol/pkc-js/compare/v0.0.200...v0.0.201) (2026-12-29)
+
+### Bug Fixes
+
+* **community:** count active users and look up authors without one SQL variable per author ([#774](https://github.com/pkcprotocol/pkc-js/issues/774)) ([b798f8f](https://github.com/pkcprotocol/pkc-js/commit/b798f8f869e84cec318d507d7f296c040920c2e0)), closes [#516](https://github.com/pkcprotocol/pkc-js/issues/516), references [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767)
+
 ## [0.0.200](https://github.com/pkcprotocol/pkc-js/compare/v0.0.199...v0.0.200) (2026-12-29)
 
 ### Bug Fixes
