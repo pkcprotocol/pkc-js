@@ -122,7 +122,7 @@
         "localforage": "1.10.0",
         "lodash.merge": "4.6.2",
         "multiformats": "14.0.7",
-        "node-forge": "1.4.4",
+        "node-forge": "1.6.0",
         "open-graph-scraper": "6.11.0",
         "p-limit": "7.3.0",
         "p-retry": "8.0.0",
