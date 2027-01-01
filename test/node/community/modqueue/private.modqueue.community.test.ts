@@ -466,6 +466,33 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         expect(community.queries!.modQueue!.stateId).to.equal(stateIdBefore); // editing challenges is not a change of the queue
     });
 
+    it("a ban of a queued comment's author changes the stateId, and the page shows it", async () => {
+        const before = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
+        const pageBefore = await before.query.result!.getPage({ cid: before.query.result!.pageCids.pendingApproval });
+        expect(pageBefore.comments[0].author.community?.banExpiresAt).to.be.undefined;
+
+        // The queue holds the same comment before and after: what changed is what the page says about its author
+        const banExpiresAt = Math.round(Date.now() / 1000) + 3600;
+        const moderation = await remotePKC.createCommentModeration({
+            communityAddress: community.address,
+            commentCid: pendingCommentCid,
+            commentModeration: { author: { banExpiresAt } },
+            signer: adminSigner
+        });
+        await publishWithExpectedResult({ publication: moderation, expectedChallengeSuccess: true });
+
+        const after = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
+        const pageAfter = await after.query.result!.getPage({ cid: after.query.result!.pageCids.pendingApproval });
+        expect(pageAfter.comments.map((comment) => comment.cid)).to.deep.equal([pendingCommentCid]);
+        expect(pageAfter.comments[0].author.community?.banExpiresAt).to.equal(banExpiresAt);
+        expect(after.query.raw.queryResult!.stateId).to.not.equal(before.query.raw.queryResult!.stateId);
+        // and the record names the new state, which is how a moderator learns to ask again
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community.queries?.modQueue?.stateId === after.query.raw.queryResult!.stateId
+        });
+    });
+
     it("a mod's approval empties the queue and changes the stateId", async () => {
         const stateIdBefore = community.queries!.modQueue!.stateId;
         const moderation = await remotePKC.createCommentModeration({

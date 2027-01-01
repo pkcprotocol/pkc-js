@@ -95,7 +95,7 @@ A moderator's client watches `queries.modQueue.stateId` in the record it already
 - It is random, not a hash: someone whose own comment is pending cannot confirm a guess about what else is queued.
 - It leaks that the queue changed between two record updates, and nothing else.
 - The answer carries the `stateId` of the state it describes, because the queue can move between the record a client read and the answer it gets. The client remembers the answer's value.
-- A state is identified by the set of pending comment cids, `community.roles`, the roles allowed to read and the key that signs comment updates (`community.signer.publicKey`). A change of any of them makes a new state. The key is there because a reader refuses comment updates signed by another key than the one of the record it holds, so pages built under an earlier key must not be kept.
+- A state is identified by the pending comment cids, what the community says about the author of each (`author.community`: karma, a ban, a flair, signed into the comment update next to the comment), `community.roles`, the roles allowed to read and the key that signs comment updates (`community.signer.publicKey`). A change of any of them makes a new state. The author data is there because it is part of the page: a moderator who bans the author of a queued comment changes the page and not the set of comments, and a client asks again only when the `stateId` changes. The key is there because a reader refuses comment updates signed by another key than the one of the record it holds, so pages built under an earlier key must not be kept.
 
 ### Pages and key
 

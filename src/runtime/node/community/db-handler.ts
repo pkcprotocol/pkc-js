@@ -2880,6 +2880,13 @@ export class DbHandler {
         return this._parseCommentsTableRow(lowerDepthRow);
     }
 
+    // The comments waiting for approval, oldest first, with no more than it takes to tell who wrote each
+    queryCidsAndAuthorsOfPendingComments(): Pick<CommentsTableRow, "cid" | "authorSignerAddress">[] {
+        return this._db
+            .prepare(`SELECT cid, authorSignerAddress FROM ${TABLES.COMMENTS} WHERE pendingApproval = 1 ORDER BY rowid ASC`)
+            .all() as Pick<CommentsTableRow, "cid" | "authorSignerAddress">[];
+    }
+
     queryCombinedHashOfPendingComments(): string {
         const rows = this._db.prepare(`SELECT cid FROM ${TABLES.COMMENTS} WHERE pendingApproval = 1 ORDER BY rowid ASC`).all() as {
             cid: string;

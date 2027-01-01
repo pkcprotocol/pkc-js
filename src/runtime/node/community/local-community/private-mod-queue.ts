@@ -45,7 +45,8 @@ type MaterializedPages = {
 
 type QueueState = {
     stateId: string;
-    // What the state was made for: the pending comments and who may read them. A change of either makes a new state
+    // What the state was made for: the pending comments, what the community says about their authors, and who may read
+    // them. A change of any makes a new state
     signature: string;
     pages?: MaterializedPages; // built on the first query that asks for this state
 };
@@ -151,10 +152,26 @@ export class PrivateModQueue {
         return result;
     }
 
+    // What the pages of the queue would hold: each pending comment and what the community says about its author
+    // (karma, a ban, a flair), which is signed into the comment update next to it. A moderator who bans the author of
+    // a queued comment changes the page and not the set of comments, and has to be told to ask again
+    private _pendingCommentsAndTheirAuthors(): [cid: string, authorInCommunity: string][] {
+        const dbHandler = this._community._dbHandler;
+        const authors = new Map<string, string>();
+        return dbHandler.queryCidsAndAuthorsOfPendingComments().map(({ cid, authorSignerAddress }) => {
+            let author = authors.get(authorSignerAddress);
+            if (author === undefined) {
+                author = deterministicStringify(dbHandler.queryCommunityAuthor(authorSignerAddress) ?? {});
+                authors.set(authorSignerAddress, author);
+            }
+            return [cid, author];
+        });
+    }
+
     private _currentState(): QueueState {
         const signature = sha256(
             JSON.stringify([
-                this._community._dbHandler.queryCombinedHashOfPendingComments(),
+                this._pendingCommentsAndTheirAuthors(),
                 deterministicStringify(this._community.roles ?? {}),
                 modQueueQueryRoles(this._community) ?? [],
                 // The key that signs the comment updates in the pages. A reader refuses updates signed by another key
