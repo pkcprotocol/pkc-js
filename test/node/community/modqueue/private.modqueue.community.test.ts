@@ -12,6 +12,7 @@ import {
 } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { messages } from "../../../../dist/node/errors.js";
+import { createAnchorIpnsRecord, createSigner } from "../../../../dist/node/signer/index.js";
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -621,3 +622,57 @@ describeSkipIfRpc.sequential("Private mod queue on a community that has no roles
         );
     });
 });
+
+// LocalCommunity-only: publishAnchorRecord() and community.signer are the owner's node side of a delegated community.
+describeSkipIfRpc.sequential(
+    "Private mod queue on a delegated community, whose record is signed by another key than its address",
+    async () => {
+        let pkc: PKCType;
+        let remotePKC: PKCType;
+        let community: LocalCommunity;
+        let modSigner: SignerType;
+
+        beforeAll(async () => {
+            pkc = await mockPKC();
+            remotePKC = await mockGatewayPKC();
+            const anchorSigner = await createSigner(); // the identity, held by the owner
+            modSigner = await pkc.createSigner();
+            community = (await pkc.createCommunity({ anchor: { publicKey: anchorSigner.address } })) as LocalCommunity;
+            await community.publishAnchorRecord(
+                await createAnchorIpnsRecord({ anchorSigner, minterIpnsName: community.signer.address, sequence: 0 })
+            );
+            await community.edit({
+                settings: { ...community.settings, challenges: [] },
+                roles: { [modSigner.address]: { role: "moderator" } }
+            });
+            await community.start();
+            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
+        });
+
+        afterAll(async () => {
+            await community.delete();
+            await pkc.destroy();
+            await remotePKC.destroy();
+        });
+
+        it("a moderator reads the queue, which the community answers with the key that signs its record", async () => {
+            expect(community.address).to.not.equal(community.signer.address); // the anchor, not the key the node holds
+            expect(community.queries?.modQueue?.stateId).to.be.a("string");
+
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            });
+            // A refused answer ends the query with an "error" and no "challengeverification"
+            const ended = new Promise<{ error?: Error }>((resolve) => {
+                query.once("challengeverification", () => resolve({}));
+                query.once("error", (error) => resolve({ error }));
+            });
+            await query.publish();
+            expect((await ended).error).to.be.undefined;
+            expect(query.publishingState).to.equal("succeeded");
+            expect(query.raw.queryResult).to.deep.equal({ stateId: community.queries!.modQueue!.stateId });
+        });
+    }
+);

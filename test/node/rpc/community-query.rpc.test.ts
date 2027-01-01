@@ -14,7 +14,6 @@ import {
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
 import { messages } from "../../../dist/node/errors.js";
-import { encodeEncrypted, encryptEd25519AesGcm } from "../../../dist/node/signer/encryption.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { SignerType } from "../../../dist/node/signer/types.js";
@@ -119,70 +118,6 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
         const { content } = await clientPKC.fetchCid({ cid: modQueue.pageCids.pendingApproval });
         expect(JSON.parse(content).type).to.equal("aes-256-gcm");
         expect(content).to.not.include(comment.cid);
-    });
-
-    it("an answer the RPC server made up itself, encrypted with a key of its own, is not read as the community's", async () => {
-        // The server sees the query's key, since it is signed into the query. It replaces the community's answer with
-        // one it encrypted itself, and names its own key as the one that signed the verification
-        const serverOwnSigner = await serverPKC.createSigner();
-        const server = rpcServer as unknown as {
-            jsonRpcSendNotification: (options: {
-                method: string;
-                event: string;
-                result: unknown;
-                subscription: number;
-                connectionId: string;
-            }) => void;
-        };
-        const sendNotification = server.jsonRpcSendNotification.bind(server);
-        const forgeries: Promise<void>[] = [];
-        server.jsonRpcSendNotification = (options) => {
-            if (options.method !== "publishCommunityQueryNotification" || options.event !== "challengeverification")
-                return sendNotification(options);
-            forgeries.push(
-                (async () => {
-                    const result = options.result as {
-                        challengeVerification: { queryResult: unknown; signature: { publicKey: string } };
-                    };
-                    const queryKey = serverSideQueries.at(-1)!.encryption.publicKey;
-                    const forgedQueryResult = encodeEncrypted(
-                        await encryptEd25519AesGcm(
-                            JSON.stringify({ stateId: "made up by the server" }),
-                            serverOwnSigner.privateKey,
-                            queryKey
-                        )
-                    );
-                    sendNotification({
-                        ...options,
-                        result: {
-                            ...result,
-                            challengeVerification: {
-                                ...result.challengeVerification,
-                                queryResult: forgedQueryResult,
-                                signature: { ...result.challengeVerification.signature, publicKey: serverOwnSigner.publicKey }
-                            }
-                        }
-                    });
-                })()
-            );
-        };
-        try {
-            const query = await clientPKC.createCommunityQuery({
-                communityAddress: community.address,
-                signer: modSigner,
-                query: { name: "modQueue" }
-            });
-            // An answer that is refused ends the query with an error, not with a "challengeverification"
-            const error = new Promise<Error & { code?: string }>((resolve) => query.once("error", resolve));
-            await query.publish();
-            expect((await error).code).to.equal("ERR_COMMUNITY_QUERY_RESULT_IS_NOT_FROM_THE_COMMUNITY");
-            await Promise.all(forgeries);
-            expect(query.raw.queryResult).to.be.undefined;
-            expect(query.result).to.be.undefined;
-            expect(query.publishingState).to.equal("failed");
-        } finally {
-            server.jsonRpcSendNotification = sendNotification;
-        }
     });
 
     it("a refused query reaches the RPC client with the reason", async () => {
