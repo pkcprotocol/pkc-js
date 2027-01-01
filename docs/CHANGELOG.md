@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.202](https://github.com/pkcprotocol/pkc-js/compare/v0.0.201...v0.0.202) (2027-01-01)
+
+### Bug Fixes
+
+* **resolver:** say how to add a name resolver when none can handle a name ([#782](https://github.com/pkcprotocol/pkc-js/issues/782)) ([1b25988](https://github.com/pkcprotocol/pkc-js/commit/1b25988e4953dbabbf42962f64bb4cca9c0eddae)), references [#781](https://github.com/pkcprotocol/pkc-js/issues/781)
+
 ## [0.0.201](https://github.com/pkcprotocol/pkc-js/compare/v0.0.200...v0.0.201) (2026-12-29)
 
 ### Bug Fixes
