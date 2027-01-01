@@ -11,6 +11,7 @@ import { itSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import { isPinnedByHost } from "../../helpers/community-host.js";
 
 describe("superseded update cids survive the unpin pass (issue #305)", () => {
     let pkc: PKCType;
@@ -46,14 +47,11 @@ describe("superseded update cids survive the unpin pass (issue #305)", () => {
                 });
             }
 
-            const kuboRpcUrl = Object.keys(pkc.clients.kuboRpcClients)[0];
-            const kuboClient = pkc.clients.kuboRpcClients[kuboRpcUrl]._client;
-
             for (const supersededUpdateCid of supersededUpdateCids) {
-                const pins = [];
-                // pin.ls with a path throws "path '<cid>' is not pinned" when the pin is gone
-                for await (const pin of kuboClient.pin.ls({ paths: supersededUpdateCid })) pins.push(pin);
-                expect(pins.length, `superseded update cid ${supersededUpdateCid} should still be pinned`).to.be.greaterThan(0);
+                expect(
+                    await isPinnedByHost({ pkc, cid: supersededUpdateCid }),
+                    `superseded update cid ${supersededUpdateCid} should still be pinned`
+                ).to.be.true;
             }
         } finally {
             await community.stop();

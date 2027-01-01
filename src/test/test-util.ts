@@ -765,6 +765,61 @@ export function mockDefaultOptionsForNodeAndBrowserTests(): Pick<
             httpRoutersOptions: []
         };
 }
+// PKC_TEST_COMMUNITY_HOST=helia: the PKCs mockPKC() makes host their communities on their own libp2p-js (Helia) node
+// instead of the test server's Kubo (issue #708). Node only, not under RPC, and not for a caller that asks for Kubo.
+export function isHeliaHostTestMode(): boolean {
+    return globalThis?.["process"]?.env?.["PKC_TEST_COMMUNITY_HOST"] === "helia" && !isRpcFlagOn() && !isRunningInBrowser();
+}
+
+// One verifying provider router per test process, which stores what hosts announce so readers on other nodes find them.
+// Imported by a computed path: test-util is part of the browser build too, which has no such router (and no Helia hosts).
+let heliaHostTestRouterUrlPromise: Promise<string> | undefined;
+function heliaHostTestRouterUrl(): Promise<string> {
+    heliaHostTestRouterUrlPromise ??= (async () => {
+        const routerModulePath = "../runtime/node/test/mock-http-router.js";
+        const { MockHttpRouter } = (await import(
+            /* @vite-ignore */ routerModulePath
+        )) as typeof import("../runtime/node/test/mock-http-router.js");
+        const router = new MockHttpRouter({ verifySignatures: true });
+        await router.start();
+        router.unref();
+        return router.url;
+    })();
+    return heliaHostTestRouterUrlPromise;
+}
+
+async function heliaHostTestOptions(pkcOptions: InputPKCOptions | undefined): Promise<InputPKCOptions> {
+    // A PKC made with dataPath: undefined is a reader (a "remote" PKC): its own node, which listens on nothing
+    const isReader = pkcOptions !== undefined && "dataPath" in pkcOptions && pkcOptions.dataPath === undefined;
+    return {
+        kuboRpcClientsOptions: [],
+        pubsubKuboRpcClientsOptions: [],
+        // The process's verifying router, which hosts announce to and readers find them in, then the caller's or the
+        // test server's mock router, which knows the test server's Kubo nodes
+        // PKC_TEST_NO_TEST_SERVER_ROUTER=1 leaves the test server's router out, for benchmarks run without the test
+        // server: a router that is down makes findProviders fail for every router (it-merge rejects on one error)
+        httpRoutersOptions: [
+            await heliaHostTestRouterUrl(),
+            ...(pkcOptions?.httpRoutersOptions?.length
+                ? pkcOptions.httpRoutersOptions
+                : globalThis?.["process"]?.env?.["PKC_TEST_NO_TEST_SERVER_ROUTER"] === "1"
+                  ? []
+                  : ["http://localhost:20001"])
+        ],
+        libp2pJsClientsOptions: [
+            {
+                // A host per dataPath (two PKCs on two dataPaths are two hosts), a node per reader. And a host per process: test
+                // files run in several at once on one default dataPath, where they would share a database and a peer id
+                key: isReader ? `helia-reader-test:${uuidv4()}` : `helia-host-test:${process.pid}:${pkcOptions?.dataPath ?? "default"}`,
+                libp2pOptions: {
+                    connectionGater: { denyDialMultiaddr: async () => false },
+                    addresses: { listen: isReader ? [] : ["/ip4/127.0.0.1/tcp/0"] }
+                }
+            }
+        ]
+    };
+}
+
 export async function mockPKCV2({ pkcOptions, forceMockPubsub, stubStorage, mockResolve, remotePKC }: MockPKCOptions = {}) {
     if (remotePKC) pkcOptions = { dataPath: undefined, ...pkcOptions };
     const pkc = await mockPKC(pkcOptions, forceMockPubsub, stubStorage, mockResolve);
@@ -779,6 +834,14 @@ export async function mockPKC(pkcOptions?: InputPKCOptions, forceMockPubsub = fa
         throw Error("Can't have both libp2p and RPC config. Is this a mistake?");
 
     const mockNameResolvers = mockResolve ? [createMockNameResolver({ includeDefaultRecords: true })] : undefined;
+    const callerChoseAnIpfsClient = Boolean(
+        pkcOptions?.kuboRpcClientsOptions?.length ||
+            pkcOptions?.pubsubKuboRpcClientsOptions?.length ||
+            pkcOptions?.libp2pJsClientsOptions?.length ||
+            pkcOptions?.pkcRpcClientsOptions?.length ||
+            // Gateways, and a Kubo setting given as undefined or []: a reader with gateways and nothing else
+            (pkcOptions?.ipfsGatewayUrls?.length && "kuboRpcClientsOptions" in pkcOptions)
+    );
     const pkc = await PKCIndex({
         ...mockDefaultOptionsForNodeAndBrowserTests(),
         resolveAuthorNames: true,
@@ -786,7 +849,8 @@ export async function mockPKC(pkcOptions?: InputPKCOptions, forceMockPubsub = fa
         validatePages: false,
         updateInterval: 500,
         nameResolvers: mockNameResolvers,
-        ...pkcOptions
+        ...pkcOptions,
+        ...(isHeliaHostTestMode() && !callerChoseAnIpfsClient ? await heliaHostTestOptions(pkcOptions) : {})
     });
 
     if (stubStorage) {
@@ -830,7 +894,9 @@ export async function mockPKCNoDataPathWithOnlyKuboClient(opts?: MockPKCOptions)
     const pkc = await mockPKCV2({
         ...opts,
         pkcOptions: {
-            kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+            // Under PKC_TEST_COMMUNITY_HOST=helia a reader is a libp2p-js node too: the test server's Kubo has no routers
+            // and could never find a community hosted on a Helia node in this process (issue #708)
+            ...(isHeliaHostTestMode() ? {} : { kuboRpcClientsOptions: ["http://localhost:15001/api/v0"] }),
             pkcRpcClientsOptions: undefined,
             dataPath: undefined,
             ...opts?.pkcOptions
@@ -908,6 +974,12 @@ export async function mockGatewayPKC(opts?: MockPKCOptions) {
         remotePKC: true
     });
     return pkc;
+}
+
+// A reader with no IPFS node of the community's host to ask: through the test server's gateway when Kubo hosts. The test
+// server's gateway has no routers and cannot find a community on a Helia host, so there it is a libp2p-js node of its own
+export async function mockReaderOnAnotherNode(opts?: MockPKCOptions) {
+    return isHeliaHostTestMode() ? mockRemotePKC(opts) : mockGatewayPKC(opts);
 }
 
 export async function publishRandomReply({
@@ -1673,8 +1745,13 @@ export async function publishChallengeVerificationMessageWithEncryption(
     await publishOverPubsub(pubsubSigner.address, { ...toSignChallengeVerification, signature });
 }
 
+// For fixtures, which are published through the test server's Kubo whatever hosts the communities under test
+function mockPKCOnTestServerKubo() {
+    return mockPKCNoDataPathWithOnlyKuboClient({ pkcOptions: { kuboRpcClientsOptions: ["http://localhost:15001/api/v0"] } });
+}
+
 export async function addStringToIpfs(content: string): Promise<string> {
-    const pkc = await mockPKCNoDataPathWithOnlyKuboClient();
+    const pkc = await mockPKCOnTestServerKubo();
     const ipfsClient = pkc._clientsManager.getDefaultKuboRpcClient();
     const cid = (
         await retryKuboIpfsAdd({ content, ipfsClient: ipfsClient._client, log: Logger({ namespace: "pkc-js:test-util:addStringToIpfs" }) })
@@ -1691,7 +1768,8 @@ export async function publishOverPubsub(pubsubTopic: string, jsonToPublish: Pubs
 
 export async function mockPKCWithHeliaConfig(opts?: MockPKCOptions) {
     const key = "Helia config default for testing(remote)" + String(opts?.forceMockPubsub ? "" : Math.random());
-    const forceMockPubsub = typeof opts?.forceMockPubsub === "boolean" ? opts.forceMockPubsub : true;
+    // Under PKC_TEST_COMMUNITY_HOST=helia a community is reached over real gossipsub, and found in this process's router
+    const forceMockPubsub = typeof opts?.forceMockPubsub === "boolean" ? opts.forceMockPubsub : !isHeliaHostTestMode();
     const heliaPKC = await mockPKCV2({
         forceMockPubsub,
         ...opts,
@@ -1700,7 +1778,8 @@ export async function mockPKCWithHeliaConfig(opts?: MockPKCOptions) {
             pubsubKuboRpcClientsOptions: [],
             kuboRpcClientsOptions: [],
             pkcRpcClientsOptions: undefined,
-            httpRoutersOptions: ["http://localhost:20001"], // this http router transmits the addresses of kubo node of test-server.js
+            // The router on 20001 transmits the addresses of the Kubo nodes of test-server.js
+            httpRoutersOptions: [...(isHeliaHostTestMode() ? [await heliaHostTestRouterUrl()] : []), "http://localhost:20001"],
             dataPath: undefined,
             ...opts?.pkcOptions
         }
@@ -1753,8 +1832,12 @@ const testConfigCodeToPKCInstanceWithHumanName: Record<PKCTestConfigCode, PKCCon
                 pkcOptions: {
                     ...args?.pkcOptions,
                     pkcRpcClientsOptions: undefined,
-                    kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
-                    pubsubKuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+                    ...(isHeliaHostTestMode()
+                        ? {}
+                        : {
+                              kuboRpcClientsOptions: ["http://localhost:15001/api/v0"],
+                              pubsubKuboRpcClientsOptions: ["http://localhost:15001/api/v0"]
+                          }),
                     ipfsGatewayUrls: undefined
                 }
             }),
@@ -1812,6 +1895,8 @@ export function getAvailablePKCConfigsToTestAgainst(opts?: {
             ? ["remote-kubo-rpc", "remote-libp2pjs", "remote-ipfs-gateway"]
             : ["local-kubo-rpc", "remote-kubo-rpc", "remote-libp2pjs", "remote-ipfs-gateway"];
         if (!isBrowser && isRpcFlagOn()) pkcConfigCodes.push("remote-pkc-rpc");
+        // The test server's gateway has no routers, so it cannot find what a Helia host in this process publishes
+        if (isHeliaHostTestMode()) pkcConfigCodes.splice(pkcConfigCodes.indexOf("remote-ipfs-gateway"), 1);
         const availableConfigs = pick(testConfigCodeToPKCInstanceWithHumanName, pkcConfigCodes);
         if (opts.includeOnlyTheseTests?.length) {
             return Object.values(pick(availableConfigs, opts.includeOnlyTheseTests));
@@ -1852,7 +1937,7 @@ export function getAvailablePKCConfigsToTestAgainst(opts?: {
 }
 
 export async function createNewIpns() {
-    const pkc = await mockPKCNoDataPathWithOnlyKuboClient({});
+    const pkc = await mockPKCOnTestServerKubo();
     const ipfsClient = pkc._clientsManager.getDefaultKuboRpcClient();
     const signer = await pkc.createSigner();
     signer.ipfsKey = new Uint8Array(await getIpfsKeyFromPrivateKey(signer.privateKey));

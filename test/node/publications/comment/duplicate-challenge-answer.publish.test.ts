@@ -18,7 +18,6 @@
 // is still being verified, the ordering that makes the community handler throw.
 
 import { mockPKC, mockGatewayPKC, generateMockPost, resolveWhenConditionIsTrue } from "../../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, beforeAll, beforeEach, afterAll, expect } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -30,6 +29,7 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 const PUBSUB_PROVIDER = "http://localhost:15002/api/v0";
 
@@ -52,7 +52,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
 // Skipped under RPC: registers an in-process challenge factory via pkc.settings.challenges, and the
 // same-process scenario needs the publisher and the community in one PKC instance (an RPC client
 // delegates the whole exchange to the server).
-describeSkipIfRpc("a second publishChallengeAnswers call for the same challenge (#349)", () => {
+// Not on a Helia host: the publisher's Kubo pubsub is an in-process mock, which the host's real gossipsub never hears
+describeOnKuboHostOnly("a second publishChallengeAnswers call for the same challenge (#349)", () => {
     let pkc: PKCType;
     let publisherPKC: PKCType;
     let community: LocalCommunity;

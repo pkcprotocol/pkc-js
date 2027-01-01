@@ -27,6 +27,8 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+import { subscribedTopicsOfHost } from "../../../helpers/community-host.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 // Local-community helpers log through community._log (issue #493); fakes get the process-default root
 const testLog = Logger({ namespace: "pkc-js:test:disable-pubsub-challenge-exchange" });
@@ -36,7 +38,7 @@ const mathChallenge = [{ name: "question", options: { question: "1+1=?", answer:
 // Under RPC the runtime object is an RpcLocalCommunity, but every prop these suites read is
 // transmitted by the server, so the LocalCommunity cast stays accurate for what is asserted.
 async function listSubscribedTopics(community: LocalCommunity) {
-    return community._clientsManager.getDefaultKuboPubsubClient()._client.pubsub.ls();
+    return subscribedTopicsOfHost(community._pkc);
 }
 
 async function waitTillCommunityPublishedRecord(community: LocalCommunity) {
@@ -315,7 +317,8 @@ describe("owner publishing while the exchange is disabled", async () => {
 
 // Needs a PKC constructed with no pubsub provider at all, which the RPC client cannot express: the
 // server owns the providers, and an RPC client delegates every publish to it.
-describeSkipIfRpc("owner publishing in-process with no pubsub provider configured", async () => {
+// Not on a Helia host: it always has a pubsub provider, its own node
+describeOnKuboHostOnly("owner publishing in-process with no pubsub provider configured", async () => {
     let pkc: PKCType;
     let community: LocalCommunity;
 

@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, describe, it, beforeEach } from "vitest";
+import { beforeAll, afterAll, describe, it, beforeEach, vi } from "vitest";
 import {
     createMockNameResolver,
     publishRandomPost,
@@ -33,6 +33,7 @@ import type { Comment } from "../../../dist/node/publications/comment/comment.js
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
 import type { CommunityEditOptions } from "../../../dist/node/community/types.js";
 import type { NameResolver } from "../../../dist/node/types.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 for (const editKey of ["address", "name"] as const) {
     describeSkipIfRpc(`community.edit (edit({ ${editKey} }))`, async () => {
@@ -625,9 +626,9 @@ describeSkipIfRpc(`Concurrency with community.edit`, async () => {
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
 
-        // Access the kubo client to mock name.publish
-        const kuboClient = localCommunity._clientsManager.getDefaultKuboRpcClient();
-        const originalPublish = kuboClient._client.name.publish.bind(kuboClient._client.name);
+        // Either host publishes the record through this one call
+        const backend = getCommunityIpfsBackend(localCommunity);
+        const originalPublish = backend.publishIpnsRecord.bind(backend);
 
         let publishStartedResolve: () => void;
         const publishStartedPromise = new Promise<void>((resolve) => {
@@ -635,17 +636,17 @@ describeSkipIfRpc(`Concurrency with community.edit`, async () => {
         });
         let firstCall = true;
 
-        // Mock name.publish to signal when it starts and add delay.
+        // Wrap it to signal when it starts and add delay.
         // This creates a guaranteed window for edit() to run during the IPNS publish.
-        kuboClient._client.name.publish = (async (cid: any, options: any) => {
-            if (firstCall) {
+        const heldPublish = vi.spyOn(backend, "publishIpnsRecord").mockImplementation(async (args) => {
+            if (args.community === localCommunity && firstCall) {
                 firstCall = false;
                 publishStartedResolve();
                 // Delay so edit() executes during the publish
                 await new Promise((resolve) => setTimeout(resolve, 500));
             }
-            return originalPublish(cid, options);
-        }) as typeof kuboClient._client.name.publish;
+            return originalPublish(args);
+        });
 
         // Edit #1: triggers a new publish cycle
         await community.edit({ title: "trigger publish " + Date.now() });
@@ -667,7 +668,7 @@ describeSkipIfRpc(`Concurrency with community.edit`, async () => {
         expect(community.features?.authorFlairs).to.be.true;
 
         // Restore original and cleanup
-        kuboClient._client.name.publish = originalPublish;
+        heldPublish.mockRestore();
         await community.delete();
     });
 
@@ -778,6 +779,19 @@ describe(`Editing community.roles`, async () => {
     });
 
     it(`Setting sub.roles[author-address] to undefined removes the role`, async () => {
+        // The record the community has published, not one before it: on a Helia host the reader is another node, which the
+        // record reaches a moment after the community's update event
+        const getRemoteCommunityAtLeastAsNew = async (): Promise<RemoteCommunity> => {
+            const publishedAt = community.updatedAt!;
+            return vi.waitFor(
+                async () => {
+                    const remote = (await remotePKC.getCommunity({ address: community.address })) as RemoteCommunity;
+                    expect(remote.updatedAt).to.be.at.least(publishedAt);
+                    return remote;
+                },
+                { timeout: 20_000, interval: 250 }
+            );
+        };
         const signer1 = await pkc.createSigner();
         const signer2 = await pkc.createSigner();
         const authorAddress = signer1.address;
@@ -789,7 +803,7 @@ describe(`Editing community.roles`, async () => {
 
         await new Promise((resolve) => community.once("update", resolve));
 
-        let remoteCommunity = (await remotePKC.getCommunity({ address: community.address })) as RemoteCommunity;
+        let remoteCommunity = await getRemoteCommunityAtLeastAsNew();
         expect(remoteCommunity.roles![authorAddress].role).to.equal("admin");
         expect(remoteCommunity.roles![secondAuthorAddress].role).to.equal("moderator");
 
@@ -799,7 +813,7 @@ describe(`Editing community.roles`, async () => {
 
         await new Promise((resolve) => community.once("update", resolve));
 
-        remoteCommunity = (await remotePKC.getCommunity({ address: community.address })) as RemoteCommunity;
+        remoteCommunity = await getRemoteCommunityAtLeastAsNew();
         expect(remoteCommunity.roles![authorAddress]).to.be.undefined;
         expect(remoteCommunity.roles![secondAuthorAddress].role).to.equal("moderator");
 
@@ -810,7 +824,7 @@ describe(`Editing community.roles`, async () => {
         await new Promise((resolve) => community.once("update", resolve));
         expect(community.roles).to.be.undefined;
 
-        remoteCommunity = (await remotePKC.getCommunity({ address: community.address })) as RemoteCommunity;
+        remoteCommunity = await getRemoteCommunityAtLeastAsNew();
         expect(remoteCommunity.roles).to.be.undefined;
     });
 

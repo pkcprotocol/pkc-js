@@ -5,6 +5,7 @@ import { describeSkipIfRpc } from "../../../../test/helpers/conditional-tests.js
 import { temporaryDirectory } from "tempy";
 import path from "path";
 import Database from "better-sqlite3";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import PKC from "../../../../dist/node/index.js";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
@@ -64,7 +65,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -91,7 +92,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -126,7 +127,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -150,7 +151,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -183,7 +184,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -207,7 +208,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -240,7 +241,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -264,7 +265,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -295,7 +296,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -318,7 +319,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -349,7 +350,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -371,7 +372,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -402,7 +403,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -437,7 +438,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -469,7 +470,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -498,7 +499,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -529,7 +530,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -569,7 +570,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options1: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -595,7 +596,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options2: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },
@@ -633,7 +634,7 @@ describeSkipIfRpc(`RPC Server Auto-Start Communities`, async () => {
             const options: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: basePKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(basePKC),
                     httpRoutersOptions: basePKC.httpRoutersOptions,
                     dataPath
                 },

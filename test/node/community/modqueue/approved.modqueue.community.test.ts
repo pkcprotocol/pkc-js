@@ -15,6 +15,7 @@ import type { LocalCommunity } from "../../../../dist/node/runtime/node/communit
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
 import type { SignerType } from "../../../../dist/node/signer/types.js";
 import type { PageIpfs } from "../../../../dist/node/pages/types.js";
+import { hostedPostUpdateSize, isPinnedByHost } from "../../../helpers/community-host.js";
 
 const depthsToTest = [0, 1, 2, 3, 11, 12, 15];
 const pendingApprovalCommentProps = { challengeRequest: { challengeAnswers: { "0": "pending" } } };
@@ -216,38 +217,13 @@ for (const batch of depthBatches) {
                     itSkipIfRpc(`Approved post shows up in community.postUpdates`, async () => {
                         expect(community.postUpdates).to.exist;
                         const localMfsPath = `/${community.address}/postUpdates/86400/${approvedComment.cid}/update`;
-                        const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
-
-                        const res = await kuboRpc.files.stat(localMfsPath); // this call needs to pass because file should exist
-
-                        expect(res.size).to.be.greaterThan(0);
+                        expect(
+                            await hostedPostUpdateSize({ community: community as LocalCommunity, path: localMfsPath })
+                        ).to.be.greaterThan(0);
                     });
 
                 itSkipIfRpc(`Approved comment is pinned to IPFS node`, async () => {
-                    const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
-
-                    // Retry block.stat to handle transient Kubo RPC connection issues on macOS CI
-                    let res: { size: number } | undefined;
-                    for (let attempt = 1; attempt <= 3; attempt++) {
-                        try {
-                            // @ts-expect-error - kubo-rpc-client types expect CID object but accepts string
-                            res = await kuboRpc.block.stat(approvedComment.cid!);
-                            break;
-                        } catch (error) {
-                            if (attempt === 3) throw error;
-                            await new Promise((r) => setTimeout(r, 1000));
-                        }
-                    }
-
-                    expect(res!.size).to.be.greaterThan(0);
-
-                    const pinnedCids: string[] = [];
-
-                    for await (const { cid } of kuboRpc.pin.ls({ paths: [approvedComment.cid!] })) {
-                        pinnedCids.push(cid.toString());
-                    }
-
-                    expect(pinnedCids).to.include(approvedComment.cid);
+                    expect(await isPinnedByHost({ pkc, cid: approvedComment.cid! })).to.be.true;
                 });
 
                 it(`Sub should reject CommentModeration if a mod publishes approval for a comment that already got approved`, async () => {

@@ -9,6 +9,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
+import { ipfsOptionsForRpcServer } from "../../helpers/community-host.js";
 
 // `community.ipnsHops` records the IPNS delegation chain traversed to RESOLVE a community
 // (ipnsHops[0] = anchor, ipnsHops.at(-1) = terminal). See docs/protocol/delegated-ipns.md.
@@ -94,7 +95,7 @@ describe("community.ipnsHops across community kinds", async () => {
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
             pkcOptions: {
-                kuboRpcClientsOptions: localPKC.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(localPKC),
                 httpRoutersOptions: localPKC.httpRoutersOptions,
                 dataPath
             },

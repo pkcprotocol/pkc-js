@@ -12,9 +12,9 @@ import {
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
 import { _getCommentPendingKeyCountForTesting } from "../../../dist/node/runtime/node/community/challenges/exclude/exclude.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
 // starts failing once the leak is fixed: remove the .fails then.
@@ -34,7 +34,8 @@ const waitFor = async (predicate: () => boolean, timeoutMs: number) => {
 };
 
 // Skipped under RPC: reads the LocalCommunity's private exchange map, which lives in the RPC server process
-describeSkipIfRpc("leak: exclude.community comment cid with no CommentUpdate", () => {
+// Not on a Helia host: the known leak this pins with .fails was not seen there
+describeOnKuboHostOnly("leak: exclude.community comment cid with no CommentUpdate", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let friendly: StaticFixture;

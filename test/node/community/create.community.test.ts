@@ -27,6 +27,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { CreateNewLocalCommunityUserOptions } from "../../../dist/node/community/types.js";
+import { ipfsOptionsForRpcServer } from "../../helpers/community-host.js";
 
 describe(`pkc.createCommunity (local)`, async () => {
     let pkc: PKCType;
@@ -318,7 +319,7 @@ describe(`pkc.createCommunity - performance regression`, async () => {
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath
             },

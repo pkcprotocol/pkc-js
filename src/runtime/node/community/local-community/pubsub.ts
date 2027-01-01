@@ -1,4 +1,4 @@
-import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKeyCid } from "../../../../util.js";
 import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import type { LocalCommunity } from "../local-community.js";
 import { challengeExchangePubsubTopic } from "./comment-updates.js";
@@ -19,10 +19,15 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     // Only a community that actually runs the exchange requires a pubsub provider; a node hosting
     // read-only communities alone may have none configured (issue #229), and then there is nothing
     // subscribed to drop either. An enabled community with no provider still throws, as it must.
-    const pubsubClient = topic
-        ? community._clientsManager.getDefaultKuboPubsubClient()
-        : community._clientsManager.getDefaultKuboPubsubClientIfAny();
-    if (!pubsubClient) return;
+    // A community hosted on the PKC's libp2p-js node uses that node's gossipsub (issue #708)
+    const libp2pJsClient =
+        getCommunityIpfsBackend(community).kind === "helia" ? Object.values(community._pkc.clients.libp2pJsClients)[0] : undefined;
+    const kuboPubsubClient = libp2pJsClient
+        ? undefined
+        : topic
+          ? community._clientsManager.getDefaultKuboPubsubClient()
+          : community._clientsManager.getDefaultKuboPubsubClientIfAny();
+    if (!kuboPubsubClient && !libp2pJsClient) return;
 
     if (subscribedTopic) {
         // The topic changed while started, or settings.disablePubsubChallengeExchange was turned on (issue #229): this
@@ -39,9 +44,15 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     }
     if (!topic) return;
 
+    // A libp2p-js node waits for a peer on a topic before it subscribes, unless it hosts the topic. A topic the community
+    // changed to while running is not announced yet, and nobody can be on it: the cycle that publishes it comes after this.
+    // Kubo announces a topic itself when it joins it
+    if (libp2pJsClient && !libp2pJsClient._host?.hostedTopics.has(pubsubTopicToDhtKeyCid(topic).toString()))
+        await providePubsubTopicRoutingCidsIfNeeded(community, true);
     await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
     await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
-    community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", pubsubClient.url);
+    if (kuboPubsubClient) community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", kuboPubsubClient.url);
+    else if (libp2pJsClient) community._clientsManager.updateLibp2pJsClientState("waiting-challenge-requests", libp2pJsClient.key);
     log(`_listenToIncomingRequests: Waiting for publications on pubsub topic (${topic})`);
     community._subscribedChallengePubsubTopic = topic;
 }

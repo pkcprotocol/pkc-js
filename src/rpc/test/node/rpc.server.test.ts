@@ -3,6 +3,7 @@ import PKCWsServer from "../../../../dist/node/rpc/src/index.js";
 import { mockPKC, expectCommunityListed } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../../test/helpers/conditional-tests.js";
 import { temporaryDirectory } from "tempy";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import os from "os";
 import PKC from "../../../../dist/node/index.js";
@@ -50,7 +51,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
         const options: CreatePKCWsServerOptions = {
             port: rpcServerPort,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -73,7 +74,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             port: rpcServerPort,
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -98,7 +99,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             port: rpcServerPort,
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -123,7 +124,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             port: rpcServerPort,
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -148,7 +149,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             port: rpcServerPort,
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -174,7 +175,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -208,7 +209,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -242,7 +243,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -270,7 +271,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -296,7 +297,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             listenAddress: "0.0.0.0",
             authKey,
             pkcOptions: {
-                kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(pkc),
                 httpRoutersOptions: pkc.httpRoutersOptions,
                 dataPath: pkc.dataPath
             }
@@ -320,7 +321,7 @@ describeSkipIfRpc(`Setting up rpc server`, async () => {
             const options: CreatePKCWsServerOptions = {
                 port: rpcServerPort,
                 pkcOptions: {
-                    kuboRpcClientsOptions: pkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                    ...ipfsOptionsForRpcServer(pkc),
                     httpRoutersOptions: pkc.httpRoutersOptions,
                     dataPath: temporaryDirectory()
                 }

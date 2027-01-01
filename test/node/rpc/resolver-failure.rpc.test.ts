@@ -24,6 +24,7 @@ import type { CreatePKCWsServerOptions } from "../../../dist/node/rpc/src/types.
 import type { NameResolver } from "../../../dist/node/types.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { CommentIpfsWithCidDefined } from "../../../dist/node/publications/comment/types.js";
+import { ipfsOptionsForRpcServer } from "../../helpers/community-host.js";
 
 const { PKCWsServer: createPKCWsServer } = PKCWsServerModule;
 type PKCWsServerType = Awaited<ReturnType<typeof createPKCWsServer>>;
@@ -87,7 +88,7 @@ describeSkipIfRpc("resolver failure surfaces through the RPC server (#353)", () 
         const opts: CreatePKCWsServerOptions = {
             port,
             pkcOptions: {
-                kuboRpcClientsOptions: seedPkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(seedPkc),
                 httpRoutersOptions: seedPkc.httpRoutersOptions,
                 dataPath: temporaryDirectory(),
                 nameResolvers: [resolver],

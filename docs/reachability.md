@@ -77,6 +77,37 @@ A browser can open exactly three kinds of libp2p connection: WebSocket Secure, W
 
 4. **Announced to the HTTP routers, and kept fresh.** pkc-js browsers do not run the DHT; they ask the delegated HTTP routers (`httpRoutersOptions`) for the providers of the community's IPNS-over-pubsub topic, and those routers serve only what nodes announce to them. For a delegated community (see [delegated-ipns.md](protocol/delegated-ipns.md)) the first topic a browser looks up is the anchor's, the one derived from `community.publicKey`, and then the minter's: a node that serves the community must be announced for both. pkc-js announces both, and the probe below looks up whichever name it is given, so pass it the community's `publicKey` to check the anchor's. A stock kubo reprovides to the DHT alone; it announces to an HTTP router only when that router is in its `Routing.Routers` with `provide` among the `Routing.Methods` (bitsocial-cli writes the pkc-js default routers there on init). Each router keeps an announcement for 24 hours, so a node that changes its public IP or restarts with new WebTransport certificates must reannounce within that window. When the TLS proxy terminates WebSocket Secure, the address is announced through `Addresses.AppendAnnounce` (kubo cannot discover it), and the `server` profile's `/ip4/127.0.0.0/ipcidr/8` entry in `Swarm.AddrFilters` must go, or kubo's gater refuses the proxied connections arriving from loopback.
 
+### A host on the PKC's own libp2p-js node
+
+A community can also be hosted on the PKC's own libp2p-js node, with no Kubo (`libp2pJsClientsOptions` and a `dataPath`). It listens only on the addresses it is given. With a WebSocket address among them, other than a loopback one, it does point 1 by itself:
+
+```js
+const pkc = await PKC({
+    dataPath,
+    httpRoutersOptions,
+    libp2pJsClientsOptions: [
+        {
+            key: "host",
+            libp2pOptions: {
+                addresses: {
+                    listen: ["/ip4/0.0.0.0/tcp/4002", "/ip4/0.0.0.0/tcp/4003/ws"],
+                    // Optional: the machine's public address, when you know it
+                    appendAnnounce: ["/ip4/<public ip>/tcp/4002", "/ip4/<public ip>/tcp/4003/ws"]
+                }
+            }
+        }
+    ]
+});
+```
+
+-   It gets a certificate from Let's Encrypt for `<ip>.<peer id>.libp2p.direct` through AutoTLS, which takes a few minutes the first time, and keeps it in the `dataPath`. The port has to be open from outside: the certificate broker checks.
+-   It needs to know its public address first: one you state in `appendAnnounce`, or one on a network interface of the machine. Behind NAT, as on many cloud servers, it connects to the public IPFS bootstrap peers and takes the address two of them see it at, with the ports it listens on, so forward the same ports. Restart it when that address changes. `announce` does not work for this: it replaces the secure address too.
+-   Listen on the plain `/ws` address, not `/tls/ws`: the port serves both once the certificate is there.
+-   When its addresses change, as they do once it has the certificate, it announces its communities again within seconds.
+-   With a TLS proxy of your own in front, state its address (`/dns4/<name>/tcp/443/tls/ws`) in `appendAnnounce`, and AutoTLS stays off.
+
+js-libp2p cannot accept WebTransport connections, so point 2 does not apply to such a host.
+
 What does not help a browser: `/tcp/4001`, `/udp/4001/quic-v1` without `/webtransport`, `/webrtc-direct` (denied by pkc-js, #166), relay addresses, and WebSocket Secure on a port other than 443 for clients on restrictive networks.
 
 ### Verifying it

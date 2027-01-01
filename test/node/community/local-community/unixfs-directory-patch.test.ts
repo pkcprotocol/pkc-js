@@ -4,13 +4,13 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { importer } from "ipfs-unixfs-importer";
 import { murmur3128 } from "@multiformats/murmur3";
 import { mockPKC } from "../../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import {
     patchUnixFsDirectory,
     type UnixFsDirectoryEntry
 } from "../../../../dist/node/runtime/node/community/local-community/unixfs-directory-patch.js";
 import { encodeCarV1 } from "../../../../dist/node/runtime/node/community/local-community/post-updates-bucket.js";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 // patchUnixFsDirectory changes some entries of a UnixFS directory by reading and rebuilding only the nodes
 // on those entries' paths. It is how every post CommentUpdate reaches the postUpdates folder, so it is
@@ -263,7 +263,8 @@ describe("patchUnixFsDirectory against a directory built from scratch", () => {
 
 // Skipped under RPC: the test talks to the kubo daemon behind a local PKC's kubo client, and an RPC
 // client has no kubo client of its own.
-describeSkipIfRpc("patchUnixFsDirectory against a kubo daemon", () => {
+// Not on a Helia host: Compares our directories with the ones a Kubo daemon builds
+describeOnKuboHostOnly("patchUnixFsDirectory against a kubo daemon", () => {
     let pkc: PKC;
     const mfsDirectory = `/unixfs-directory-patch-test-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const kubo = () => Object.values(pkc.clients.kuboRpcClients)[0]._client;

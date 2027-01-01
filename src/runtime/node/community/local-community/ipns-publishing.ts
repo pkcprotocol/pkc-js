@@ -274,7 +274,7 @@ async function validateAndSignCommunityRecord(community: LocalCommunity, build: 
 // what moves when a community is moved to another machine, and the kubo node there has never published this key:
 // left to itself it starts the sequence at 0 if it cannot fetch the old record, and every reader that holds the old
 // node's record then ignores the new one as older (issue #553).
-function readStoredIpnsSequence(community: LocalCommunity): bigint | undefined {
+export function readStoredIpnsSequence(community: LocalCommunity): bigint | undefined {
     const storedRecord = community._dbHandler.keyvGet<Record<string, number>>(STORAGE_KEYS[STORAGE_KEYS.LAST_IPNS_RECORD]);
     if (!storedRecord) return undefined;
     const decodedRecord: { sequence?: number | bigint } = cborg.decode(new Uint8Array(Object.values(storedRecord)), { allowBigInt: true });

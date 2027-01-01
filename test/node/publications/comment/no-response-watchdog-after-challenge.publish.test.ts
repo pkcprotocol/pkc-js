@@ -21,7 +21,6 @@
 // verify() holds the verdict until the test releases it.
 
 import { mockPKC, mockGatewayPKC, generateMockPost, resolveWhenConditionIsTrue } from "../../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, beforeAll, beforeEach, afterAll, expect } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -32,6 +31,7 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 // The thresholds are private on Publication; cast through unknown like pubsub.test.ts does.
 type PublishThresholds = {
@@ -64,7 +64,8 @@ type Scenario =
 // Skipped under RPC: registers an in-process challenge factory via pkc.settings.challenges and
 // drives a non-RPC publisher's pubsub retry path directly (an RPC client delegates publishing
 // to the server).
-describeSkipIfRpc("no-response watchdog after a challenge was received (#340)", () => {
+// Not on a Helia host: the publisher's Kubo pubsub is an in-process mock, which the host's real gossipsub never hears
+describeOnKuboHostOnly("no-response watchdog after a challenge was received (#340)", () => {
     let pkc: PKCType;
     let publisherPKC: PKCType;
     let community: LocalCommunity;

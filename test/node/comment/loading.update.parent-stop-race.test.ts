@@ -8,7 +8,7 @@ import {
     publishRandomReply,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
@@ -55,7 +55,8 @@ import type { CommentUpdateType, CommentUpdatesRow } from "../../../dist/node/pu
 // Expected outcome on master: test fails with the 30s timeout (no retry scheduler).
 // After fix: test passes in < 2s because whatever retry mechanism lands must not depend on
 // the publisher issuing another push.
-describeSkipIfRpc("comment.update: local-kubo-rpc transient fetch failure must not hang reply (depth 1)", () => {
+// Not on a Helia host: the failures are injected in a Kubo client
+describeOnKuboHostOnly("comment.update: local-kubo-rpc transient fetch failure must not hang reply (depth 1)", () => {
     let publisherPKC: PKC;
     let community: LocalCommunity;
     let rootCid: string;
