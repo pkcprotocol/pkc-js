@@ -23,7 +23,7 @@ import {
 import { CommentIpfsSchema } from "../../../../publications/comment/schema.js";
 import { CommentModerationPubsubMessagePublicationSchema } from "../../../../publications/comment-moderation/schema.js";
 import { VotePubsubMessagePublicationSchema } from "../../../../publications/vote/schema.js";
-import { addAllCidsUnderPurgedCommentToBeRemoved, rmUnneededMfsPaths } from "./cleanup.js";
+import { addAllCidsUnderPurgedCommentToBeRemoved } from "./cleanup.js";
 import { matchPublicationAuthorAgainstRoles } from "./publication-validation.js";
 import { authorIdentityMatcherForRequest, createAuthorIdentityMatcher } from "./author-identity.js";
 import type { AuthorIdentityMatcher } from "./author-identity.js";
@@ -439,7 +439,7 @@ export async function storeCommentModeration(
         // cycle that _communityUpdateTrigger starts retries them before building the record. A single attempt keeps a real ERR_TIMED_OUT_RM_MFS_FILE from holding the
         // moderator's challenge verification for several minutes of retries.
         try {
-            await rmUnneededMfsPaths(community, { numOfRetries: 0 });
+            await getCommunityIpfsBackend(community).removeQueuedTreePaths({ community, numOfRetries: 0 });
         } catch (e) {
             log.error(
                 "storeCommentModeration: Failed to remove MFS paths of purged comment",

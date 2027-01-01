@@ -128,6 +128,9 @@ function getBrowserVersion(browserPath, browserName) {
     }
 }
 
+// Flags that take no value: the token after one is a test path, not its value
+const valuelessFlags = new Set(["no-test-server"]);
+
 function parseArgs(rawArgs) {
     const options = new Map();
     const positionals = [];
@@ -141,7 +144,7 @@ function parseArgs(rawArgs) {
 
         const key = token.slice(2);
         const nextToken = rawArgs[index + 1];
-        const hasValue = typeof nextToken === "string" && !nextToken.startsWith("--");
+        const hasValue = !valuelessFlags.has(key) && typeof nextToken === "string" && !nextToken.startsWith("--");
 
         if (!options.has(key)) {
             options.set(key, []);
@@ -670,8 +673,9 @@ const ensureRpcServerIsRunning = async () => {
     }
 };
 
-// Ensure test server is reachable before doing anything else
-await ensureTestServerIsRunning();
+// Ensure test server is reachable before doing anything else. --no-test-server is for a suite that starts everything it
+// talks to itself (test/e2e)
+if (!options.has("no-test-server")) await ensureTestServerIsRunning();
 
 // If running RPC tests, also ensure the RPC WebSocket server is reachable
 if (env.USE_RPC === "1") {

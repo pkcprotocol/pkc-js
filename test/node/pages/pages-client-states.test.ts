@@ -11,6 +11,7 @@ import type { RemoteCommunity } from "../../../dist/node/community/remote-commun
 import type { CommunityIpfsType } from "../../../dist/node/community/types.js";
 import type { PageIpfs } from "../../../dist/node/pages/types.js";
 import type { OptionsToLoadFromGateway } from "../../../dist/node/clients/base-client-manager.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 const testLog = Logger({ namespace: "pkc-js:test:pages-client-states" });
 
@@ -100,7 +101,8 @@ describe("page client states for a sort the instance has not seen", () => {
         return { record, pageCid };
     };
 
-    it("getPage fetches the page on an instance created from the address alone", async () => {
+    // Not on a Helia host: reads the state of a Kubo client
+    itOnKuboHostOnly("getPage fetches the page on an instance created from the address alone", async () => {
         pkc = await mockPKCNoDataPathWithOnlyKuboClient({ pkcOptions: { httpRoutersOptions: [] } });
         const { record, pageCid } = await cachedRecordWithCustomSort();
         const fromCachedRecord = (await pkc.createCommunity(record)) as RemoteCommunity;

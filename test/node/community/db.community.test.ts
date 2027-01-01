@@ -28,6 +28,7 @@ import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-c
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
 
 import type { InputPKCOptions } from "../../../dist/node/types.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 interface DatabaseToMigrate {
     version: number;
@@ -142,7 +143,8 @@ describeSkipIfRpc.sequential(`DB importing`, async () => {
     // sequence. The kubo node behind getTemporaryPKCOptions() has no peers and has never published this key, so
     // left to itself it starts the sequence at 0 and every reader that holds the old node's record ignores the
     // new one as older. Only the sequence stored in the DB can continue it here.
-    it(`A community's IPNS sequence continues after its DB is moved to a PKC on another kubo node`, async () => {
+    // Not on a Helia host: reads and writes the records of two Kubo nodes
+    itOnKuboHostOnly(`A community's IPNS sequence continues after its DB is moved to a PKC on another kubo node`, async () => {
         const oldPKC: PKCType = await mockPKC();
         const oldKubo = Object.values(oldPKC.clients.kuboRpcClients)[0];
         const original = (await createSubWithNoChallenge({}, oldPKC)) as LocalCommunity;

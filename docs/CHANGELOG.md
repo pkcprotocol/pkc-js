@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.0.202](https://github.com/pkcprotocol/pkc-js/compare/v0.0.201...v0.0.202) (2027-01-01)
+
+### Bug Fixes
+
+* **resolver:** say how to add a name resolver when none can handle a name ([#782](https://github.com/pkcprotocol/pkc-js/issues/782)) ([1b25988](https://github.com/pkcprotocol/pkc-js/commit/1b25988e4953dbabbf42962f64bb4cca9c0eddae)), references [#781](https://github.com/pkcprotocol/pkc-js/issues/781)
+
+## [0.0.201](https://github.com/pkcprotocol/pkc-js/compare/v0.0.200...v0.0.201) (2026-12-29)
+
+### Bug Fixes
+
+* **community:** count active users and look up authors without one SQL variable per author ([#774](https://github.com/pkcprotocol/pkc-js/issues/774)) ([b798f8f](https://github.com/pkcprotocol/pkc-js/commit/b798f8f869e84cec318d507d7f296c040920c2e0)), closes [#516](https://github.com/pkcprotocol/pkc-js/issues/516), references [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767)
+
+## [0.0.200](https://github.com/pkcprotocol/pkc-js/compare/v0.0.199...v0.0.200) (2026-12-29)
+
+### Bug Fixes
+
+* **deps:** bump probe-image-size ([#754](https://github.com/pkcprotocol/pkc-js/issues/754)) ([96a5035](https://github.com/pkcprotocol/pkc-js/commit/96a503552119a42fd006b8e3daa2321b03d212a7))
+* **publication:** let RPC verification report the publication outcome once ([#753](https://github.com/pkcprotocol/pkc-js/issues/753)) ([65f3371](https://github.com/pkcprotocol/pkc-js/commit/65f337116b5b0d2e0e2a85da75707b8ab10ff90f))
+
+## [0.0.199](https://github.com/pkcprotocol/pkc-js/compare/v0.0.198...v0.0.199) (2026-12-29)
+
+### ⚠ BREAKING CHANGES
+
+* **rpc:** GET /exports/<exportId> now needs the RPC auth key wherever a WebSocket connection does (another machine, behind a proxy that adds X-Forwarded-For, a web page not on localhost, or everywhere with requireAuthKey). Send it as an `Authorization: Bearer <authKey>` header; it is not accepted in the URL. A request without it gets 401. A web page hosted on another origin cannot send the header, so it cannot download an export that needs the key.
+
+### Bug Fixes
+
+* **community:** send kubo a timeout with repo.gc and block.rm ([#761](https://github.com/pkcprotocol/pkc-js/issues/761)) ([aca426a](https://github.com/pkcprotocol/pkc-js/commit/aca426a1cf7eb0cd58ab4ff0f0975f088c0b80bb)), references [#748](https://github.com/pkcprotocol/pkc-js/issues/748)
+* **kubo:** bump the kubo fork to 0.43.2-pkc.13 and kubo-rpc-client to 7.1.0-pkc.12 ([#764](https://github.com/pkcprotocol/pkc-js/issues/764)) ([1c4f058](https://github.com/pkcprotocol/pkc-js/commit/1c4f05888548e790e75bcb0809bbc0c8ba067b95))
+* **rpc:** ask export downloads for the auth key wherever a connection needs it ([#760](https://github.com/pkcprotocol/pkc-js/issues/760)) ([d97661e](https://github.com/pkcprotocol/pkc-js/commit/d97661ec73b3a0c618949e6f9841ff66aeaa58f6)), closes [#743](https://github.com/pkcprotocol/pkc-js/issues/743) [bitsocialnet/BSIPs#113](https://github.com/bitsocialnet/BSIPs/issues/113)
+
+## [0.0.198](https://github.com/pkcprotocol/pkc-js/compare/v0.0.197...v0.0.198) (2026-12-19)
+
+## [0.0.197](https://github.com/pkcprotocol/pkc-js/compare/v0.0.196...v0.0.197) (2026-12-19)
+
+### Bug Fixes
+
+* **defaults:** replace third-party gateways, pubsub provider and HTTP routers ([#740](https://github.com/pkcprotocol/pkc-js/issues/740)) ([d8cf153](https://github.com/pkcprotocol/pkc-js/commit/d8cf153345a8574b77ca7399e665abe05d06d781)), references [#729](https://github.com/pkcprotocol/pkc-js/issues/729)
+
+## [0.0.196](https://github.com/pkcprotocol/pkc-js/compare/v0.0.195...v0.0.196) (2026-12-19)
+
+### Bug Fixes
+
+* **community:** store every finished export and share exports between a community's instances ([#734](https://github.com/pkcprotocol/pkc-js/issues/734)) ([1b5cb7e](https://github.com/pkcprotocol/pkc-js/commit/1b5cb7ec802774806f389babe40d0e2f3d7d6f38)), closes [#668](https://github.com/pkcprotocol/pkc-js/issues/668) [#632](https://github.com/pkcprotocol/pkc-js/issues/632) [#622](https://github.com/pkcprotocol/pkc-js/issues/622)
+
+## [0.0.195](https://github.com/pkcprotocol/pkc-js/compare/v0.0.194...v0.0.195) (2026-12-19)
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** pkc-js now requires Node ^22.23.5, ^24.22.3 or >=26.15.1. Upgrade Node before upgrading pkc-js; projects with engine-strict enabled will refuse other Node versions.
+
+### Bug Fixes
+
+* **kubo:** import signers with the kubo client, only ignore "key already exists" errors ([#725](https://github.com/pkcprotocol/pkc-js/issues/725)) ([#737](https://github.com/pkcprotocol/pkc-js/issues/737)) ([367187c](https://github.com/pkcprotocol/pkc-js/commit/367187ca01b07c2c27f6c9f3369b84e22c99b17b))
+
+### Build
+
+* **deps:** require Node 26.15.1 ([#738](https://github.com/pkcprotocol/pkc-js/issues/738)) ([d9f8bcf](https://github.com/pkcprotocol/pkc-js/commit/d9f8bcf93a171f32cfc50a662df7f623ab975b44))
+
 ## [0.0.194](https://github.com/pkcprotocol/pkc-js/compare/v0.0.193...v0.0.194) (2026-12-18)
 
 ### Features

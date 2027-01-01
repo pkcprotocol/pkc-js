@@ -4,12 +4,12 @@ import {
     mockPKCNoDataPathWithOnlyKuboClient,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { describe, beforeAll, afterAll, it } from "vitest";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { CommunityIpfsType } from "../../../dist/node/community/types.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 interface FetchError extends Error {
     responseBody?: string;
@@ -123,7 +123,8 @@ const fetchCidRecordDirectly = async (gatewayPKC: PKCType, cid: string): Promise
     return fetchGatewayJson(ipfsUrl, "Direct CID fetch");
 };
 
-describeSkipIfRpc.concurrent("Gateway loading of local community IPNS", async () => {
+// Not on a Helia host: the gateway is the test server's Kubo, which has no routers to find the community with
+describeOnKuboHostOnly.concurrent("Gateway loading of local community IPNS", async () => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let gatewayPKC: PKCType;

@@ -1,6 +1,7 @@
-// Leak suite (#496): queryCommunityAuthor prepares one statement per number of author addresses.
+// Leak suite (#496): queryCommunityAuthor used to prepare one statement per number of author addresses.
 // A pseudonymous author (per-post / per-reply aliases) gains one address per aliased comment, so every new
-// comment of theirs makes the IN-list one longer and compiles another pair of statements.
+// comment of theirs made the IN-list one longer and compiled another pair of statements. The addresses are now
+// a subquery of two fixed statements (issue #767).
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { DbHandler } from "../../../dist/node/runtime/node/community/db-handler.js";
 import signers from "../../fixtures/signers.js";
@@ -9,9 +10,6 @@ import Logger from "@pkcprotocol/pkc-logger";
 
 // DbHandler and the community helpers log through community._log (issue #493); fakes get the process-default root
 const testLog = Logger({ namespace: "pkc-js:test:db-alias-statements" });
-
-// it.fails: this is a known leak with no fix yet (#516). The body asserts the clean behaviour, so the test
-// starts failing once the leak is fixed: remove the .fails then.
 
 const PROTOCOL_VERSION = "1.0.0";
 const SIGNATURE = { type: "ed25519", signature: "sig", publicKey: "pk", signedPropertyNames: [] as string[] };
@@ -37,7 +35,7 @@ describe("leak: DbHandler statements per author alias count", () => {
         handler.destoryConnection();
     });
 
-    it.fails(`queryCommunityAuthor keeps a bounded number of statements as one author gains ${ALIASED_COMMENTS} aliases`, () => {
+    it(`queryCommunityAuthor keeps a bounded number of statements as one author gains ${ALIASED_COMMENTS} aliases`, () => {
         const originalAuthor = signers[0];
         let clock = 1_700_000_000;
         const addAliasedPost = (i: number) => {
@@ -87,9 +85,7 @@ describe("leak: DbHandler statements per author alias count", () => {
         }
         // The author's karma must have been found on every call, i.e. the alias addresses were really included
         expect(addressCounts.every((found) => found === 1)).toBe(true);
-        // Padded to powers of two, 60 list lengths would need at most 6 more variants per query (2 queries)
-        expect({ statementsAddedAfterFirstCall: preparedStatementCount(handler) - afterFirst <= 12 }).toEqual({
-            statementsAddedAfterFirstCall: true
-        });
+        // The same two statements serve every number of aliases
+        expect(preparedStatementCount(handler) - afterFirst).toBe(0);
     });
 });

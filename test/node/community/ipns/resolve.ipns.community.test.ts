@@ -1,14 +1,15 @@
 import { beforeAll, afterAll, it } from "vitest";
 import { createSubWithNoChallenge, mockPKC, resolveWhenConditionIsTrue } from "../../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { getIpnsRecordInLocalKuboNode } from "../../../../dist/node/util.js";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
 import * as cborg from "cborg";
 import type { KuboRpcClient } from "../../../../dist/node/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
-describeSkipIfRpc(`Generation of new IPNS records`, async () => {
+// Not on a Helia host: Kubo's own count of IPNS sequences, read from its namesys
+describeOnKuboHostOnly(`Generation of new IPNS records`, async () => {
     let pkc: PKC;
     let community: LocalCommunity | RpcLocalCommunity;
     let kuboRpcClientOfCommunity: KuboRpcClient;
@@ -65,7 +66,8 @@ describeSkipIfRpc(`Generation of new IPNS records`, async () => {
 //
 // Skipped under RPC: it rewrites the community's DB through LocalCommunity._dbHandler and reads the record from
 // the kubo node the community publishes through, neither of which exists on an RPC client.
-describeSkipIfRpc(`Publishing when the stored IPNS record is behind kubo's`, async () => {
+// Not on a Helia host: Kubo's own count of IPNS sequences, read from its namesys
+describeOnKuboHostOnly(`Publishing when the stored IPNS record is behind kubo's`, async () => {
     let pkc: PKC;
     let community: LocalCommunity;
     let kuboRpcClientOfCommunity: KuboRpcClient;

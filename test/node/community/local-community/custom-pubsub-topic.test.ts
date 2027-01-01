@@ -19,9 +19,10 @@ import { describeSkipIfRpc, itSkipIfRpc } from "../../../helpers/conditional-tes
 
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
+import { subscribedTopicsOfHost } from "../../../helpers/community-host.js";
 
 async function listSubscribedTopics(community: LocalCommunity) {
-    return community._clientsManager.getDefaultKuboPubsubClient()._client.pubsub.ls();
+    return subscribedTopicsOfHost(community._pkc);
 }
 
 async function waitTillCommunityPublishedRecord(community: LocalCommunity) {

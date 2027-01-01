@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, it, expect, vi } from "vitest";
 import { mockPKCNoDataPathWithOnlyKuboClient } from "../../../dist/node/test/test-util.js";
 import { PKCError } from "../../../dist/node/pkc-error.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 type ErrorWithCode = Error & { code?: string; errno?: number; syscall?: string; cause?: unknown };
 
@@ -45,7 +45,8 @@ const fetchFailedWithEconnrefused = (): TypeError => {
 // Under RPC the IPNS resolve runs inside the RPC server process; the client never calls
 // resolveIpnsToCidP2P, so there is nothing to stub on this side. The classification is pure
 // client-side logic and is fully covered once under the direct kubo config.
-describeSkipIfRpc("resolveIpnsToCidP2P classifies transient socket-level resolver failures as retriable (#384)", () => {
+// Not on a Helia host: Connect errors to a Kubo daemon
+describeOnKuboHostOnly("resolveIpnsToCidP2P classifies transient socket-level resolver failures as retriable (#384)", () => {
     let pkc: PKC;
     let community: RemoteCommunity;
 

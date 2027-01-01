@@ -80,11 +80,17 @@ function pubsubTopicOfChallengeExchange(
     return requestBeingHandled ? requestBeingHandled.pubsubTopic : challengeExchangePubsubTopic(community);
 }
 
+// For an exchange whose verification is still to be sent. It keeps that the author is a local publisher: without that, the
+// verification went to them over pubsub, and was lost when that publish failed
+function stopWaitingForChallengeAnswer(community: LocalCommunity, challengeRequestIdString: string) {
+    community._challengeAnswerPromises.delete(challengeRequestIdString);
+    community._challengeAnswerResolveReject.delete(challengeRequestIdString);
+}
+
 // The exchange's logger (_challengeExchangeLogs) is NOT cleaned up here: an interactive challenge reaches this as soon
 // as the answers arrive, before the verification is published, and the LRU's ttl expires the entry anyway.
 export function cleanUpChallengeAnswerPromise(community: LocalCommunity, challengeRequestIdString: string) {
-    community._challengeAnswerPromises.delete(challengeRequestIdString);
-    community._challengeAnswerResolveReject.delete(challengeRequestIdString);
+    stopWaitingForChallengeAnswer(community, challengeRequestIdString);
     delete community._challengeExchangesFromLocalPublishers[challengeRequestIdString];
 }
 
@@ -754,7 +760,7 @@ async function runChallengeExchangeIfNeeded(
             }
         });
         if (!challengeAnswers) throw Error("Failed to retrieve challenge answers from promise. This is a critical error");
-        cleanUpChallengeAnswerPromise(community, answerPromiseKey);
+        stopWaitingForChallengeAnswer(community, answerPromiseKey);
         return challengeAnswers;
     };
     // NOTE: we try to get challenge verification immediately after receiving challenge request
@@ -774,10 +780,7 @@ async function runChallengeExchangeIfNeeded(
             // fail the exchange with why it was ended, so its author knows at once and its state is released.
             const endReason = abortController.signal.reason as PKCError;
             log("_publishChallengeVerification: The challenge exchange was ended, failing it", answerPromiseKey, endReason.code);
-            // Not cleanUpChallengeAnswerPromise(): it also forgets that the author is a local publisher, and the
-            // failed verification below was then sent to them over pubsub, and was lost when that publish failed
-            community._challengeAnswerPromises.delete(answerPromiseKey);
-            community._challengeAnswerResolveReject.delete(answerPromiseKey);
+            stopWaitingForChallengeAnswer(community, answerPromiseKey);
             challengeVerification = { challengeSuccess: false, reason: messages[endReason.code] };
             return challengeVerification;
         }
@@ -785,7 +788,7 @@ async function runChallengeExchangeIfNeeded(
             // The author never answered. Not a challenge bug, so no error event: fail the exchange so
             // its state is released and a request waiting on it can run its own.
             log("_publishChallengeVerification: Timed out waiting for the challenge answer, failing the exchange", answerPromiseKey);
-            cleanUpChallengeAnswerPromise(community, answerPromiseKey);
+            stopWaitingForChallengeAnswer(community, answerPromiseKey);
             challengeVerification = { challengeSuccess: false, reason: messages.ERR_COMMUNITY_TIMED_OUT_WAITING_FOR_CHALLENGE_ANSWER };
             return challengeVerification;
         }

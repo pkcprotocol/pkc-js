@@ -8,6 +8,7 @@ import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { peerIdFromString } from "@libp2p/peer-id";
 import { createIPNSRecord, marshalIPNSRecord, multihashToIPNSRoutingKey, unmarshalIPNSRecord, type IPNSRecord } from "ipns";
 import type { Logger } from "@pkcprotocol/pkc-logger";
+import { guardDetached } from "../../../../detached-guard.js";
 import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
 import type { Libp2pJsClient, Libp2pJsClientHost } from "../../../../helia/libp2pjsClient.js";
 import type { ProvideToRoutersOptions } from "../../../../helia/helia-for-pkc.js";
@@ -109,10 +110,18 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
         const { libp2p } = client._helia;
         // Several in a row when a node starts or gets its certificate
         const onAddrsMayHaveChanged = () => {
-            createdState.addrsTimer ??= setTimeout(() => {
-                createdState.addrsTimer = undefined;
-                void announceTopicsIfAddrsChanged({ client, state: createdState, log: community._log });
-            }, ADDRS_CHANGE_DELAY_MS);
+            createdState.addrsTimer ??= setTimeout(
+                guardDetached({
+                    entryPoint: "helia host: announce after an address change",
+                    handler: async () => {
+                        createdState.addrsTimer = undefined;
+                        await announceTopicsIfAddrsChanged({ client, state: createdState, log: community._log });
+                    },
+                    onFailure: nextReprovideCovers,
+                    log: community._log
+                }),
+                ADDRS_CHANGE_DELAY_MS
+            );
         };
         libp2p.addEventListener("self:peer:update", onAddrsMayHaveChanged);
         client._host.onStop.push(async () => {
@@ -134,6 +143,10 @@ function nodeStateOf(community: LocalCommunity): { client: Libp2pJsClient & { _h
 }
 
 // ---- Announcing ----
+
+// What to do when an announcement nobody waits for fails: nothing. It is logged, and the topics are announced again every hour
+// and every block every 22 h
+const nextReprovideCovers = () => undefined;
 
 // Announces the cids through the node's content routers, which sign the records and send up to 100 cids per request.
 // Waits for every router and never throws: a router that fails does not keep the others from being announced to.
@@ -201,15 +214,18 @@ async function flushProvideQueue({ client, state, log }: { client: Libp2pJsClien
 
 async function provide({ community, cids, wait }: { community: LocalCommunity; cids: string[]; wait: boolean }) {
     const { client, state } = nodeStateOf(community);
+    const flushInBackground = guardDetached({
+        entryPoint: "helia host: announce in the background",
+        handler: () => flushProvideQueue({ client, state, log: community._log }),
+        onFailure: nextReprovideCovers,
+        log: community._log
+    });
     for (const cid of cids) state.queued.add(cid);
     if (wait) await flushProvideQueue({ client, state, log: community._log });
     // A full request goes out now, but the caller does not wait for it. While one is on its way, the timer sends the rest
-    else if (state.queued.size >= PROVIDE_BATCH_SIZE && !state.flushing) void flushProvideQueue({ client, state, log: community._log });
+    else if (state.queued.size >= PROVIDE_BATCH_SIZE && !state.flushing) flushInBackground();
     else if (!state.flushTimer && !state.stopped)
-        state.flushTimer = setTimeout(
-            () => void flushProvideQueue({ client, state, log: community._log }),
-            PROVIDE_BATCH_DELAY_MS
-        ).unref?.() as ReturnType<typeof setTimeout> | undefined;
+        state.flushTimer = setTimeout(flushInBackground, PROVIDE_BATCH_DELAY_MS).unref?.() as ReturnType<typeof setTimeout> | undefined;
 }
 
 // Every block the node owns, every 22h like Kubo's reprovider, the first time a minute after start unless the last
@@ -288,21 +304,25 @@ function scheduleFullReprovide({
         state.failedReprovides > 0
             ? fullReprovideRetryInMs(state.failedReprovides)
             : fullReprovideDueInMs({ lastFullReprovideAt, now: Date.now() });
-    state.reprovideTimer = setTimeout(async () => {
-        if (state.stopped) return;
-        let complete = false;
-        try {
-            const result = await reprovideOwnedBlocksOfNode({ client, state, log });
-            complete = result.failures === 0;
-            if (!state.stopped)
-                log(`Reprovided ${result.cids} owned blocks to the routers in ${result.ms} ms, ${result.failures} requests failed`);
-        } catch (e) {
-            log.error("Failed to reprovide the owned blocks", e);
-        }
+    const scheduleNext = (complete: boolean) => {
         if (state.stopped) return;
         state.failedReprovides = complete ? 0 : state.failedReprovides + 1;
         scheduleFullReprovide({ client, state, log });
-    }, dueInMs);
+    };
+    state.reprovideTimer = setTimeout(
+        guardDetached({
+            entryPoint: "helia host: full reprovide",
+            handler: async () => {
+                if (state.stopped) return;
+                const { cids, ms, failures } = await reprovideOwnedBlocksOfNode({ client, state, log });
+                if (!state.stopped) log(`Reprovided ${cids} owned blocks to the routers in ${ms} ms, ${failures} requests failed`);
+                scheduleNext(failures === 0);
+            },
+            onFailure: () => scheduleNext(false),
+            log
+        }),
+        dueInMs
+    );
     state.reprovideTimer.unref?.();
 }
 

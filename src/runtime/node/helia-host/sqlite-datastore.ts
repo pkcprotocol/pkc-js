@@ -3,6 +3,9 @@ import { BaseDatastore } from "datastore-core";
 import { Key, type KeyQuery, type Pair, type Query } from "interface-datastore";
 import { NotFoundError } from "interface-store";
 
+// How many rows a query reads at a time
+const QUERY_PAGE_SIZE = 256;
+
 // The datastore of a PKC's Helia node when it hosts communities (issue #708): IPNS records, each community's
 // postUpdates tree, the node's peer key, libp2p's peer store. One SQLite file per PKC, through better-sqlite3, which
 // pkc-js ships already. Synchronous like the rest of our SQLite use: each call is a single indexed statement.
@@ -17,10 +20,8 @@ export class SqliteDatastore extends BaseDatastore {
         get: Statement<[string], { value: Buffer }>;
         has: Statement<[string], { found: number }>;
         delete: Statement<[string]>;
-        all: Statement<[], { key: string; value: Buffer }>;
-        allWithPrefix: Statement<[string, string], { key: string; value: Buffer }>;
-        keys: Statement<[], { key: string }>;
-        keysWithPrefix: Statement<[string, string], { key: string }>;
+        page: Statement<[string, string, number], { key: string; value: Buffer }>;
+        pageOfKeys: Statement<[string, string, number], { key: string }>;
     };
 
     constructor(path: string) {
@@ -34,11 +35,8 @@ export class SqliteDatastore extends BaseDatastore {
             get: this.db.prepare("SELECT value FROM datastore WHERE key = ?"),
             has: this.db.prepare("SELECT 1 AS found FROM datastore WHERE key = ?"),
             delete: this.db.prepare("DELETE FROM datastore WHERE key = ?"),
-            all: this.db.prepare("SELECT key, value FROM datastore ORDER BY key"),
-            // A prefix range rather than LIKE: keys may hold % and _
-            allWithPrefix: this.db.prepare("SELECT key, value FROM datastore WHERE key >= ? AND key < ? ORDER BY key"),
-            keys: this.db.prepare("SELECT key FROM datastore ORDER BY key"),
-            keysWithPrefix: this.db.prepare("SELECT key FROM datastore WHERE key >= ? AND key < ? ORDER BY key")
+            page: this.db.prepare("SELECT key, value FROM datastore WHERE key >= ? AND key < ? ORDER BY key LIMIT ?"),
+            pageOfKeys: this.db.prepare("SELECT key FROM datastore WHERE key >= ? AND key < ? ORDER BY key LIMIT ?")
         };
     }
 
@@ -69,19 +67,31 @@ export class SqliteDatastore extends BaseDatastore {
     }
 
     override *_all(q: Query): Generator<Pair> {
-        const rows =
-            q.prefix === undefined ? this.statements.all.iterate() : this.statements.allWithPrefix.iterate(...prefixRange(q.prefix));
-        for (const row of rows) yield { key: new Key(row.key), value: new Uint8Array(row.value) };
+        for (const row of inPages(q.prefix, (from, end) => this.statements.page.all(from, end, QUERY_PAGE_SIZE)))
+            yield { key: new Key(row.key), value: new Uint8Array(row.value) };
     }
 
     override *_allKeys(q: KeyQuery): Generator<Key> {
-        const rows =
-            q.prefix === undefined ? this.statements.keys.iterate() : this.statements.keysWithPrefix.iterate(...prefixRange(q.prefix));
-        for (const row of rows) yield new Key(row.key);
+        for (const row of inPages(q.prefix, (from, end) => this.statements.pageOfKeys.all(from, end, QUERY_PAGE_SIZE)))
+            yield new Key(row.key);
     }
 
     close(): void {
         if (this.db.open) this.db.close();
+    }
+}
+
+// The rows under a prefix, or all of them, read a page at a time and never through Statement.iterate(). A caller may pause
+// between two rows for as long as it likes (libp2p's peer store does), and better-sqlite3 refuses every write, and
+// close(), on a connection that has a statement open.
+function* inPages<Row extends { key: string }>(prefix: string | undefined, readPage: (from: string, end: string) => Row[]) {
+    // Without a prefix: every key starts with "/", and "0" is the character after it
+    let [from, end] = prefix === undefined ? ["", "0"] : prefixRange(prefix);
+    while (true) {
+        const page = readPage(from, end);
+        yield* page;
+        if (page.length < QUERY_PAGE_SIZE) return;
+        from = page[page.length - 1].key + "\0"; // the first string after that key
     }
 }
 

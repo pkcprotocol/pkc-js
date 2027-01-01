@@ -1,6 +1,6 @@
 {
     "name": "@pkcprotocol/pkc-js",
-    "version": "0.0.194",
+    "version": "0.0.202",
     "type": "module",
     "scripts": {
         "prebuild": "node config/generate-version.js",
@@ -100,7 +100,7 @@
         "@noble/curves": "2.4.0",
         "@noble/hashes": "2.4.0",
         "@pkcprotocol/delegated-routing-v1-http-api-client": "9.0.3-pkc.1",
-        "@pkcprotocol/kubo-rpc-client": "7.1.0-pkc.11",
+        "@pkcprotocol/kubo-rpc-client": "7.1.0-pkc.12",
         "@pkcprotocol/pkc-logger": "0.3.1",
         "@pkcprotocol/refcounted-blockstore": "0.0.1",
         "@types/better-sqlite3": "7.6.13",
@@ -133,7 +133,7 @@
         "p-limit": "7.3.0",
         "p-retry": "8.0.0",
         "p-timeout": "7.0.1",
-        "probe-image-size": "7.4.0",
+        "probe-image-size": "7.5.0",
         "quick-lru": "5.1.1",
         "remeda": "2.39.0",
         "retry": "0.13.1",
@@ -154,7 +154,7 @@
         "@libp2p/circuit-relay-v2": "4.2.17",
         "@libp2p/websockets": "10.1.20",
         "@peculiar/x509": "2.0.0",
-        "@pkcprotocol/kubo": "0.43.2-pkc.12",
+        "@pkcprotocol/kubo": "0.43.2-pkc.13",
         "@release-it/conventional-changelog": "12.0.2",
         "@types/debounce": "1.2.1",
         "@types/lodash.merge": "4.6.9",
@@ -172,6 +172,7 @@
         "cross-env": "7.0.3",
         "cz-conventional-changelog": "6.1.2",
         "debug": "4.4.3",
+        "esbuild": "0.28.2",
         "fs-extra": "11.3.4",
         "husky": "9.1.7",
         "knip": "6.16.1",
@@ -235,7 +236,7 @@
     },
     "homepage": "https://github.com/pkcprotocol/pkc-js#readme",
     "engines": {
-        "node": "^22.23.5 || ^24.22.3 || >=26.13.1"
+        "node": "^22.23.5 || ^24.22.3 || >=26.15.1"
     },
     "config": {
         "commitizen": {

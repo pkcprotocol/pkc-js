@@ -150,10 +150,10 @@ export const PKCUserOptionBaseSchema = z.object({
 
 const defaultPubsubKuboRpcClientsOptions = [
     { url: "https://pubsubprovider.xyz/api/v0" },
-    { url: "https://plebpubsub.xyz/api/v0" }
+    { url: "https://pubsub.routing.lol/api/v0" }
 ] as const;
 
-const defaultIpfsGatewayUrls = ["https://ipfsgateway.xyz", "https://gateway.plebpubsub.xyz", "https://gateway.forumindex.com"] as const;
+const defaultIpfsGatewayUrls = ["https://ipfsgateway.xyz", "https://gateway.routing.lol", "https://gateway.routerofbitsocial.xyz"] as const;
 
 // pkcOptions.logger (issue #493). `instance` is a root from @pkcprotocol/pkc-logger's createLogger(); `buffer` sizes the
 // root pkc-js creates when no instance is given. Only one of them makes sense: a caller who hands over a root already
@@ -183,8 +183,6 @@ export const PKCUserOptionsSchema = PKCUserOptionBaseSchema.extend({
     httpRoutersOptions: PKCUserOptionBaseSchema.shape.httpRoutersOptions.default([
         "https://peers.pleb.bot",
         "https://routing.lol",
-        "https://peers.forumindex.com",
-        "https://peers.plebpubsub.xyz",
         "https://routerofbitsocial.xyz",
         "https://bsotracker.online"
     ]),

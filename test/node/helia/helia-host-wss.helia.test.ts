@@ -1,18 +1,14 @@
-import "reflect-metadata";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createPrivateKey } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { NetworkInterfaceInfo } from "node:os";
 import { multiaddr } from "@multiformats/multiaddr";
-import * as x509 from "@peculiar/x509";
-import { generateKeyPair } from "@libp2p/crypto/keys";
 import { webSockets } from "@libp2p/websockets";
-import { Key } from "interface-datastore";
 import { mockPKCV2, createSubWithNoChallenge, publishRandomPost, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
 import { autoTlsIsWanted, createObservedIpVote, publicIpHasToBeAsked } from "../../../dist/node/runtime/node/helia-host/auto-tls.js";
 import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
+import { giveAutoTlsCertificate } from "../../helpers/helia-host-certificate.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RemoteCommunity } from "../../../dist/node/community/remote-community.js";
@@ -108,34 +104,6 @@ describeSkipIfRpc("A Helia host with a WebSocket listener and a certificate", ()
             .map(String)
             .filter((addr) => addr.includes(".libp2p.direct"));
 
-    // What AutoTLS leaves in a node's datastore and keychain once it has its certificate
-    const giveCertificate = async (pkc: PKCType) => {
-        const { services } = clientOf(pkc)._helia.libp2p as unknown as {
-            services: { keychain: { importKey(name: string, key: unknown): Promise<unknown> } };
-        };
-        const key = await generateKeyPair("RSA", 2048);
-        await services.keychain.importKey("auto-tls-certificate-private-key", key);
-        const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
-        const { subtle } = x509.cryptoProvider.get();
-        const pkcs8 = createPrivateKey({ key: Buffer.from(key.raw), format: "der", type: "pkcs1" }).export({
-            format: "der",
-            type: "pkcs8"
-        });
-        const privateKey = await subtle.importKey("pkcs8", new Uint8Array(pkcs8), algorithm, true, ["sign"]);
-        const { kty, n, e } = await subtle.exportKey("jwk", privateKey);
-        const publicKey = await subtle.importKey("jwk", { kty, n, e }, algorithm, true, ["verify"]);
-        const day = 24 * 60 * 60 * 1000;
-        const certificate = await x509.X509CertificateGenerator.createSelfSigned({
-            name: "CN=pkc-js test",
-            notBefore: new Date(Date.now() - day),
-            notAfter: new Date(Date.now() + 30 * day),
-            signingAlgorithm: algorithm,
-            keys: { privateKey, publicKey }
-        });
-        const datastore = clientOf(pkc)._host!.storage.datastore;
-        datastore.put(new Key("/libp2p/auto-tls/certificate"), new TextEncoder().encode(certificate.toString("pem")));
-    };
-
     beforeAll(async () => {
         // The reader has to accept a certificate no public authority signed
         vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
@@ -143,7 +111,7 @@ describeSkipIfRpc("A Helia host with a WebSocket listener and a certificate", ()
         await router.start();
         // A first run, with no public address yet: no certificate is asked for
         const firstRun = await makeHost([]);
-        await giveCertificate(firstRun);
+        await giveAutoTlsCertificate(firstRun);
         expect(wssAddrsOf(firstRun)).toEqual([]);
         await firstRun.destroy();
         pkcs.pop();

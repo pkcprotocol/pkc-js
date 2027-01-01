@@ -30,6 +30,7 @@ import { beforeAll, afterAll, describe, it } from "vitest";
 import { Client as RawWebSocketClient } from "rpc-websockets";
 import { temporaryDirectory } from "tempy";
 import net from "node:net";
+import { ipfsOptionsForRpcServer } from "../../../../test/helpers/community-host.js";
 
 import PKCWsServerModule from "../../../../dist/node/rpc/src/index.js";
 import PKC from "../../../../dist/node/index.js";
@@ -97,7 +98,7 @@ describeSkipIfRpc("PKCWsServer per-method coverage", () => {
         const opts: CreatePKCWsServerOptions = {
             port: rpcPort,
             pkcOptions: {
-                kuboRpcClientsOptions: serverPkc.kuboRpcClientsOptions as CreatePKCWsServerOptions["pkcOptions"]["kuboRpcClientsOptions"],
+                ...ipfsOptionsForRpcServer(serverPkc),
                 httpRoutersOptions: serverPkc.httpRoutersOptions,
                 dataPath: temporaryDirectory()
             }

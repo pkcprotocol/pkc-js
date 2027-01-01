@@ -25,6 +25,7 @@ import type { LocalCommunity } from "../../../dist/node/runtime/node/community/l
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
+import { getCommunityIpfsBackend } from "../../../dist/node/runtime/node/community/ipfs-backend/index.js";
 
 describe(`community.start`, async () => {
     let pkc: PKCType;
@@ -100,16 +101,14 @@ describe(`community.start`, async () => {
         await community.delete();
     });
 
-    itSkipIfRpc(`community.start() recovers if kubo API call  fails`, async () => {
+    itSkipIfRpc(`community.start() recovers if its IPFS host fails to write the postUpdates`, async () => {
         const community = (await createSubWithNoChallenge({}, pkc)) as LocalCommunity;
         await community.start();
         await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => typeof community.updatedAt === "number" });
-        const ipfsClient = community._clientsManager.getDefaultKuboRpcClient()!._client;
+        const backend = getCommunityIpfsBackend(community);
 
-        const originalFunc = ipfsClient.files.cp;
-        ipfsClient.files.cp = () => {
-            throw Error("Mocking a failure in copying MFS file in tests");
-        };
+        const failingWrite = vi.spyOn(backend, "writePostUpdatesBucket");
+        failingWrite.mockRejectedValue(Error("Mocking a failure in copying MFS file in tests"));
         publishRandomPost({ communityAddress: community.address, pkc: pkc });
 
         await resolveWhenConditionIsTrue({
@@ -119,7 +118,7 @@ describe(`community.start`, async () => {
         });
         expect(community.startedState).to.equal("failed");
 
-        ipfsClient.files.cp = originalFunc;
+        failingWrite.mockRestore();
 
         await resolveWhenConditionIsTrue({
             toUpdate: community,

@@ -9,7 +9,7 @@ import {
     resolveWhenConditionIsTrue,
     loadAllPages,
     getCommentWithCommentUpdateProps,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishRandomPost,
     forceLocalSubPagesToAlwaysGenerateMultipleChunks,
     publishToModQueueWithDepth,
@@ -34,6 +34,7 @@ import type {
     GetChallengeArgsInput,
     CommunityChallengeSetting
 } from "../../../../dist/node/community/types.js";
+import { isPinnedByHost } from "../../../helpers/community-host.js";
 
 const depthsToTest = [0, 1, 2, 3, 10];
 const pendingApprovalCommentProps = { challengeRequest: { challengeAnswers: { "0": "pending" } } }; // this should get comment to be successful with challenge, thus sending it to modqueue
@@ -49,7 +50,7 @@ for (const commentInPendingApprovalDepth of depthsToTest) {
 
         beforeAll(async () => {
             pkc = await mockPKC();
-            remotePKC = await mockGatewayPKC();
+            remotePKC = await mockReaderOnAnotherNode();
             community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
             community.setMaxListeners(100);
             modSigner = await pkc.createSigner();
@@ -183,12 +184,7 @@ for (const commentInPendingApprovalDepth of depthsToTest) {
         });
 
         itSkipIfRpc(`Pending comment should not be pinned in ipfs node`, async () => {
-            const kuboRpc = Object.values(pkc.clients.kuboRpcClients)[0]._client;
-
-            // Collect all pinned CIDs
-            for await (const pin of kuboRpc.pin.ls()) {
-                expect(pin.cid.toString()).to.not.equal(commentInPendingApproval.cid); // pending comment should not be pinned in kubo
-            }
+            expect(await isPinnedByHost({ pkc, cid: commentInPendingApproval.cid! })).to.be.false;
         });
 
         if (commentInPendingApprovalDepth > 0) {

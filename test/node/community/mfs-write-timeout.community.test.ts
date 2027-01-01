@@ -16,14 +16,15 @@
 
 import { beforeAll, afterAll, expect, it, vi } from "vitest";
 import { mockPKC, createSubWithNoChallenge, resolveWhenConditionIsTrue, publishRandomPost } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // LocalCommunity internals (_clientsManager, _dbHandler) are not reachable over RPC.
-describeSkipIfRpc(`An MFS write timeout does not nuke the community's postUpdates tree`, async () => {
+// Not on a Helia host: An MFS timeout. test/node/community/error.start.community.test.ts covers a failed write on either host
+describeOnKuboHostOnly(`An MFS write timeout does not nuke the community's postUpdates tree`, async () => {
     let pkc: PKCType;
     beforeAll(async () => {
         pkc = await mockPKC();

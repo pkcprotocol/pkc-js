@@ -28,7 +28,6 @@
 // held behind gates so each phase of the exchange can be observed at rest.
 
 import { mockPKC, mockGatewayPKC, generateMockPost, resolveWhenConditionIsTrue } from "../../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
 import { it, beforeAll, afterAll, expect } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
@@ -40,6 +39,7 @@ import type {
     DecryptedChallengeMessageType,
     DecryptedChallengeVerificationMessageType
 } from "../../../../dist/node/pubsub-messages/types.js";
+import { describeOnKuboHostOnly } from "../../../helpers/community-host.js";
 
 const PUBSUB_PROVIDER = "http://localhost:15002/api/v0";
 
@@ -72,7 +72,8 @@ type PublicationWithPubsubHandler = { _handleChallengeExchange: (msg: IpfsHttpCl
 
 // Skipped under RPC: registers an in-process challenge factory via pkc.settings.challenges and taps
 // a non-RPC publisher's pubsub client (an RPC client delegates the whole exchange to the server).
-describeSkipIfRpc("a CHALLENGE delivered twice to the publisher", () => {
+// Not on a Helia host: the publisher's Kubo pubsub is an in-process mock, which the host's real gossipsub never hears
+describeOnKuboHostOnly("a CHALLENGE delivered twice to the publisher", () => {
     let pkc: PKCType;
     let publisherPKC: PKCType;
     let community: LocalCommunity;

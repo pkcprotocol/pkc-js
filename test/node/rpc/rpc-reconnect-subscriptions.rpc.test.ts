@@ -82,7 +82,6 @@ type RpcServerInternals = {
     };
     _httpServer: HTTPServer;
     _pendingDisconnectionCleanups: Set<Promise<void>>;
-    _exportCommunityInstances: Map<string, LocalCommunity>;
     getStartedCommunity: (address: string) => Promise<LocalCommunity>;
 };
 
@@ -533,11 +532,10 @@ describeIfRpc("RPC subscriptions after the websocket auto-reconnects (#425)", ()
                 await pollUntil(() => exportIsDone(exportBeforeDrop), { timeoutMs: 30_000 });
                 expect(exportIsDone(exportBeforeDrop)).toBe(true);
 
-                // Started on the server's canonical export instance rather than with
+                // Started on the server's instance of the community rather than with
                 // community.export(): in backlog mode the client has no connection to call through,
                 // and the completion of either kind only reaches the client over the exports subscription
-                const serverSideExportInstance = serverInternals()._exportCommunityInstances.get(updatingCommunity.address);
-                if (!serverSideExportInstance) throw new Error("Test setup failed: the server has no export instance for the community");
+                const serverSideExportInstance = <LocalCommunity>await serverPKC.createCommunity({ address: updatingCommunity.address });
                 let exportAfterDrop: string | undefined;
                 await runReconnectCase({
                     client,

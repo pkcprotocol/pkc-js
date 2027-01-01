@@ -14,6 +14,7 @@ import fs from "fs";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 describe(`community.delete`, async () => {
     let pkc: PKCType;
@@ -40,7 +41,8 @@ describe(`community.delete`, async () => {
         expectCommunityNotListed({ pkc, publicKey: community.publicKey!, address: community.address });
     });
 
-    itSkipIfRpc(`Deleted community ipfs keys are not listed in ipfs node`, async () => {
+    // Not on a Helia host: its communities' keys are never imported into a keystore
+    itOnKuboHostOnly(`Deleted community ipfs keys are not listed in ipfs node`, async () => {
         const ipfsKeys = await pkc._clientsManager.getDefaultKuboRpcClient()!._client.key.list();
         const localCommunity = community as LocalCommunity;
         const communityKeyExists = ipfsKeys.some((key) => key.name === localCommunity.signer?.ipnsKeyName);

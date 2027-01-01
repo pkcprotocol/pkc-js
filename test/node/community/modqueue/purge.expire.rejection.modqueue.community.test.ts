@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, describe, it } from "vitest";
 import {
     mockPKC,
-    mockGatewayPKC,
+    mockReaderOnAnotherNode,
     publishWithExpectedResult,
     resolveWhenConditionIsTrue,
     publishToModQueueWithDepth,
@@ -14,6 +14,7 @@ import type { LocalCommunity } from "../../../../dist/node/runtime/node/communit
 import type { RpcLocalCommunity } from "../../../../dist/node/community/rpc-local-community.js";
 import type { SignerType } from "../../../../dist/node/signer/types.js";
 import type { CommentUpdateType, CommentUpdatesRow } from "../../../../dist/node/publications/comment/types.js";
+import { hostedPostUpdateSize, isPinnedByHost } from "../../../helpers/community-host.js";
 
 const pendingApprovalCommentProps = { challengeRequest: { challengeAnswers: { "0": "pending" } } };
 
@@ -31,7 +32,7 @@ interface TestContext {
 
 async function createTestContext({ retentionSeconds }: { retentionSeconds?: number } = {}): Promise<TestContext> {
     const pkc = await mockPKC();
-    const remotePKC = await mockGatewayPKC();
+    const remotePKC = await mockReaderOnAnotherNode();
     const community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
     community.setMaxListeners(100);
     await community.start();
@@ -269,10 +270,7 @@ describeSkipIfRpc("purgeDisapprovedCommentsOlderThan expirations", function () {
         });
 
         it("removes the purged comment from kubo pins", async () => {
-            const kuboRpc = Object.values(ctx.pkc.clients.kuboRpcClients)[0]._client;
-            for await (const pin of kuboRpc.pin.ls()) {
-                expect(pin.cid.toString()).to.not.equal(disapprovedComment.cid);
-            }
+            expect(await isPinnedByHost({ pkc: ctx.pkc, cid: disapprovedComment.cid! })).to.be.false;
         });
 
         it("forces parent comment to republish", () => {
@@ -378,10 +376,7 @@ describeSkipIfRpc("purgeDisapprovedCommentsOlderThan expirations", function () {
         });
 
         it("ensures immediately purged comment is not pinned in kubo", async () => {
-            const kuboRpc = Object.values(ctx.pkc.clients.kuboRpcClients)[0]._client;
-            for await (const pin of kuboRpc.pin.ls()) {
-                expect(pin.cid.toString()).to.not.equal(commentCid);
-            }
+            expect(await isPinnedByHost({ pkc: ctx.pkc, cid: commentCid })).to.be.false;
         });
 
         it("forces parent comment to refresh", () => {
@@ -417,18 +412,10 @@ describeSkipIfRpc("purgeDisapprovedCommentsOlderThan expirations", function () {
 
             // The row is stored before its file is written to MFS later in the same cycle, and the file is created
             // before its content is written, so the wait is for a file that has content, not for one that exists
-            const kuboClientBefore = (ctx.community as LocalCommunity)._clientsManager.getDefaultKuboRpcClient()._client;
-            const statPostUpdatesFile = async (): Promise<{ size: number } | undefined> => {
-                try {
-                    return await kuboClientBefore.files.stat(postUpdatesPath);
-                } catch (error) {
-                    if ((error as Error).message === "file does not exist") return undefined;
-                    throw error;
-                }
-            };
             await resolveWhenConditionIsTrue({
                 toUpdate: ctx.community,
-                predicate: async () => ((await statPostUpdatesFile())?.size ?? 0) > 0
+                predicate: async () =>
+                    ((await hostedPostUpdateSize({ community: ctx.community as LocalCommunity, path: postUpdatesPath })) ?? 0) > 0
             });
 
             backdateAllDisapprovals(ctx, disapprovedPost.cid!, retentionSeconds + 10);
@@ -454,13 +441,7 @@ describeSkipIfRpc("purgeDisapprovedCommentsOlderThan expirations", function () {
                 cid: disapprovedPost.cid!
             });
             expect(updateAfter).to.be.undefined;
-            const kuboClientAfter = (ctx.community as LocalCommunity)._clientsManager.getDefaultKuboRpcClient()._client;
-            try {
-                const res = await kuboClientAfter.files.stat(postUpdatesPath);
-                expect.fail("should fail");
-            } catch (error) {
-                expect((error as Error).message).to.equal("file does not exist");
-            }
+            expect(await hostedPostUpdateSize({ community: ctx.community as LocalCommunity, path: postUpdatesPath })).to.be.undefined;
         });
     });
 

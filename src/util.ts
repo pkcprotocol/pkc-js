@@ -1060,6 +1060,23 @@ export async function retryKuboIpfsAdd({
     });
 }
 
+// How long kubo may take to remove the blocks of one call. block.rm needs kubo's GC lock, and waits for every upload
+// in progress on the node to end before it gets it: an upload whose client stopped sending holds it up for as long as
+// that client stays connected. kubo gets this as the request's `timeout` and ends the wait itself; without it the only
+// bound was the hour every request of the client has (issue #748)
+export const BLOCK_RM_TIMEOUT_MS = 60 * 1000;
+
+// Whether kubo ended a request because its `timeout` ran out, or reported so for one block of a block.rm. kubo says
+// "gave up waiting for writes in progress" when the time went on waiting for its GC lock (pkcprotocol/kubo#21)
+export function isKuboTimeoutError(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    return (
+        error.name === "TimeoutError" ||
+        error.message.includes("gave up waiting for writes in progress") ||
+        error.message.includes("context deadline exceeded")
+    );
+}
+
 export async function removeBlocksFromKuboNode({
     ipfsClient: kuboRpcClient,
     log,
@@ -1076,7 +1093,6 @@ export async function removeBlocksFromKuboNode({
     const cidsToRemove = cids.map((cid) => CID.parse(cid));
     const numOfRetries = inputNumOfRetries ?? 3;
 
-    const removedCids: string[] = [];
     return new Promise((resolve, reject) => {
         const operation = retry.operation({
             retries: numOfRetries,
@@ -1085,13 +1101,19 @@ export async function removeBlocksFromKuboNode({
         });
 
         operation.attempt(async (currentAttempt) => {
+            const removedCids: string[] = [];
             try {
-                for await (const cid of kuboRpcClient.block.rm(cidsToRemove, options)) {
-                    removedCids.push(cid.cid.toV0().toString());
+                for await (const removed of kuboRpcClient.block.rm(cidsToRemove, { timeout: BLOCK_RM_TIMEOUT_MS, ...options })) {
+                    // kubo did not get to this block in time, so it is not removed: the caller keeps it for its next try
+                    if (isKuboTimeoutError(removed.error)) continue;
+                    removedCids.push(removed.cid.toV0().toString());
                 }
                 resolve(removedCids);
             } catch (error) {
                 log.error(`Failed attempt ${currentAttempt}/${numOfRetries + 1} to remove blocks from kubo node:`, error);
+
+                // Trying again at once would wait for the same uploads, a timeout at a time: the caller tries later
+                if (isKuboTimeoutError(error)) return reject(error);
 
                 if (operation.retry(error as Error)) return;
 

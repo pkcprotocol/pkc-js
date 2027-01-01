@@ -1,11 +1,13 @@
 import { publishRandomPost, resolveWhenConditionIsTrue, createSubWithNoChallenge, mockPKC } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
-import { it, beforeAll, afterAll, expect } from "vitest";
+import { it, beforeAll, afterAll, expect, vi } from "vitest";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { SignerWithPublicKeyAddress } from "../../../../dist/node/signer/index.js";
 import type { DecryptedChallengeVerificationMessageType } from "../../../../dist/node/pubsub-messages/types.js";
+import { getCommunityIpfsBackend } from "../../../../dist/node/runtime/node/community/ipfs-backend/index.js";
+import { hostedPostUpdateSize } from "../../../helpers/community-host.js";
 
 // Deterministic repro of issue #420: storeCommentModeration commits the purge to the DB, then
 // awaits rmUnneededMfsPaths, and only after that inserts the moderation row, queues the live
@@ -13,7 +15,7 @@ import type { DecryptedChallengeVerificationMessageType } from "../../../../dist
 // ERR_TIMED_OUT_RM_MFS_FILE while repo gc holds kubo's lock) the comment is already gone, but the
 // moderator gets challengeSuccess: false and none of the post-await side effects happen.
 //
-// Skipped under RPC: the test stubs the community-side kubo files.rm and reads LocalCommunity
+// Skipped under RPC: the test stubs the community-side IPFS backend and reads LocalCommunity
 // internals (_dbHandler, _clientsManager, _cidsToUnPin), which is impossible when the community
 // lives in a separate RPC server process.
 describeSkipIfRpc("Purge whose MFS cleanup fails (issue #420)", () => {
@@ -62,18 +64,12 @@ describeSkipIfRpc("Purge whose MFS cleanup fails (issue #420)", () => {
     });
 
     it("A purge stays successful and records its moderation row when the MFS removal throws", async () => {
-        const kuboFiles = community._clientsManager.getDefaultKuboRpcClient()._client.files;
-        const originalRm = kuboFiles.rm.bind(kuboFiles);
-        restoreRm = () => {
-            kuboFiles.rm = originalRm;
-        };
-        let rmCalls = 0;
-        // Any error other than "file does not exist" is rethrown by rmUnneededMfsPaths. This mirrors
-        // kubo's MFS lock contention with repo gc
-        kuboFiles.rm = (async () => {
-            rmCalls++;
-            throw Error("Simulated kubo MFS lock contention (issue #420)");
-        }) as typeof kuboFiles.rm;
+        const backend = getCommunityIpfsBackend(community);
+        // This mirrors kubo's MFS lock contention with repo gc
+        const failingRemoval = vi
+            .spyOn(backend, "removeQueuedTreePaths")
+            .mockRejectedValue(Error("Simulated kubo MFS lock contention (issue #420)"));
+        restoreRm = () => failingRemoval.mockRestore();
 
         const purgeMod = await pkc.createCommentModeration({
             communityAddress: community.address,
@@ -87,12 +83,17 @@ describeSkipIfRpc("Purge whose MFS cleanup fails (issue #420)", () => {
         await purgeMod.publish();
         const { challengeSuccess, reason } = await verification;
         const mfsPathStillQueued = community._mfsPathsToRemove.has(postMfsPath);
+        const removals = failingRemoval.mock.calls.map(([args]) => args);
 
         restoreRm();
         restoreRm = undefined;
         await purgeMod.stop();
 
-        expect(rmCalls, "the purge should have tried to remove the post's postUpdates MFS path").to.be.greaterThan(0);
+        // The purge's own removal is the one with a single attempt. The sync loop's come after it
+        expect(
+            removals.some((args) => args.numOfRetries === 0),
+            "the purge should have asked the community's IPFS host, Kubo or Helia, to remove the post's postUpdates path"
+        ).to.be.true;
         expect(community._dbHandler.commentExistsInDb(post.cid!), "the post should be purged from the DB").to.be.false;
 
         // 1. The purge already happened, so it must not be reported as a failure the moderator cannot retry
@@ -107,15 +108,7 @@ describeSkipIfRpc("Purge whose MFS cleanup fails (issue #420)", () => {
         expect(mfsPathStillQueued, "the failed MFS path should stay queued for the sync loop to retry").to.be.true;
         await resolveWhenConditionIsTrue({
             toUpdate: community,
-            predicate: async () => {
-                try {
-                    await kuboFiles.stat(postMfsPath);
-                    return false;
-                } catch (e) {
-                    expect((e as Error).message).to.equal("file does not exist");
-                    return true;
-                }
-            }
+            predicate: async () => (await hostedPostUpdateSize({ community, path: postMfsPath })) === undefined
         });
 
         // 4. The purge is published: a new record that no longer lists the purged post

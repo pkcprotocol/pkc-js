@@ -405,7 +405,7 @@ export enum messages {
     // Resolver errors
     ERR_FAILED_TO_RESOLVE_TEXT_RECORD = "Failed to resolve text record",
     ERR_NO_CHAIN_PROVIDER_FOR_CHAIN_TICKER = "no chain provider options set for chain ticker",
-    ERR_NO_RESOLVER_FOR_NAME = "No name resolver can handle this address",
+    ERR_NO_RESOLVER_FOR_NAME = "No configured name resolver can handle this name. Add one that does to the nameResolvers option of PKC(), for example @bitsocial/bso-resolver for .bso names",
     ERR_ALL_NAME_RESOLVERS_FAILED = "Every name resolver that can handle this address failed, so the name could not be resolved",
     ERR_DOMAIN_TXT_RECORD_NOT_FOUND = "Domain resolver did not find the text record",
     ERR_DOMAIN_COMMUNITY_ADDRESS_TXT_RECORD_POINT_TO_DIFFERENT_ADDRESS = "community-address text record of domain is pointing to a different address than community.signer.address",
@@ -475,8 +475,10 @@ export enum messages {
     ERR_COMMUNITY_NOT_FOUND = "Community is unknown to this daemon — neither name nor publicKey matches a community",
     ERR_PRIVATE_KEY_EXPORT_NOT_ALLOWED = "The RPC server is configured to disallow exporting community private keys (allowPrivateKeyExport=false). To export with includePrivateKey=true, restart the RPC server with allowPrivateKeyExport=true",
     ERR_EXPORT_PATH_NOT_SUPPORTED_OVER_RPC = "exportPath is only supported in embedded mode; download from the record's url instead",
-    ERR_EXPORT_PATH_TARGETS_LIVE_DB = "exportPath resolves to the live community database; refusing to overwrite it",
+    ERR_EXPORT_PATH_TARGETS_LIVE_DB = "exportPath is in the directory of the live community databases; refusing to overwrite one",
     ERR_EXPORT_CANCELLED = "Community export was cancelled via AbortSignal",
+    ERR_EXPORT_COMMUNITY_DELETED = "Community export was cancelled because the community was deleted",
+    ERR_EXPORT_SETTINGS_CHANGED = "Community export was cancelled because the RPC server's settings were changed. Export again",
     ERR_EXPORT_BACKUP_FAILED = "Community export failed during the sqlite backup",
     ERR_DOWNLOAD_EXPORT_ID_NOT_FOUND = "No export with that exportId exists on this RPC server",
 

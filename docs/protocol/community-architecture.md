@@ -33,6 +33,7 @@ The `CommunityIpfsType` record is what gets published to IPNS. It's the communit
 - `encryption`: public key for encrypted challenge exchanges
 - `posts`: pre-loaded first pages + `pageCids` for pagination
 - `stats`: hourly/daily/weekly/monthly/yearly/all-time post, reply, and active user counts
+  - An active user is a signer key: the key a comment in the pages is signed with, or the key that signed a vote. With `features.pseudonymityMode` the comment's key is the alias the community gave it, so every alias counts as a user (one per thread with `per-post`, one per comment with `per-reply`) and an author who also votes counts once more under their own key. The counts never follow an alias back to its author: that would tell readers which aliases are one person.
 - `createdAt`, `updatedAt`, `protocolVersion`, `signature`
 
 ## State Machines

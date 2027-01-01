@@ -1,6 +1,5 @@
 import { mockPKC, publishRandomPost, createSubWithNoChallenge, resolveWhenConditionIsTrue } from "../../../dist/node/test/test-util.js";
 import { timestamp } from "../../../dist/node/util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { beforeAll, afterAll, afterEach, it, expect, vi } from "vitest";
 import {
@@ -16,6 +15,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // Issue #590: a loading.update CI run timed out in every config. The fixture community's bucket swap was
 // reported as done by Kubo and the bucket was then gone from MFS (the ipfs/kubo#11494 family), so
@@ -34,7 +34,8 @@ const ignoreMissingMfsPath = (error: unknown): void => {
     if (!(error instanceof Error && error.message.includes("file does not exist"))) throw error;
 };
 
-describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that Kubo reported as done", () => {
+// Not on a Helia host: A bucket lost from MFS after Kubo reported it written. A Helia host has no MFS: its tree is a row in its database
+describeOnKuboHostOnly("postUpdates bucket that vanishes from MFS after a swap that Kubo reported as done", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let postA: Comment;
@@ -475,7 +476,8 @@ describeSkipIfRpc("postUpdates bucket that vanishes from MFS after a swap that K
 //
 // RPC skipped: the test calls the low-level purge cleanup on a LocalCommunity and reaches into its kubo client,
 // neither of which exists on the RPC community wrapper.
-describeSkipIfRpc("postUpdates bucket whose only post was purged", () => {
+// Not on a Helia host: A bucket lost from MFS after Kubo reported it written. A Helia host has no MFS: its tree is a row in its database
+describeOnKuboHostOnly("postUpdates bucket whose only post was purged", () => {
     let pkc: PKCType;
     let community: LocalCommunity;
 

@@ -5,13 +5,13 @@ import {
     resolveWhenConditionIsTrue,
     forceLocalSubPagesToAlwaysGenerateMultipleChunks
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import { beforeAll, afterAll, it, expect } from "vitest";
 import { calculateLocalMfsPathForCommentUpdate } from "../../../dist/node/runtime/node/community/local-community/comment-updates.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
 import type Database from "better-sqlite3";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // Issue #636. The v49 -> v50 migration purges the comments signed for a `.eth` community name. The migration test
 // (v49-to-v50.migration.db.community.test.ts) checks what the migration queues for cleanup, on an in-memory database
@@ -51,7 +51,8 @@ const UPGRADES_THAT_PURGE = [
     }
 ];
 
-describeSkipIfRpc.each(UPGRADES_THAT_PURGE)("$title", ({ markPostAndStampVersion }) => {
+// Not on a Helia host: No community hosted on Helia has a database as old as v49
+describeOnKuboHostOnly.each(UPGRADES_THAT_PURGE)("$title", ({ markPostAndStampVersion }) => {
     let pkc: PKCType;
     let community: LocalCommunity;
     let purgedPostCid: string;
@@ -173,7 +174,8 @@ describeSkipIfRpc.each(UPGRADES_THAT_PURGE)("$title", ({ markPostAndStampVersion
 // its first publish cycle had cleaned up lost it, and the purged post's update file stayed in postUpdates for good.
 // The queue is now stored with the community's state before the migration changes anything.
 // RPC skipped: same reason as above.
-describeSkipIfRpc("v49 → v50 DB migration: a process that dies during the upgrade still cleans up (#636)", () => {
+// Not on a Helia host: No community hosted on Helia has a database as old as v49
+describeOnKuboHostOnly("v49 → v50 DB migration: a process that dies during the upgrade still cleans up (#636)", () => {
     let pkc: PKCType;
     const started: LocalCommunity[] = [];
 

@@ -27,6 +27,9 @@ import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { CommentIpfsWithCidDefined } from "../../../dist/node/publications/comment/types.js";
+import { CID } from "multiformats/cid";
+import { unixfs } from "@helia/unixfs";
+import { itOnKuboHostOnly } from "../../helpers/community-host.js";
 
 const CID_PATTERN = /\b(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z2-7]{56})\b/g;
 
@@ -36,10 +39,27 @@ function kuboClientOf(pkc: PKCType): KuboClient {
     return pkc.clients.kuboRpcClients[Object.keys(pkc.clients.kuboRpcClients)[0]]._client;
 }
 
+// On a Helia host: the owners, one per community, that hold what trackPins() saw held
+const ownersOfHolds = new Set<string>();
+
 // Records the cid of every add and block.put that asked for a pin. The Kubo node is shared with every
 // other suite, so "all pins of the node" says nothing; "what this PKC pinned" is the set to judge.
 function trackPins(pkc: PKCType): Map<string, string> {
     const pinned = new Map<string, string>(); // cid -> the start of what was pinned, to name a leak in the failure message
+    const heliaHost = Object.values(pkc.clients.libp2pJsClients)[0]?._host;
+    if (heliaHost) {
+        const { owned } = heliaHost.storage;
+        const originalHold = owned.hold.bind(owned);
+        owned.hold = (args: Parameters<typeof originalHold>[0]) => {
+            // The postUpdates tree has an owner of its own, and is not in the bookkeeping this suite is about
+            if (!args.owner.endsWith(":postUpdates")) {
+                pinned.set(args.cid.toString(), "");
+                ownersOfHolds.add(args.owner);
+            }
+            return originalHold(args);
+        };
+        return pinned;
+    }
     const startOf = (content: unknown) =>
         (typeof content === "string" ? content : content instanceof Uint8Array ? new TextDecoder().decode(content) : String(content)).slice(
             0,
@@ -72,14 +92,27 @@ function forceEveryPageIntoItsOwnBlock(community: LocalCommunity) {
     generator.generateReplyPages = (comment) => replyPages(comment, 1);
 }
 
-async function isPinned(client: KuboClient, cid: string): Promise<boolean> {
+async function isPinned(pkc: PKCType, cid: string): Promise<boolean> {
+    const heliaHost = Object.values(pkc.clients.libp2pJsClients)[0]?._host;
+    // By any community of the node, as a pin of Kubo's is not one community's either
+    if (heliaHost) return [...ownersOfHolds].some((owner) => heliaHost.storage.owned.isHeld({ owner, cid: CID.parse(cid) }));
     try {
-        for await (const _pin of client.pin.ls({ paths: cid, type: "recursive" })) return true;
+        for await (const _pin of kuboClientOf(pkc).pin.ls({ paths: cid, type: "recursive" })) return true;
         return false;
     } catch (e) {
         if ((<Error>e).message.includes("is not pinned")) return false;
         throw e;
     }
+}
+
+// The start of what a Helia host held, read from its blocks, which outlive the hold by an hour
+async function startOfHeldContent(pkc: PKCType, cid: string): Promise<string> {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of unixfs({ blockstore: Object.values(pkc.clients.libp2pJsClients)[0]._host!.storage.owned }).cat(
+        CID.parse(cid)
+    ))
+        chunks.push(chunk);
+    return Buffer.concat(chunks).toString().slice(0, 90);
 }
 
 // Every cid the stopped community's database names: its comments, the reply pages its CommentUpdate rows
@@ -118,14 +151,14 @@ async function findLeakedPins({ pkc, address, pinned }: { pkc: PKCType; address:
     } finally {
         db.close();
     }
-    const client = kuboClientOf(pkc);
     const leaked: string[] = [];
     const namedButNotPinned: string[] = [];
-    for (const [cid, content] of pinned) {
+    for (const [cid, trackedContent] of pinned) {
+        const content = trackedContent || (await startOfHeldContent(pkc, cid));
         // The two pubsub topic blocks a community provides are derived from its key, not stored: a fixed
         // pair per community that a later start pins again and delete() unpins, so not a leak while it exists
         if (content.startsWith("floodsub:")) continue;
-        const stillPinned = await isPinned(client, cid);
+        const stillPinned = await isPinned(pkc, cid);
         // A stats record is a handful of counters with nothing of the community in it, so communities of other suites
         // running against the same node publish the very same block (every new community starts from the all-zero
         // one, and any two with the same counts share theirs) and can pin or unpin it at any moment. Its pin says
@@ -335,15 +368,15 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
         const published = [community.updateCid!, community.statsCid!, ...Object.values(community.posts.pageCids)];
         await community.stop();
 
-        const client = kuboClientOf(pkc);
         const notPinned: string[] = [];
-        for (const cid of published) if (!(await isPinned(client, cid))) notPinned.push(cid);
+        for (const cid of published) if (!(await isPinned(pkc, cid))) notPinned.push(cid);
         expect(notPinned, "cids of the published record that are not pinned anymore").to.deep.equal([]);
     });
 
     // A purge leaves blocks for the cycle to remove from Kubo once its record is published. When Kubo refuses, the
     // record is out already: the cycle must still store the state that names it, or its pins are named by nothing.
-    it("after kubo refuses to remove the blocks of a purge, once the record is published", async () => {
+    // Not on a Helia host: stubs Kubo's block.rm
+    itOnKuboHostOnly("after kubo refuses to remove the blocks of a purge, once the record is published", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         await publishPostWithReply(community, pkc);
 
@@ -371,95 +404,103 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     // The cycle stores a comment's new reply pages before it publishes the record that names them. While publishing
     // keeps failing, the record readers have is the last one that went out, and it names the old pages: they are
     // superseded for readers only from the next successful publish, however long that takes.
-    it("keeps the reply pages of the last published record pinned while publishing keeps failing, past the grace period", async () => {
-        const community = await startCommunityWithPagesInBlocks(pkc);
-        const { post } = await publishPostWithReply(community, pkc);
-        const replyPagesOf = (cid: string): string[] => {
-            const db = new Database(path.join(pkc.dataPath!, "communities", community.address), { readonly: true });
+    // Not on a Helia host: stubs Kubo's name.publish
+    itOnKuboHostOnly(
+        "keeps the reply pages of the last published record pinned while publishing keeps failing, past the grace period",
+        async () => {
+            const community = await startCommunityWithPagesInBlocks(pkc);
+            const { post } = await publishPostWithReply(community, pkc);
+            const replyPagesOf = (cid: string): string[] => {
+                const db = new Database(path.join(pkc.dataPath!, "communities", community.address), { readonly: true });
+                try {
+                    const row = db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(cid) as { replies: string };
+                    return Object.values(JSON.parse(row.replies) as Record<string, { allPageCids?: string[] }>).flatMap(
+                        (sort) => sort.allPageCids ?? []
+                    );
+                } finally {
+                    db.close();
+                }
+            };
+            const pagesOfPublishedRecord = replyPagesOf(post.cid!);
+            expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
+
+            const client = kuboClientOf(pkc);
+            const namePublish = client.name.publish;
+            let failedPublishes = 0;
+            client.name.publish = (async () => {
+                failedPublishes++;
+                throw Error("pin-set invariant test: the IPNS publish fails");
+            }) as typeof client.name.publish;
+            community.on("error", () => {});
+            const failedPublishesReach = (count: number) =>
+                vi.waitFor(() => expect(failedPublishes).to.be.at.least(count), { timeout: 60_000, interval: 100 });
             try {
-                const row = db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(cid) as { replies: string };
-                return Object.values(JSON.parse(row.replies) as Record<string, { allPageCids?: string[] }>).flatMap(
-                    (sort) => sort.allPageCids ?? []
+                await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+                await failedPublishesReach(1);
+                expect(replyPagesOf(post.cid!), "the failed cycle should have stored new reply pages").to.not.deep.equal(
+                    pagesOfPublishedRecord
                 );
+
+                // more than the grace period later, and publishing still fails
+                vi.useFakeTimers({ toFake: ["Date"] });
+                vi.setSystemTime(Date.now() + 31 * 60 * 1000);
+                const failedSoFar = failedPublishes;
+                await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
+                await failedPublishesReach(failedSoFar + 2); // a whole cycle has started and ended since the clock moved
+
+                const notPinned: string[] = [];
+                for (const cid of pagesOfPublishedRecord) if (!(await isPinned(pkc, cid))) notPinned.push(cid);
+                expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
             } finally {
-                db.close();
+                vi.useRealTimers();
+                client.name.publish = namePublish;
+                await community.stop();
             }
-        };
-        const pagesOfPublishedRecord = replyPagesOf(post.cid!);
-        expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
-
-        const client = kuboClientOf(pkc);
-        const namePublish = client.name.publish;
-        let failedPublishes = 0;
-        client.name.publish = (async () => {
-            failedPublishes++;
-            throw Error("pin-set invariant test: the IPNS publish fails");
-        }) as typeof client.name.publish;
-        community.on("error", () => {});
-        const failedPublishesReach = (count: number) =>
-            vi.waitFor(() => expect(failedPublishes).to.be.at.least(count), { timeout: 60_000, interval: 100 });
-        try {
-            await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
-            await failedPublishesReach(1);
-            expect(replyPagesOf(post.cid!), "the failed cycle should have stored new reply pages").to.not.deep.equal(
-                pagesOfPublishedRecord
-            );
-
-            // more than the grace period later, and publishing still fails
-            vi.useFakeTimers({ toFake: ["Date"] });
-            vi.setSystemTime(Date.now() + 31 * 60 * 1000);
-            const failedSoFar = failedPublishes;
-            await publishRandomReply({ parentComment: post as CommentIpfsWithCidDefined, pkc });
-            await failedPublishesReach(failedSoFar + 2); // a whole cycle has started and ended since the clock moved
-
-            const notPinned: string[] = [];
-            for (const cid of pagesOfPublishedRecord) if (!(await isPinned(client, cid))) notPinned.push(cid);
-            expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
-        } finally {
-            vi.useRealTimers();
-            client.name.publish = namePublish;
-            await community.stop();
         }
-    });
+    );
 
     // A migration rebuilds every CommentUpdate row, so the rows stop naming the reply pages the published record
     // names. stop() unpins what is waiting without the grace period, but those were never superseded for readers.
-    it("keeps the pages of the published record pinned when the community stops after a migration and before it publishes", async () => {
-        const beforeMigration = await startCommunityWithPagesInBlocks(pkc);
-        const { post } = await publishPostWithReply(beforeMigration, pkc);
-        await beforeMigration.stop();
-        const db = new Database(path.join(pkc.dataPath!, "communities", beforeMigration.address));
-        const replies = (db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(post.cid) as { replies: string }).replies;
-        const pagesOfPublishedRecord = Object.values(JSON.parse(replies) as Record<string, { allPageCids?: string[] }>).flatMap(
-            (sort) => sort.allPageCids ?? []
-        );
-        db.pragma(`user_version = ${env.DB_VERSION - 1}`);
-        db.close();
-        expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
+    // Not on a Helia host: stubs Kubo's name.publish
+    itOnKuboHostOnly(
+        "keeps the pages of the published record pinned when the community stops after a migration and before it publishes",
+        async () => {
+            const beforeMigration = await startCommunityWithPagesInBlocks(pkc);
+            const { post } = await publishPostWithReply(beforeMigration, pkc);
+            await beforeMigration.stop();
+            const db = new Database(path.join(pkc.dataPath!, "communities", beforeMigration.address));
+            const replies = (db.prepare("SELECT replies FROM commentUpdates WHERE cid = ?").get(post.cid) as { replies: string }).replies;
+            const pagesOfPublishedRecord = Object.values(JSON.parse(replies) as Record<string, { allPageCids?: string[] }>).flatMap(
+                (sort) => sort.allPageCids ?? []
+            );
+            db.pragma(`user_version = ${env.DB_VERSION - 1}`);
+            db.close();
+            expect(pagesOfPublishedRecord.length, "the post should have reply pages in blocks").to.be.greaterThan(0);
 
-        const client = kuboClientOf(pkc);
-        const namePublish = client.name.publish;
-        let failedPublishes = 0;
-        client.name.publish = (async () => {
-            failedPublishes++;
-            throw Error("pin-set invariant test: the IPNS publish fails");
-        }) as typeof client.name.publish;
-        try {
-            await nextSecond();
-            const afterMigration = (await pkc.createCommunity({ address: beforeMigration.address })) as LocalCommunity;
-            forceEveryPageIntoItsOwnBlock(afterMigration);
-            afterMigration.on("error", () => {});
-            await afterMigration.start();
-            await vi.waitFor(() => expect(failedPublishes).to.be.at.least(1), { timeout: 60_000, interval: 100 });
-            await afterMigration.stop();
-        } finally {
-            client.name.publish = namePublish;
+            const client = kuboClientOf(pkc);
+            const namePublish = client.name.publish;
+            let failedPublishes = 0;
+            client.name.publish = (async () => {
+                failedPublishes++;
+                throw Error("pin-set invariant test: the IPNS publish fails");
+            }) as typeof client.name.publish;
+            try {
+                await nextSecond();
+                const afterMigration = (await pkc.createCommunity({ address: beforeMigration.address })) as LocalCommunity;
+                forceEveryPageIntoItsOwnBlock(afterMigration);
+                afterMigration.on("error", () => {});
+                await afterMigration.start();
+                await vi.waitFor(() => expect(failedPublishes).to.be.at.least(1), { timeout: 60_000, interval: 100 });
+                await afterMigration.stop();
+            } finally {
+                client.name.publish = namePublish;
+            }
+
+            const notPinned: string[] = [];
+            for (const cid of pagesOfPublishedRecord) if (!(await isPinned(pkc, cid))) notPinned.push(cid);
+            expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
         }
-
-        const notPinned: string[] = [];
-        for (const cid of pagesOfPublishedRecord) if (!(await isPinned(client, cid))) notPinned.push(cid);
-        expect(notPinned, "reply pages of the published record that are not pinned anymore").to.deep.equal([]);
-    });
+    );
 
     it("after a restart, once the restarted community has superseded the pages of the first run", async () => {
         const firstRun = await startCommunityWithPagesInBlocks(pkc);
@@ -499,7 +540,8 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     // The posts of a slice are calculated at the same time, and so are their reply pages' adds to Kubo. When one add
     // gives up (Kubo refusing it through every retry), the cycle fails while the add of another post's page is still
     // on its way, and that add pins its page after stop() has unpinned the pins the failed cycle left behind.
-    it("after a failed cycle whose sibling page add lands after stop() has unpinned what the cycle left", async () => {
+    // Not on a Helia host: stubs Kubo's add
+    itOnKuboHostOnly("after a failed cycle whose sibling page add lands after stop() has unpinned what the cycle left", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         const { post: refusedPost } = await publishPostWithReply(community, pkc);
         const { post: heldPost } = await publishPostWithReply(community, pkc);
@@ -574,7 +616,8 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     // Kubo can apply a name.publish and still answer with an error (its routing put failing after the local record
     // was stored, or the response not arriving). Readers resolving the name are then pointed at that record, so the
     // next cycle must not unpin it as a pin nothing came to name: only a newer record supersedes it, with its grace.
-    it("keeps the record of a publish that errored after Kubo applied it pinned through the next cycle", async () => {
+    // Not on a Helia host: stubs Kubo's name.publish
+    itOnKuboHostOnly("keeps the record of a publish that errored after Kubo applied it pinned through the next cycle", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         const { post } = await publishPostWithReply(community, pkc);
 
@@ -611,7 +654,7 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             client.name.publish = publishBefore;
         }
         expect(
-            await isPinned(client, appliedButErrored!),
+            await isPinned(pkc, appliedButErrored!),
             "the record Kubo published was unpinned before its grace period as a newer record's predecessor"
         ).to.equal(true);
         await community.stop();
@@ -620,61 +663,66 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
     // A block can come back: stats return to counts the community had a minute ago, and the stats block it superseded
     // then, still queued with its grace period, is named by the new record again. When Kubo applies that record's
     // publish and answers with an error, the block must wait for the next publish that succeeds like the rest of it.
-    it("keeps a block a record names again pinned after its publish errored once Kubo applied it, while it was superseded", async () => {
-        const community = await startCommunityWithPagesInBlocks(pkc);
-        await publishPostWithReply(community, pkc);
-        const client = kuboClientOf(pkc);
-        const supersededStatsCid = community.statsCid!;
-        let supersededStatsText = "";
-        for await (const chunk of client.cat(supersededStatsCid)) supersededStatsText += new TextDecoder().decode(chunk);
-        const supersededStats = JSON.parse(supersededStatsText);
+    // Not on a Helia host: stubs Kubo's name.publish
+    itOnKuboHostOnly(
+        "keeps a block a record names again pinned after its publish errored once Kubo applied it, while it was superseded",
+        async () => {
+            const community = await startCommunityWithPagesInBlocks(pkc);
+            await publishPostWithReply(community, pkc);
+            const client = kuboClientOf(pkc);
+            const supersededStatsCid = community.statsCid!;
+            let supersededStatsText = "";
+            for await (const chunk of client.cat(supersededStatsCid)) supersededStatsText += new TextDecoder().decode(chunk);
+            const supersededStats = JSON.parse(supersededStatsText);
 
-        // A second post: the next record has other stats, and the first stats block is queued with its grace period
-        await publishRandomPost({ communityAddress: community.address, pkc });
-        await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.statsCid !== supersededStatsCid });
-
-        vi.spyOn(community._dbHandler, "queryCommunityStats").mockReturnValue(supersededStats);
-        const publishBefore = client.name.publish;
-        let appliedButErrored: string | undefined;
-        client.name.publish = (async (...args: Parameters<KuboClient["name"]["publish"]>) => {
-            if (appliedButErrored === undefined) {
-                await publishBefore(...args);
-                appliedButErrored = String(args[0]).replace(/^\/ipfs\//, "");
-            }
-            // every publish after it fails without reaching Kubo, so the community stops before one succeeds
-            throw Error("pin-set invariant test: kubo applied the publish and answered with an error");
-        }) as KuboClient["name"]["publish"];
-        community.on("error", () => {});
-        try {
+            // A second post: the next record has other stats, and the first stats block is queued with its grace period
             await publishRandomPost({ communityAddress: community.address, pkc });
-            await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
-            let recordText = "";
-            for await (const chunk of client.cat(appliedButErrored!)) recordText += new TextDecoder().decode(chunk);
-            expect(JSON.parse(recordText).statsCid, "the record Kubo applied names the superseded stats block again").to.equal(
-                supersededStatsCid
-            );
-            await community.stop();
-        } finally {
-            client.name.publish = publishBefore;
-            vi.restoreAllMocks();
+            await resolveWhenConditionIsTrue({ toUpdate: community, predicate: async () => community.statsCid !== supersededStatsCid });
+
+            vi.spyOn(community._dbHandler, "queryCommunityStats").mockReturnValue(supersededStats);
+            const publishBefore = client.name.publish;
+            let appliedButErrored: string | undefined;
+            client.name.publish = (async (...args: Parameters<KuboClient["name"]["publish"]>) => {
+                if (appliedButErrored === undefined) {
+                    await publishBefore(...args);
+                    appliedButErrored = String(args[0]).replace(/^\/ipfs\//, "");
+                }
+                // every publish after it fails without reaching Kubo, so the community stops before one succeeds
+                throw Error("pin-set invariant test: kubo applied the publish and answered with an error");
+            }) as KuboClient["name"]["publish"];
+            community.on("error", () => {});
+            try {
+                await publishRandomPost({ communityAddress: community.address, pkc });
+                await vi.waitFor(() => expect(appliedButErrored).to.be.a("string"), { timeout: 60_000, interval: 100 });
+                let recordText = "";
+                for await (const chunk of client.cat(appliedButErrored!)) recordText += new TextDecoder().decode(chunk);
+                expect(JSON.parse(recordText).statsCid, "the record Kubo applied names the superseded stats block again").to.equal(
+                    supersededStatsCid
+                );
+                await community.stop();
+            } finally {
+                client.name.publish = publishBefore;
+                vi.restoreAllMocks();
+            }
+            expect(
+                await isPinned(pkc, supersededStatsCid),
+                "the stats block of the record Kubo published was unpinned while the record names it"
+            ).to.equal(true);
         }
-        expect(
-            await isPinned(client, supersededStatsCid),
-            "the stats block of the record Kubo published was unpinned while the record names it"
-        ).to.equal(true);
-    });
+    );
 
     it("after delete(), nothing the community pinned is still pinned", async () => {
         const community = await startCommunityWithPagesInBlocks(pkc);
         await publishPostWithReply(community, pkc);
         await community.delete();
 
-        const client = kuboClientOf(pkc);
         const stillPinned: string[] = [];
         // the all-zero stats block of a new community is the same block for every community on the node (see
         // findLeakedPins), so another suite can be holding it
-        for (const [cid, content] of pinned)
-            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
+        for (const [cid, trackedContent] of pinned) {
+            const content = trackedContent || (await startOfHeldContent(pkc, cid));
+            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(pkc, cid))) stillPinned.push(`${cid} ${content}`);
+        }
         expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
 
@@ -699,9 +747,8 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             vi.restoreAllMocks();
         }
 
-        const client = kuboClientOf(pkc);
         const stillPinned: string[] = [];
-        for (const cid of cidsOfTheRecord) if (await isPinned(client, cid)) stillPinned.push(cid);
+        for (const cid of cidsOfTheRecord) if (await isPinned(pkc, cid)) stillPinned.push(cid);
         expect(stillPinned, "cids of the last record still pinned after the community was deleted").to.deep.equal([]);
     });
 
@@ -734,10 +781,11 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             dbHandler.queryEveryUnreferencedPin = queryEveryUnreferencedPin;
         }
 
-        const client = kuboClientOf(pkc);
         const stillPinned: string[] = [];
-        for (const [cid, content] of pinned)
-            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(client, cid))) stillPinned.push(`${cid} ${content}`);
+        for (const [cid, trackedContent] of pinned) {
+            const content = trackedContent || (await startOfHeldContent(pkc, cid));
+            if (!content.startsWith('{"allActiveUserCount"') && (await isPinned(pkc, cid))) stillPinned.push(`${cid} ${content}`);
+        }
         expect(stillPinned.length, `cids still pinned after the community was deleted:\n${stillPinned.join("\n")}\n`).to.equal(0);
     });
 
@@ -771,9 +819,8 @@ describeSkipIfRpc("pin-set invariant: a stopped community's pins are all account
             dbHandler.queryEveryUnreferencedPin = queryEveryUnreferencedPin;
         }
 
-        const client = kuboClientOf(pkc);
         const stillPinned: string[] = [];
-        for (const cid of postsPageCids) if (await isPinned(client, cid)) stillPinned.push(cid);
+        for (const cid of postsPageCids) if (await isPinned(pkc, cid)) stillPinned.push(cid);
         expect(stillPinned, "posts pages still pinned after the community was deleted").to.deep.equal([]);
     });
 });

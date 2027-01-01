@@ -6,12 +6,12 @@ import {
     publishWithExpectedResult,
     resolveWhenConditionIsTrue
 } from "../../../dist/node/test/test-util.js";
-import { describeSkipIfRpc } from "../../helpers/conditional-tests.js";
 import type { PKC } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import type { Comment } from "../../../dist/node/publications/comment/comment.js";
 import type { SignerWithPublicKeyAddress } from "../../../dist/node/signer/index.js";
 import type { CommentUpdateType } from "../../../dist/node/publications/comment/types.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -24,7 +24,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 // Skipped under RPC: the test instruments LocalCommunity internals (the community's kubo files API
 // and its MFS tree), which is impossible when the community lives in a
 // separate RPC server process.
-describeSkipIfRpc("postUpdates bucket built in node and swapped into MFS (issues #471, #556)", () => {
+// Not on a Helia host: Swapping a staged bucket into place is how MFS is written. A Helia host changes its tree in one transaction
+describeOnKuboHostOnly("postUpdates bucket built in node and swapped into MFS (issues #471, #556)", () => {
     let pkc: PKC;
     let community: LocalCommunity;
     let moderatorSigner: SignerWithPublicKeyAddress;

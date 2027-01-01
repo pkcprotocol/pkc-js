@@ -1,4 +1,4 @@
-import { ipnsNameToIpnsOverPubsubTopic } from "../../../../util.js";
+import { ipnsNameToIpnsOverPubsubTopic, pubsubTopicToDhtKeyCid } from "../../../../util.js";
 import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
 import type { LocalCommunity } from "../local-community.js";
 import { challengeExchangePubsubTopic } from "./comment-updates.js";
@@ -44,6 +44,11 @@ export async function listenToIncomingRequests(community: LocalCommunity) {
     }
     if (!topic) return;
 
+    // A libp2p-js node waits for a peer on a topic before it subscribes, unless it hosts the topic. A topic the community
+    // changed to while running is not announced yet, and nobody can be on it: the cycle that publishes it comes after this.
+    // Kubo announces a topic itself when it joins it
+    if (libp2pJsClient && !libp2pJsClient._host?.hostedTopics.has(pubsubTopicToDhtKeyCid(topic).toString()))
+        await providePubsubTopicRoutingCidsIfNeeded(community, true);
     await community._clientsManager.pubsubUnsubscribe(topic, community.handleChallengeExchange); // Make sure it's not hanging
     await community._clientsManager.pubsubSubscribe(topic, community.handleChallengeExchange);
     if (kuboPubsubClient) community._clientsManager.updateKuboRpcPubsubState("waiting-challenge-requests", kuboPubsubClient.url);

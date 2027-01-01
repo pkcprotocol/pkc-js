@@ -2,6 +2,7 @@ import { clone, keys } from "remeda";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import { LRUCache } from "../../../../lru-cache.js";
 import { PKCError } from "../../../../pkc-error.js";
+import { messages } from "../../../../errors.js";
 import env from "../../../../version.js";
 import { pubsubTopicToDhtKey, sleepUntilTimeoutOrAbort } from "../../../../util.js";
 import { getCommunityIpfsBackend } from "../ipfs-backend/index.js";
@@ -24,6 +25,7 @@ import {
 import { LocalCommunity } from "../local-community.js";
 import { classifyDbFault, MAX_CONSECUTIVE_IO_ERRORS } from "./db-fault.js";
 import { findProcessStartedCommunity, processStartedCommunities, syncProcessStartedCommunity } from "./registry.js";
+import { exportsStateOf, loadExportsFromKeyv } from "./export.js";
 import { syncPageSortsWithRegistry } from "./registry-sync.js";
 import { communityChallengePubsubTopic } from "./comment-updates.js";
 import {
@@ -388,7 +390,7 @@ async function startCommunity({ community, giveUpKind }: { community: LocalCommu
         await community._dbHandler.initDbIfNeeded();
         await community._dbHandler.createOrMigrateTablesIfNeeded();
         await updateInstanceStateWithDbState(community); // sync in-memory state after potential migration
-        await community._loadExportsFromKeyv();
+        loadExportsFromKeyv(community);
 
         await setChallengesToDefaultIfNotDefined(community, log);
         // A challenge that cannot be loaded (its package uninstalled, its path gone) can never run, so the community
@@ -527,13 +529,13 @@ export async function initMirroringStartedOrUpdatingCommunity(community: LocalCo
     community._mirroredStartedOrUpdatingCommunity.community.on("challenge", community._mirroredStartedOrUpdatingCommunity.challenge);
 
     const clientKeys = keys(community.clients);
-    for (const clientType of clientKeys)
-        if (community.clients[clientType])
-            for (const clientUrl of Object.keys(community.clients[clientType]))
-                if (clientUrl in community._mirroredStartedOrUpdatingCommunity.community.clients[clientType])
-                    community.clients[clientType][clientUrl].mirror(
-                        community._mirroredStartedOrUpdatingCommunity.community.clients[clientType][clientUrl]
-                    );
+    for (const clientType of clientKeys) {
+        // The other PKC may have no clients of this type at all: one hosts on Kubo and the other on its libp2p-js node
+        const mirroredClients = community._mirroredStartedOrUpdatingCommunity.community.clients[clientType];
+        if (!community.clients[clientType] || !mirroredClients) continue;
+        for (const clientUrl of Object.keys(community.clients[clientType]))
+            if (clientUrl in mirroredClients) community.clients[clientType][clientUrl].mirror(mirroredClients[clientUrl]);
+    }
     if (startedCommunity.updateCid)
         await community.initInternalCommunityAfterFirstUpdateNoMerge(startedCommunity.toJSONInternalAfterFirstUpdate());
     else await community.initInternalCommunityBeforeFirstUpdateNoMerge(startedCommunity.toJSONInternalBeforeFirstUpdate());
@@ -861,6 +863,22 @@ async function deleteCommunityWithinOperation(community: LocalCommunity) {
 
     if (community.state === "updating" || community.state === "started") await stopWithinOperation(community);
 
+    // Nobody may start an export of a community that goes away, and the DB can't be moved while one copies it. The
+    // backups made before stay on disk
+    const exportsState = exportsStateOf(community);
+    const exportsDeletion = exportsState?.beginDeletion();
+    let deleted = false;
+    try {
+        await exportsState?.cancelRunning({ code: "ERR_EXPORT_COMMUNITY_DELETED", message: messages.ERR_EXPORT_COMMUNITY_DELETED });
+        await deleteStoppedCommunity(community);
+        deleted = true;
+    } finally {
+        exportsDeletion?.end({ deleted });
+    }
+}
+
+async function deleteStoppedCommunity(community: LocalCommunity) {
+    const log = community._log;
     const backend = getCommunityIpfsBackend(community);
     await backend.removeSignerKey({ community, log });
     // Also for a community that was not started here: the stop() above cancels only what this instance published, and

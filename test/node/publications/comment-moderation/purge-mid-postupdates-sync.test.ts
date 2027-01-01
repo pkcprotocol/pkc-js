@@ -3,14 +3,17 @@ import {
     publishWithExpectedResult,
     resolveWhenConditionIsTrue,
     createSubWithNoChallenge,
-    mockPKC
+    mockPKC,
+    isHeliaHostTestMode
 } from "../../../../dist/node/test/test-util.js";
 import { describeSkipIfRpc } from "../../../helpers/conditional-tests.js";
-import { describe, it, beforeAll, afterAll, expect } from "vitest";
+import { describe, it, beforeAll, afterAll, expect, vi } from "vitest";
 import type { PKC } from "../../../../dist/node/pkc/pkc.js";
 import type { Comment } from "../../../../dist/node/publications/comment/comment.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { SignerWithPublicKeyAddress } from "../../../../dist/node/signer/index.js";
+import { getCommunityIpfsBackend } from "../../../../dist/node/runtime/node/community/ipfs-backend/index.js";
+import { hostedPostUpdateSize } from "../../../helpers/community-host.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -59,17 +62,9 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
         expect(postUpdatesBuckets.length).to.equal(1);
         postMfsPath = `/${community.address}/postUpdates/${postUpdatesBuckets[0]}/${post.cid}/update`;
 
-        const kuboFilesApi = community._clientsManager.getDefaultKuboRpcClient()._client.files;
         await resolveWhenConditionIsTrue({
             toUpdate: community,
-            predicate: async () => {
-                try {
-                    await kuboFilesApi.stat(postMfsPath);
-                    return true;
-                } catch {
-                    return false;
-                }
-            }
+            predicate: async () => (await hostedPostUpdateSize({ community, path: postMfsPath })) !== undefined
         });
     });
 
@@ -80,13 +75,6 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
     });
 
     it(`Purged post's postUpdates MFS entry is removed even when the purge lands mid-write`, async () => {
-        const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient()._client;
-        const kuboFilesApi = kuboRpcClient.files;
-        const originalWrite = kuboFilesApi.cp.bind(kuboFilesApi);
-        restoreWrite = () => {
-            kuboFilesApi.cp = originalWrite;
-        };
-
         const purgeWhileWriteIsHeld = async () => {
             const purgeMod = await pkc.createCommentModeration({
                 communityAddress: community.address,
@@ -103,13 +91,8 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
                 if (Date.now() > deadline) throw Error("Timed out waiting for the purge to delete the post from the DB");
                 await sleep(100);
             }
-            while (true) {
-                try {
-                    await kuboFilesApi.stat(postMfsPath);
-                } catch (e) {
-                    expect((e as Error).message).to.equal("file does not exist");
-                    break; // the purge's rmUnneededMfsPaths removed the entry
-                }
+            // until the purge's own removal has run
+            while ((await hostedPostUpdateSize({ community, path: postMfsPath })) !== undefined) {
                 if (Date.now() > deadline) throw Error("Timed out waiting for the purge to remove the post's MFS entry");
                 await sleep(100);
             }
@@ -117,17 +100,33 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
 
         let raceExercised = false;
         let purgeDuringHeldWrite: Promise<void> | undefined;
-        const interceptedWrite = async (...args: Parameters<typeof originalWrite>): Promise<void> => {
-            const destination = args[1];
-            const stagedBucketPath = `${postMfsPath.split("/").slice(0, -2).join("/")}.next`;
-            if (!raceExercised && typeof destination === "string" && destination === stagedBucketPath) {
-                raceExercised = true;
-                purgeDuringHeldWrite = purgeWhileWriteIsHeld();
-                await purgeDuringHeldWrite;
-            }
-            return originalWrite(...args);
+        const holdWriteOnce = async () => {
+            if (raceExercised) return;
+            raceExercised = true;
+            purgeDuringHeldWrite = purgeWhileWriteIsHeld();
+            await purgeDuringHeldWrite;
         };
-        kuboFilesApi.cp = interceptedWrite as typeof kuboFilesApi.cp;
+        if (isHeliaHostTestMode()) {
+            // On Helia a bucket is built and swapped in under one lock, so the write is held where it starts
+            const backend = getCommunityIpfsBackend(community);
+            const originalWrite = backend.writePostUpdatesBucket.bind(backend);
+            const heldWrite = vi.spyOn(backend, "writePostUpdatesBucket").mockImplementation(async (args) => {
+                if (args.community === community) await holdWriteOnce();
+                return originalWrite(args);
+            });
+            restoreWrite = () => heldWrite.mockRestore();
+        } else {
+            const kuboFilesApi = community._clientsManager.getDefaultKuboRpcClient()._client.files;
+            const originalWrite = kuboFilesApi.cp.bind(kuboFilesApi);
+            const stagedBucketPath = `${postMfsPath.split("/").slice(0, -2).join("/")}.next`;
+            kuboFilesApi.cp = (async (...args: Parameters<typeof originalWrite>): Promise<void> => {
+                if (args[1] === stagedBucketPath) await holdWriteOnce();
+                return originalWrite(...args);
+            }) as typeof kuboFilesApi.cp;
+            restoreWrite = () => {
+                kuboFilesApi.cp = originalWrite;
+            };
+        }
 
         // Make the next sync cycle rewrite the post's CommentUpdate so the interceptor gets to hold
         // that exact write while the purge runs to completion
@@ -141,19 +140,14 @@ describeSkipIfRpc("Purge landing during postUpdates MFS writes (issue #304)", ()
             await sleep(100);
         }
         await purgeDuringHeldWrite;
-        restoreWrite();
+        restoreWrite?.();
         restoreWrite = undefined;
 
         // The held write has now resurrected the purged post's update file. Fixed code detects the
         // mid-write purge in the same sync cycle and removes the entry; buggy code leaves it forever
         const cleanupDeadline = Date.now() + 45_000;
         while (true) {
-            try {
-                await kuboFilesApi.stat(postMfsPath);
-            } catch (e) {
-                expect((e as Error).message).to.equal("file does not exist");
-                return; // entry removed, race closed
-            }
+            if ((await hostedPostUpdateSize({ community, path: postMfsPath })) === undefined) return; // entry removed, race closed
             if (Date.now() > cleanupDeadline)
                 expect.fail(
                     `MFS path ${postMfsPath} still exists 45s after a purge landed mid-write - resurrected entry was never cleaned up`

@@ -5,6 +5,7 @@ import signers from "../../fixtures/signers.js";
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../dist/node/runtime/node/community/local-community.js";
 import { itSkipIfRpc } from "../../helpers/conditional-tests.js";
+import { describeOnKuboHostOnly } from "../../helpers/community-host.js";
 
 // Node-only: starts a LocalCommunity, which is not available in the browser bundle.
 //
@@ -88,7 +89,8 @@ describe("publication registry (pkc._publishingPublications) lifecycle", () => {
 // The refresh's only cancel signal is the publication's community-fetch signal (no longer composed with
 // the destroy signal since #502), and Comment.stop() only reached Publication.stop(), which aborts it,
 // while the comment was still publishing. A finished comment's refresh then outlived destroy().
-describe("pkc.destroy() cancels the background community refresh of a comment that finished publishing", () => {
+// Not on a Helia host: the publisher's Kubo pubsub is an in-process mock, which the host's real gossipsub never hears
+describeOnKuboHostOnly("pkc.destroy() cancels the background community refresh of a comment that finished publishing", () => {
     it("the refresh is aborted and settled by the time destroy() resolves", async () => {
         const communityPKC = await mockPKC();
         const community = (await communityPKC.createCommunity()) as LocalCommunity;
