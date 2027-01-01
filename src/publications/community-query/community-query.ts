@@ -21,7 +21,7 @@ import { decodeEncrypted, decryptEd25519AesGcmPublicKeyBuffer } from "../../sign
 import { parseCommunityQueryResultWithPKCErrorIfItFails, parseJsonWithPKCErrorIfFails } from "../../schema/schema-util.js";
 import { PrivateModQueuePages } from "../../pages/pages.js";
 import { COMMUNITY_QUERY_ENCRYPTION_TYPE } from "./schema.js";
-import { generatePrivateKey, getPublicKeyFromPrivateKey } from "../../signer/util.js";
+import { generatePrivateKey, getPKCAddressFromPublicKeyBuffer, getPublicKeyFromPrivateKey } from "../../signer/util.js";
 
 // A key pair for one query: the public half goes into the signed query as `encryption`, the private half stays on the
 // instance. Never reused, so that an answer can only be the answer to the query that carries its key
@@ -142,6 +142,15 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
             this._log("_decryptQueryResultAndUpdateProps: This instance did not make the query's key, leaving the result encrypted");
             return;
         }
+        // The answer has to be the community's. A client of an RPC server checks nothing else about the exchange: the
+        // server hands it the verification, and it sees the query's key, so it could encrypt an answer of its own to
+        // it. Only the community this query is signed for is taken as the sender
+        const verificationSignerAddress = getPKCAddressFromPublicKeyBuffer(communityMessagePublicKey);
+        if (!this.communityPublicKey || verificationSignerAddress !== this.communityPublicKey)
+            throw new PKCError("ERR_COMMUNITY_QUERY_RESULT_IS_NOT_FROM_THE_COMMUNITY", {
+                communityPublicKey: this.communityPublicKey,
+                verificationSignerAddress
+            });
         let decrypted: string;
         try {
             decrypted = await decryptEd25519AesGcmPublicKeyBuffer(

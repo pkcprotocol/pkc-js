@@ -57,6 +57,8 @@ Wire form, inside the encrypted `CHALLENGEREQUEST` next to the usual publication
 
 `queryResult` is a second envelope (bytes as base64, because it sits inside JSON). The community encrypts it with its own key to `communityQuery.encryption.publicKey`, so only the instance that made that key opens it. This is what keeps an RPC server out: the server runs the exchange with its own pubsub key and decrypts the outer layer, and forwards the inner envelope unread. An instance without the private half (`createCommunityQuery(signedMessage)`, which is what the RPC server builds, or one recreated from JSON) leaves `result` unset and does not fail.
 
+The client accepts an answer only when the verification that carries it is signed by the community the query was signed for (`communityPublicKey`), and fails with `ERR_COMMUNITY_QUERY_RESULT_IS_NOT_FROM_THE_COMMUNITY` otherwise (`CommunityQuery._decryptQueryResultAndUpdateProps`). Without that check an RPC server could answer in the community's place: it sees the query's key, hands the client the verification, and the client checks nothing else about the exchange. The query then ends with an `error` event and `publishingState: "failed"`, and no `challengeverification`.
+
 Why a key per query and not the key that signed it:
 
 - **No replay.** Behind an RPC server the client checks nothing about the exchange, and the server picks the `challengeRequestId`. With a fixed key, a server could hand back the answer to an earlier query and it would decrypt. An answer to an earlier query was encrypted to a key that no longer exists.

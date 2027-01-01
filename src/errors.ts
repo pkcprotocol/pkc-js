@@ -135,6 +135,7 @@ export enum messages {
     ERR_INVALID_CHALLENGE_DECRYPTED_SCHEMA = "The schema of decrypted challenge.encrypted is invalid",
     ERR_INVALID_CHALLENGE_VERIFICATION_DECRYPTED_SCHEMA = "The schema of challengeverification.encryption is invalid",
     ERR_INVALID_COMMUNITY_QUERY_RESULT_SCHEMA = "The queryResult of a communityQuery's challenge verification has an invalid schema after decrypting it",
+    ERR_COMMUNITY_QUERY_RESULT_IS_NOT_FROM_THE_COMMUNITY = "The challenge verification that carries the queryResult of a communityQuery was not signed with the key of the community the query was made for",
     ERR_FAILED_TO_DECRYPT_COMMUNITY_QUERY_RESULT = "Failed to decrypt the queryResult of a communityQuery's challenge verification with the key made for the query",
     ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE = "settings.modQueue.visibility is private, and a private mod queue is read through the challenge exchange that settings.disablePubsubChallengeExchange turns off. Make the mod queue public or keep the challenge exchange",
     ERR_PRIVATE_MOD_QUEUE_KEY_IS_INVALID = "The key of a private mod queue is not a 32 bytes AES-256-GCM key",
