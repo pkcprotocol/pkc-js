@@ -1187,7 +1187,7 @@ export class BaseClientsManager {
         const log = this._log;
         const nameResolvers = this._pkc.nameResolvers;
         if (!nameResolvers || nameResolvers.length === 0) {
-            throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name });
+            throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name, countOfNameResolvers: 0 });
         }
 
         throwIfAbortSignalAborted(abortSignal);
@@ -1199,7 +1199,10 @@ export class BaseClientsManager {
         // make the answer depend on their order. That is a definitive "no record", not a failure to retry, and this
         // is the one place every resolve goes through. Issue #673, BSIP-10.
         const applicableResolvers = nameResolvers.filter((nameResolver) => nameResolver.canResolve({ name }));
-        if (applicableResolvers.length === 0) throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name });
+        // A count and not the resolver keys: apps build keys from provider URLs, which can hold an API key, and error
+        // details can reach RPC clients. Issue #781.
+        if (applicableResolvers.length === 0)
+            throw new PKCError("ERR_NO_RESOLVER_FOR_NAME", { address: name, countOfNameResolvers: nameResolvers.length });
         if (applicableResolvers.some((nameResolver) => !isNameNormalizedForResolver({ name, nameResolver }))) return null;
 
         const persistentCache = this._getNameResolutionCache();
