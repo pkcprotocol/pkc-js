@@ -1,6 +1,53 @@
-*Telegram group for this repo https://t.me/pkc_js*
+<!-- Official banner from https://github.com/pkcprotocol/assets/tree/master/assets/pkc-js (GPL-3.0-or-later). -->
+<h1 align="center">
+  <a href="https://www.npmjs.com/package/@pkcprotocol/pkc-js">
+    <img src="docs/readme/banner-light-1280x640.png" alt="pkc-js" width="320">
+  </a>
+</h1>
 
-`pkc-js` is the TypeScript SDK for PKC (Public Key Communities), a serverless, decentralized social protocol built on IPFS, IPNS, and libp2p pubsub. It powers all PKC clients: CLI, Electron desktop, and web.
+<p align="center">The TypeScript SDK for <strong>Public Key Communities</strong> on the web, desktop and command line.</p>
+
+<p align="center">
+  <strong><a href="#sign-your-first-post">Sign your first post</a></strong> ·
+  <a href="#api">API</a> ·
+  <a href="docs/protocol/README.md">Protocol guide</a> ·
+  <a href="https://t.me/pkc_js">Telegram</a>
+</p>
+
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="docs/readme/post.svg#send">
+  <img src="docs/readme/post.svg" width="100%" alt="An author signs a post, the community checks its rules, and readers verify the author's signature.">
+</picture>
+
+Authors send signed posts to a community over libp2p pubsub. The community runs its [challenges](docs/protocol/challenge-flow.md), stores accepted posts on IPFS and publishes updates through IPNS. Readers can [verify the original signature](docs/protocol/signing.md) even when another peer serves the post.
+
+## Sign your first post
+
+```sh
+npm install @pkcprotocol/pkc-js
+```
+
+Run this in a Node.js ES module. It generates temporary keys for both sides so you can inspect the signature without publishing anything.
+
+```js
+import PKC from '@pkcprotocol/pkc-js'
+
+const pkc = await PKC({ noData: true })
+const author = await pkc.createSigner()
+const community = await pkc.createSigner()
+const post = await pkc.createComment({
+  signer: author,
+  communityPublicKey: community.address,
+  title: 'Who else is building a client?'
+})
+
+console.log(post.signature.signedPropertyNames)
+await pkc.destroy()
+```
+
+A top-level [comment](#pkccreatecommentcreatecommentoptions) is a post. To send one to a real community, see [`comment.publish()`](#commentpublish).
+
+## Protocol reference
 
 ### Glossary:
 
@@ -421,7 +468,7 @@ PubsubSignature {
   - [`pkc.getLogs(query)`](#pkcgetlogsquery)
   - `pkc.logger`
   - `pkc.clients`
-  - [`pkc.getDefaults()`](#pkcgetdefaults) *(not yet implemented)*
+  - [`pkc.getDefaults()`](#pkcgetdefaults-not-yet-implemented) *(not yet implemented)*
   - `pkc.fetchCid({cid})`
   - `pkc.resolveAuthorName({name})`
   - `pkc.destroy()`
@@ -476,7 +523,7 @@ PubsubSignature {
   - [`startedstatechange`](#startedstatechange)
 - [Comment API](#comment-api)
   - [`comment.publish()`](#commentpublish)
-  - [`comment.publishChallengeAnswers()`](#commentpublishchallengeanswers-challengeanswers)
+  - [`comment.publishChallengeAnswers()`](#commentpublishchallengeanswers-challengeanswers-)
   - [`comment.update()`](#commentupdate)
   - [`comment.stop()`](#commentstop)
   - `comment.author`
