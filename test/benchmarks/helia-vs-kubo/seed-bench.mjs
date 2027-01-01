@@ -6,6 +6,10 @@
 // CommentUpdates, so everything comes from the host. One local MockHttpRouter that verifies records as pkc-http-router
 // does is the only way the readers find the host.
 //
+// With BENCH_BROWSER_READERS, then the same from that many Chromium pages at once, each a PKC of pkc-js's browser build with a
+// node and an empty cache of its own, which reach the host over WebSocket Secure (browser-readers.mjs). Afterwards each
+// publishes a post, one after the other.
+//
 // Per count: the time until the last reader is done, per-reader time p50/p95, readers that failed, and the host's CPU
 // (this process + the Kubo daemon) and peak RSS over it.
 //
@@ -14,6 +18,7 @@
 //   BENCH_HOST=helia node test/benchmarks/helia-vs-kubo/seed-bench.mjs
 //
 // Env: BENCH_POSTS (100), BENCH_READERS (10,50,100), BENCH_READERS_PER_PROCESS (10), BENCH_LOAD_POSTS (50),
+// BENCH_BROWSER_READERS (none, e.g. 1,5,10), BENCH_WSS_PORT (4443), BENCH_KUBO_WS_PORT (4322, what the TLS proxy forwards to),
 // BENCH_API_PORT (5321), BENCH_SWARM_PORT (4321), BENCH_GATEWAY_PORT (8401), BENCH_OUT (.tmp/708-bench/seed-<host>.json)
 import fs from "node:fs";
 import os from "node:os";
@@ -23,7 +28,10 @@ import { fileURLToPath } from "node:url";
 import { path as kuboBinaryPath } from "@pkcprotocol/kubo";
 import PKC from "../../../dist/node/index.js";
 import { MockHttpRouter } from "../../../dist/node/runtime/node/test/mock-http-router.js";
+import { tcp } from "@libp2p/tcp";
+import { webSockets } from "@libp2p/websockets";
 import { procCpuMs, procRssMb, median, percentile } from "./common.mjs";
+import { hostName, makeCertificate, startBrowserReaders, startTlsProxy } from "./browser-readers.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const env = (name, fallback) => process.env[name] ?? fallback;
@@ -33,6 +41,10 @@ const postCount = Number(env("BENCH_POSTS", 100));
 const readerCounts = env("BENCH_READERS", "10,50,100").split(",").map(Number);
 const readersPerProcess = Number(env("BENCH_READERS_PER_PROCESS", 10));
 const loadPosts = Number(env("BENCH_LOAD_POSTS", 50));
+const browserReaderCounts = env("BENCH_BROWSER_READERS", "").split(",").filter(Boolean).map(Number);
+const wssPort = Number(env("BENCH_WSS_PORT", 4443));
+const kuboWsPort = Number(env("BENCH_KUBO_WS_PORT", 4322));
+const wssAddr = `/dns4/${hostName}/tcp/${wssPort}/tls/ws`;
 const apiPort = Number(env("BENCH_API_PORT", 5321));
 const swarmPort = Number(env("BENCH_SWARM_PORT", 4321));
 const gatewayPort = Number(env("BENCH_GATEWAY_PORT", 8401));
@@ -45,7 +57,9 @@ const router = new MockHttpRouter({ verifySignatures: true });
 await router.start();
 
 // ---- The host ----
+const certificate = browserReaderCounts.length > 0 ? await makeCertificate(runDir) : undefined;
 let daemon;
+let tlsProxy;
 if (host === "kubo") {
     const ipfs = kuboBinaryPath();
     const kuboDir = path.join(runDir, "kubo");
@@ -57,8 +71,10 @@ if (host === "kubo") {
         ...config.Addresses,
         API: `/ip4/127.0.0.1/tcp/${apiPort}`,
         Gateway: `/ip4/127.0.0.1/tcp/${gatewayPort}`,
-        Swarm: [`/ip4/127.0.0.1/tcp/${swarmPort}`]
+        Swarm: [`/ip4/127.0.0.1/tcp/${swarmPort}`, ...(certificate ? [`/ip4/127.0.0.1/tcp/${kuboWsPort}/ws`] : [])],
+        ...(certificate ? { AppendAnnounce: [wssAddr] } : {})
     };
+    config.AutoTLS = { Enabled: false };
     config.Bootstrap = [];
     config.Discovery = { MDNS: { Enabled: false } };
     config.AutoConf = { Enabled: false };
@@ -97,6 +113,7 @@ if (host === "kubo") {
         daemon.stderr.on("data", () => {});
         daemon.on("exit", () => reject(new Error("The Kubo daemon exited before it was ready")));
     });
+    if (certificate) tlsProxy = await startTlsProxy({ ...certificate, port: wssPort, targetPort: kuboWsPort });
 }
 const kuboUrl = `http://127.0.0.1:${apiPort}/api/v0`;
 const pkc = await PKC(
@@ -109,7 +126,18 @@ const pkc = await PKC(
                       key: "seed-bench",
                       libp2pOptions: {
                           connectionGater: { denyDialMultiaddr: async () => false },
-                          addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+                          // For browsers, the same listener AutoTLS gives its certificate to, with the bench's. Once a node has a
+                          // public address (the bench's name counts as one) it announces no loopback ones, so the Node readers get
+                          // a name for theirs too
+                          addresses: certificate
+                              ? {
+                                    listen: [`/ip4/127.0.0.1/tcp/${swarmPort}`, `/ip4/127.0.0.1/tcp/${wssPort}/tls/ws`],
+                                    appendAnnounce: [`/dns4/localhost/tcp/${swarmPort}`, wssAddr]
+                                }
+                              : { listen: ["/ip4/127.0.0.1/tcp/0"] },
+                          ...(certificate
+                              ? { transports: [tcp(), webSockets({ https: { cert: certificate.cert, key: certificate.key } })] }
+                              : {}),
                           connectionManager: {
                               maxConnections: 10_000,
                               maxIncomingPendingConnections: 1_000,
@@ -268,6 +296,40 @@ try {
         report.rounds.push(row);
         console.log(JSON.stringify(row));
     }
+    // ---- Browser readers ----
+    const browserReaders = browserReaderCounts.length > 0 ? await startBrowserReaders({ routerUrl: router.url }) : undefined;
+    try {
+        for (const readerCount of browserReaderCounts) {
+            const readers = await browserReaders.open(readerCount);
+            const [cpu0, proxyCpu0, t0] = [hostCpuMs(), tlsProxy?.cpuMs() ?? 0, performance.now()];
+            const results = await readers.load({ address: community.address, posts: loadPosts });
+            const wallMs = performance.now() - t0;
+            const [cpuMs, proxyCpuMs] = [hostCpuMs() - cpu0, (tlsProxy?.cpuMs() ?? 0) - proxyCpu0];
+            const ok = results.filter((r) => !r.error);
+            const published = [];
+            for (let i = 0; i < readerCount; i++) published.push((await readers.publish({ address: community.address, only: i }))[0]);
+            await readers.close();
+            const row = {
+                browserReaders: readerCount,
+                wallMs: Math.round(wallMs),
+                readerTotalMs: stats(ok.map((r) => r.totalMs)),
+                communityLoadMs: stats(ok.map((r) => r.communityMs)),
+                publishMs: stats(published.filter((r) => !r.error).map((r) => r.publishMs)),
+                postsLoaded: ok.reduce((sum, r) => sum + r.posts, 0),
+                failed: results.length - ok.length,
+                failedPublishes: published.filter((r) => r.error).length,
+                errors: [...new Set([...results, ...published].filter((r) => r.error).map((r) => r.error))].slice(0, 3),
+                transports: [...new Set(ok.flatMap((r) => r.transports))],
+                hostCpuMs: Math.round(cpuMs),
+                tlsProxyCpuMs: tlsProxy ? Math.round(proxyCpuMs) : undefined,
+                hostPeakRssMb: Math.round(hostRssMb())
+            };
+            report.rounds.push(row);
+            console.log(JSON.stringify(row));
+        }
+    } finally {
+        await browserReaders?.stop();
+    }
     report.providerRequests = {
         accepted: router.acceptedProviderPublishCount,
         refused: router.rejectedProviderPublishCount,
@@ -279,6 +341,7 @@ try {
     console.log(`Report written to ${outPath}`);
     await community?.stop().catch(() => undefined);
     await pkc.destroy().catch((error) => console.error("destroy", error?.message));
+    tlsProxy?.stop();
     daemon?.kill("SIGTERM");
     await router.destroy().catch(() => undefined);
 }
