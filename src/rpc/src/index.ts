@@ -41,6 +41,7 @@ import pTimeout from "p-timeout";
 import Publication from "../../publications/publication.js";
 import { PKCError } from "../../pkc-error.js";
 import { registeredFactories } from "../../pkc/registry.js";
+import { guardDetached } from "../../detached-guard.js";
 import { LocalCommunity } from "../../runtime/node/community/local-community.js";
 import { messages } from "../../errors.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
@@ -1382,14 +1383,23 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     // like, issue #775): the settings subscribers are told which names changed. Only the pkc in use is followed.
     private _followRegistriesOf(pkc: PKC) {
         this._stopFollowingRegistries();
-        const listeners = {
-            pkc,
-            challenges: (event: { names: string[] }) => void this._notifyRegistryChange("challengeschange", event),
-            pageSorts: (event: { names: string[] }) => void this._notifyRegistryChange("pagesortschange", event)
-        };
-        pkc.on("challengeschange", listeners.challenges);
-        pkc.on("pagesortschange", listeners.pageSorts);
-        this._registryListeners = listeners;
+        // Nothing awaits an event listener, so each goes through the guard. _notifyRegistryChange logs its own
+        // failures; whatever still escapes it is logged by the guard and stops there, the next change is told as usual.
+        const challenges = guardDetached({
+            entryPoint: "PKCWsServer pkc challengeschange",
+            log: this._log,
+            handler: (change: { names: string[] }) => this._notifyRegistryChange("challengeschange", change),
+            onFailure: () => undefined
+        });
+        const pageSorts = guardDetached({
+            entryPoint: "PKCWsServer pkc pagesortschange",
+            log: this._log,
+            handler: (change: { names: string[] }) => this._notifyRegistryChange("pagesortschange", change),
+            onFailure: () => undefined
+        });
+        pkc.on("challengeschange", challenges);
+        pkc.on("pagesortschange", pageSorts);
+        this._registryListeners = { pkc, challenges, pageSorts };
     }
 
     private _stopFollowingRegistries() {
