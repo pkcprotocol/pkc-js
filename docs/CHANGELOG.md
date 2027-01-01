@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.203](https://github.com/pkcprotocol/pkc-js/compare/v0.0.202...v0.0.203) (2027-01-01)
+
+### Bug Fixes
+
+* **deps:** patch node-forge and ws advisories, move libp2p and helia to latest ([#762](https://github.com/pkcprotocol/pkc-js/issues/762)) ([#784](https://github.com/pkcprotocol/pkc-js/issues/784)) ([02dc7c3](https://github.com/pkcprotocol/pkc-js/commit/02dc7c3b4d077244ddc1ae3c446ae36f3be12094))
+
 ## [0.0.202](https://github.com/pkcprotocol/pkc-js/compare/v0.0.201...v0.0.202) (2027-01-01)
 
 ### Bug Fixes
