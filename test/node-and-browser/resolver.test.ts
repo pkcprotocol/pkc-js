@@ -383,6 +383,7 @@ describeSkipIfRpc(`nameResolver canResolve filtering`, async () => {
             expect.fail("Should have thrown");
         } catch (e: any) {
             expect(e.code).to.equal("ERR_NO_RESOLVER_FOR_NAME");
+            expect(e.details.countOfNameResolvers).to.equal(1);
         }
         await pkc.destroy();
     });
@@ -401,6 +402,7 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
             expect.fail("Should have thrown");
         } catch (e: any) {
             expect(e.code).to.equal("ERR_NO_RESOLVER_FOR_NAME");
+            expect(e.details.countOfNameResolvers).to.equal(0);
         }
         await pkc.destroy();
     });
@@ -413,8 +415,28 @@ describeSkipIfRpc(`nameResolver error edge cases`, async () => {
             expect.fail("Should have thrown");
         } catch (e: any) {
             expect(e.code).to.equal("ERR_NO_RESOLVER_FOR_NAME");
+            expect(e.details.countOfNameResolvers).to.equal(0);
         }
         await pkc.destroy();
+    });
+
+    it(`A community loaded by a .bso name without nameResolvers emits an error that says how to add a resolver`, async () => {
+        const pkc = await mockPKCV2({ remotePKC: true, mockResolve: false });
+        try {
+            const community = await pkc.createCommunity({ name: "test.bso" });
+            const errorPromise = new Promise<PKCError>((resolve) => community.once("error", (e) => resolve(e as PKCError)));
+            await community.update();
+            const error = await errorPromise;
+            expect(error.code).to.equal("ERR_NO_RESOLVER_FOR_NAME");
+            expect(error.message).to.include("nameResolvers");
+            expect(error.message).to.include("@bitsocial/bso-resolver");
+            expect(error.details.address).to.equal("test.bso");
+            expect(error.details.countOfNameResolvers).to.equal(0);
+            expect(error.details.retriableError).to.equal(false);
+            await community.stop();
+        } finally {
+            await pkc.destroy();
+        }
     });
 
     it(`Throws ERR_RESOLVED_TEXT_RECORD_TO_NON_IPNS when resolve returns a non-IPNS publicKey`, async () => {

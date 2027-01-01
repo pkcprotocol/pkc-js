@@ -405,7 +405,7 @@ export enum messages {
     // Resolver errors
     ERR_FAILED_TO_RESOLVE_TEXT_RECORD = "Failed to resolve text record",
     ERR_NO_CHAIN_PROVIDER_FOR_CHAIN_TICKER = "no chain provider options set for chain ticker",
-    ERR_NO_RESOLVER_FOR_NAME = "No name resolver can handle this address",
+    ERR_NO_RESOLVER_FOR_NAME = "No configured name resolver can handle this name. Add one that does to the nameResolvers option of PKC(), for example @bitsocial/bso-resolver for .bso names",
     ERR_ALL_NAME_RESOLVERS_FAILED = "Every name resolver that can handle this address failed, so the name could not be resolved",
     ERR_DOMAIN_TXT_RECORD_NOT_FOUND = "Domain resolver did not find the text record",
     ERR_DOMAIN_COMMUNITY_ADDRESS_TXT_RECORD_POINT_TO_DIFFERENT_ADDRESS = "community-address text record of domain is pointing to a different address than community.signer.address",
