@@ -75,14 +75,16 @@ export class PrivateModQueue {
         return modQueueQueryRoles(this._community) !== undefined;
     }
 
-    // What the community record publishes as `queries.modQueue`, undefined while the mod queue is public
+    // What the community record publishes as `queries.modQueue`, undefined while the mod queue is public. The roles are
+    // read once its turn came, with the state: read before, an edit made while it waited behind a query left the
+    // record with the earlier roles next to a stateId made for the new ones
     async queriesForRecord(): Promise<NonNullable<CommunityIpfsType["queries"]>["modQueue"]> {
-        const roles = modQueueQueryRoles(this._community);
-        if (!roles) {
-            this.reset(); // the mod queue is public: nothing to hand out, and no key to keep
-            return undefined;
-        }
         return this._oneAtATime(async () => {
+            const roles = modQueueQueryRoles(this._community);
+            if (!roles) {
+                this.reset(); // the mod queue is public: nothing to hand out, and no key to keep
+                return undefined;
+            }
             const state = this._currentState();
             this._renewLease(state);
             return { roles, stateId: state.stateId };

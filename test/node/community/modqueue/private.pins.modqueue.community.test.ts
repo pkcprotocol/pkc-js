@@ -352,6 +352,37 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         }
     });
 
+    it("the record names the roles that may ask as they are when its stateId is made, not as they were before it waited", async () => {
+        // Drop the current pages, so the next query builds them and holds the queue while it does
+        await unpinStaleCids(community, { bypassGracePeriod: true });
+        const settingsBefore = community.settings!;
+
+        const held = holdEncryptedPageAdds();
+        try {
+            const query = await remotePKC.createCommunityQuery({
+                communityAddress: community.address,
+                signer: modSigner,
+                query: { name: "modQueue" }
+            });
+            await query.publish();
+            await held.reached;
+
+            // What the publish cycle asks for the record. It waits behind the query, and the roles change meanwhile
+            const forRecord = community._privateModQueue.queriesForRecord();
+            await community.edit({ settings: { ...settingsBefore, queries: { modQueue: { roles: ["admin"] } } } });
+            held.letGo();
+
+            const queries = await forRecord;
+            expect(queries?.roles).to.deep.equal(["admin"]);
+            // and the stateId next to them is the one of the state made for those roles
+            expect(queries?.stateId).to.equal((await community._privateModQueue.queriesForRecord())?.stateId);
+        } finally {
+            held.letGo();
+            held.restore();
+            await community.edit({ settings: settingsBefore });
+        }
+    });
+
     it("a stop() while a query's pages are being added to Kubo leaves no pin behind", async () => {
         // Drop the current pages, so the next query builds them
         await unpinStaleCids(community, { bypassGracePeriod: true });

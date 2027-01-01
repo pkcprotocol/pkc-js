@@ -1062,6 +1062,9 @@ const community = await pkc.createCommunity({name: 'news.bso'})
 await community.update()
 // later, once the record is loaded
 if (community.queries?.modQueue?.roles.includes(myRole)) {
+  // remember what the record showed when asking, and the stateId of the answer below: ask again only once
+  // community.queries.modQueue.stateId is neither of the two
+  const stateIdInRecordWhenAsked = community.queries.modQueue.stateId
   const communityQuery = await pkc.createCommunityQuery({communityName: 'news.bso', signer, query: {name: 'modQueue'}})
   communityQuery.on('challengeverification', async (challengeVerification) => {
     if (!challengeVerification.challengeSuccess) return console.log(challengeVerification.reason)
@@ -1071,8 +1074,7 @@ if (community.queries?.modQueue?.roles.includes(myRole)) {
       const page = await modQueue.getPage({cid: modQueue.pageCids.pendingApproval})
       console.log(page.comments)
     }
-    // remember this to know when to ask again
-    console.log(communityQuery.raw.queryResult.stateId)
+    console.log(stateIdInRecordWhenAsked, communityQuery.raw.queryResult.stateId)
   })
   await communityQuery.publish()
 }
