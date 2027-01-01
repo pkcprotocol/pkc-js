@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.0.202](https://github.com/pkcprotocol/pkc-js/compare/v0.0.201...v0.0.202) (2027-01-01)
+
+### Bug Fixes
+
+* **resolver:** say how to add a name resolver when none can handle a name ([#782](https://github.com/pkcprotocol/pkc-js/issues/782)) ([1b25988](https://github.com/pkcprotocol/pkc-js/commit/1b25988e4953dbabbf42962f64bb4cca9c0eddae)), references [#781](https://github.com/pkcprotocol/pkc-js/issues/781)
+
+## [0.0.201](https://github.com/pkcprotocol/pkc-js/compare/v0.0.200...v0.0.201) (2026-12-29)
+
+### Bug Fixes
+
+* **community:** count active users and look up authors without one SQL variable per author ([#774](https://github.com/pkcprotocol/pkc-js/issues/774)) ([b798f8f](https://github.com/pkcprotocol/pkc-js/commit/b798f8f869e84cec318d507d7f296c040920c2e0)), closes [#516](https://github.com/pkcprotocol/pkc-js/issues/516), references [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767) [#767](https://github.com/pkcprotocol/pkc-js/issues/767)
+
+## [0.0.200](https://github.com/pkcprotocol/pkc-js/compare/v0.0.199...v0.0.200) (2026-12-29)
+
+### Bug Fixes
+
+* **deps:** bump probe-image-size ([#754](https://github.com/pkcprotocol/pkc-js/issues/754)) ([96a5035](https://github.com/pkcprotocol/pkc-js/commit/96a503552119a42fd006b8e3daa2321b03d212a7))
+* **publication:** let RPC verification report the publication outcome once ([#753](https://github.com/pkcprotocol/pkc-js/issues/753)) ([65f3371](https://github.com/pkcprotocol/pkc-js/commit/65f337116b5b0d2e0e2a85da75707b8ab10ff90f))
+
 ## [0.0.199](https://github.com/pkcprotocol/pkc-js/compare/v0.0.198...v0.0.199) (2026-12-29)
 
 ### ⚠ BREAKING CHANGES

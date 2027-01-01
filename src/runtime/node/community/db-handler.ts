@@ -2736,112 +2736,11 @@ export class DbHandler {
         `;
         const postAndReplyCounts = this._db.prepare(postAndReplyCountsQuery).get(commentAddrParams) as PostAndReplyCounts;
 
-        type ActiveIdentityRow = {
-            authorSignerAddress: string;
-            hourActive: number;
-            dayActive: number;
-            weekActive: number;
-            monthActive: number;
-            yearActive: number;
-        };
-        const activeIdentityRowsQuery = `
-            SELECT
-                activity.authorSignerAddress AS authorSignerAddress,
-                MAX(activity.hour_active) AS hourActive,
-                MAX(activity.day_active) AS dayActive,
-                MAX(activity.week_active) AS weekActive,
-                MAX(activity.month_active) AS monthActive,
-                MAX(activity.year_active) AS yearActive
-            FROM (
-                SELECT
-                    comments.authorSignerAddress,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
-                FROM ${TABLES.COMMENTS} AS comments
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
-                WHERE ${commentAddrClause}
-                  AND ${removedCommentsClause}
-                  AND ${deletedCommentsClause}
-                  AND ${pendingCommentsClause}
-                UNION ALL
-                SELECT
-                    votes.authorSignerAddress,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
-                    CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
-                FROM ${TABLES.VOTES} AS votes
-                INNER JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
-                LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_votes ON cu_votes.cid = comments_for_votes.cid
-                WHERE ${votesAddrClause}
-                  AND ${removedVotesClause}
-                  AND ${deletedVotesClause}
-            ) AS activity
-            GROUP BY activity.authorSignerAddress
-        `;
-        const activeIdentityRows = this._db
-            .prepare(activeIdentityRowsQuery)
-            .all({ ...commentAddrParams, ...votesAddrParams }) as ActiveIdentityRow[];
-
-        type CanonicalActivity = Omit<ActiveIdentityRow, "authorSignerAddress">;
-        const canonicalAddressesByAlias = new Map<string, string>();
-        if (activeIdentityRows.length > 0) {
-            const uniqueActiveAddresses = [...new Set(activeIdentityRows.map((row) => row.authorSignerAddress))];
-            const aliasPlaceholders = uniqueActiveAddresses.map(() => "?").join(", ");
-            const aliasesQuery = `
-                SELECT DISTINCT
-                    comments.authorSignerAddress AS aliasSignerAddress,
-                    alias.originalAuthorPublicKey AS originalAuthorPublicKey
-                FROM ${TABLES.PSEUDONYMITY_ALIASES} AS alias
-                INNER JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
-                WHERE comments.authorSignerAddress IN (${aliasPlaceholders})
-            `;
-            const aliasRows = this._db.prepare(aliasesQuery).all(...uniqueActiveAddresses) as {
-                aliasSignerAddress: string;
-                originalAuthorPublicKey: string;
-            }[];
-            for (const aliasRow of aliasRows) {
-                let originalAuthorAddress: string;
-                try {
-                    originalAuthorAddress = getPKCAddressFromPublicKeySync(aliasRow.originalAuthorPublicKey);
-                } catch {
-                    throw new Error(`Failed to resolve original author address for alias signer address ${aliasRow.aliasSignerAddress}`);
-                }
-                const existingCanonicalAddress = canonicalAddressesByAlias.get(aliasRow.aliasSignerAddress);
-                if (existingCanonicalAddress && existingCanonicalAddress !== originalAuthorAddress) {
-                    throw new Error(`Inconsistent pseudonymity alias mappings for signer address ${aliasRow.aliasSignerAddress}`);
-                }
-                canonicalAddressesByAlias.set(aliasRow.aliasSignerAddress, originalAuthorAddress);
-            }
-        }
-
-        const canonicalActivityByAddress = new Map<string, CanonicalActivity>();
-        for (const activeIdentityRow of activeIdentityRows) {
-            const canonicalAddress =
-                canonicalAddressesByAlias.get(activeIdentityRow.authorSignerAddress) || activeIdentityRow.authorSignerAddress;
-            const existing = canonicalActivityByAddress.get(canonicalAddress);
-            if (!existing) {
-                canonicalActivityByAddress.set(canonicalAddress, {
-                    hourActive: activeIdentityRow.hourActive,
-                    dayActive: activeIdentityRow.dayActive,
-                    weekActive: activeIdentityRow.weekActive,
-                    monthActive: activeIdentityRow.monthActive,
-                    yearActive: activeIdentityRow.yearActive
-                });
-                continue;
-            }
-            existing.hourActive = Math.max(existing.hourActive, activeIdentityRow.hourActive);
-            existing.dayActive = Math.max(existing.dayActive, activeIdentityRow.dayActive);
-            existing.weekActive = Math.max(existing.weekActive, activeIdentityRow.weekActive);
-            existing.monthActive = Math.max(existing.monthActive, activeIdentityRow.monthActive);
-            existing.yearActive = Math.max(existing.yearActive, activeIdentityRow.yearActive);
-        }
-
-        const activeUserCounts: Pick<
+        // A user is a signer address: the address a comment is stored under, which is the one readers see in the pages
+        // (the alias on a pseudonymous board), or the address that signed a vote. The aliases are never followed back to
+        // the author behind them: the counts would then tell every reader which aliases are one person, and naming
+        // every author in a statement fails above 32,766 of them (issue #767).
+        type ActiveUserCounts = Pick<
             CommunityStats,
             | "hourActiveUserCount"
             | "dayActiveUserCount"
@@ -2849,21 +2748,58 @@ export class DbHandler {
             | "monthActiveUserCount"
             | "yearActiveUserCount"
             | "allActiveUserCount"
-        > = {
-            hourActiveUserCount: 0,
-            dayActiveUserCount: 0,
-            weekActiveUserCount: 0,
-            monthActiveUserCount: 0,
-            yearActiveUserCount: 0,
-            allActiveUserCount: canonicalActivityByAddress.size
-        };
-        for (const canonicalActivity of canonicalActivityByAddress.values()) {
-            if (canonicalActivity.hourActive > 0) activeUserCounts.hourActiveUserCount++;
-            if (canonicalActivity.dayActive > 0) activeUserCounts.dayActiveUserCount++;
-            if (canonicalActivity.weekActive > 0) activeUserCounts.weekActiveUserCount++;
-            if (canonicalActivity.monthActive > 0) activeUserCounts.monthActiveUserCount++;
-            if (canonicalActivity.yearActive > 0) activeUserCounts.yearActiveUserCount++;
-        }
+        >;
+        const activeUserCountsQuery = `
+            SELECT
+                COALESCE(SUM(users.hourActive), 0) AS hourActiveUserCount,
+                COALESCE(SUM(users.dayActive), 0) AS dayActiveUserCount,
+                COALESCE(SUM(users.weekActive), 0) AS weekActiveUserCount,
+                COALESCE(SUM(users.monthActive), 0) AS monthActiveUserCount,
+                COALESCE(SUM(users.yearActive), 0) AS yearActiveUserCount,
+                COUNT(*) AS allActiveUserCount
+            FROM (
+                SELECT
+                    activity.authorSignerAddress AS authorSignerAddress,
+                    MAX(activity.hour_active) AS hourActive,
+                    MAX(activity.day_active) AS dayActive,
+                    MAX(activity.week_active) AS weekActive,
+                    MAX(activity.month_active) AS monthActive,
+                    MAX(activity.year_active) AS yearActive
+                FROM (
+                    SELECT
+                        comments.authorSignerAddress,
+                        CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
+                        CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
+                        CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
+                        CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
+                        CASE WHEN comments.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    FROM ${TABLES.COMMENTS} AS comments
+                    LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_comments ON cu_comments.cid = comments.cid
+                    WHERE ${commentAddrClause}
+                      AND ${removedCommentsClause}
+                      AND ${deletedCommentsClause}
+                      AND ${pendingCommentsClause}
+                    UNION ALL
+                    SELECT
+                        votes.authorSignerAddress,
+                        CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.HOUR} THEN 1 ELSE 0 END AS hour_active,
+                        CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.DAY} THEN 1 ELSE 0 END AS day_active,
+                        CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.WEEK} THEN 1 ELSE 0 END AS week_active,
+                        CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.MONTH} THEN 1 ELSE 0 END AS month_active,
+                        CASE WHEN votes.timestamp >= ${now - TIMEFRAMES_TO_SECONDS.YEAR} THEN 1 ELSE 0 END AS year_active
+                    FROM ${TABLES.VOTES} AS votes
+                    INNER JOIN ${TABLES.COMMENTS} AS comments_for_votes ON comments_for_votes.cid = votes.commentCid
+                    LEFT JOIN ${TABLES.COMMENT_UPDATES} AS cu_votes ON cu_votes.cid = comments_for_votes.cid
+                    WHERE ${votesAddrClause}
+                      AND ${removedVotesClause}
+                      AND ${deletedVotesClause}
+                ) AS activity
+                GROUP BY activity.authorSignerAddress
+            ) AS users
+        `;
+        const activeUserCounts = this._db
+            .prepare(activeUserCountsQuery)
+            .get({ ...commentAddrParams, ...votesAddrParams }) as ActiveUserCounts;
 
         return {
             ...activeUserCounts,
@@ -3975,34 +3911,21 @@ export class DbHandler {
         }
     }
 
-    queryAuthorModEdits(opts: {
-        authorSignerAddresses: string[];
+    // The newest ban and the newest flairs a mod gave an author, read by target, so a ban survives a purged comment.
+    // The author's signer addresses come from a subquery (`addressesSql`, one `address` column) rather than a bound
+    // list: on a pseudonymous board one author can have more aliases than a statement has variables (issue #767).
+    private _queryAuthorModEdits(opts: {
+        addressesSql: string;
+        params: Record<string, string>;
         authorDomain?: string;
     }): Pick<CommunityAuthor, "banExpiresAt" | "flairs"> {
-        const { authorSignerAddresses, authorDomain } = opts;
-        if (authorSignerAddresses.length === 0 && !authorDomain) return {};
-
-        const conditions: string[] = [];
-        const params: string[] = [];
-
-        if (authorSignerAddresses.length > 0) {
-            const placeholders = authorSignerAddresses.map(() => "?").join(",");
-            conditions.push(`targetAuthorSignerAddress IN (${placeholders})`);
-            params.push(...authorSignerAddresses);
-        }
-
-        if (authorDomain) {
-            conditions.push(`targetAuthorDomain = ?`);
-            params.push(authorDomain);
-        }
-
-        // Query directly by targetAuthorSignerAddress or targetAuthorDomain to find bans/flairs even for purged comments
         const modAuthorEditsRaw = this._prepareCached(
             `
             SELECT json_extract(commentModeration, '$.author') AS commentAuthorJson FROM ${TABLES.COMMENT_MODERATIONS}
-            WHERE (${conditions.join(" OR ")}) AND json_extract(commentModeration, '$.author') IS NOT NULL ORDER BY rowid DESC
+            WHERE (targetAuthorSignerAddress IN (${opts.addressesSql}) OR targetAuthorDomain = @authorDomain)
+              AND json_extract(commentModeration, '$.author') IS NOT NULL ORDER BY rowid DESC
         `
-        ).all(...params) as { commentAuthorJson: string }[];
+        ).all({ ...opts.params, authorDomain: opts.authorDomain || null }) as { commentAuthorJson: string }[];
 
         const modAuthorEdits = modAuthorEditsRaw.map(
             (r) => JSON.parse(r.commentAuthorJson) as CommentModerationTableRow["commentModeration"]["author"]
@@ -4013,6 +3936,19 @@ export class DbHandler {
         if (banAuthor?.banExpiresAt) aggregateAuthor.banExpiresAt = banAuthor.banExpiresAt;
         if (authorFlairsByMod?.flairs) aggregateAuthor.flairs = authorFlairsByMod.flairs;
         return aggregateAuthor;
+    }
+
+    queryAuthorModEdits(opts: {
+        authorSignerAddresses: string[];
+        authorDomain?: string;
+    }): Pick<CommunityAuthor, "banExpiresAt" | "flairs"> {
+        const { authorSignerAddresses, authorDomain } = opts;
+        if (authorSignerAddresses.length === 0 && !authorDomain) return {};
+        return this._queryAuthorModEdits({
+            addressesSql: `SELECT value AS address FROM json_each(@authorSignerAddresses)`,
+            params: { authorSignerAddresses: JSON.stringify(authorSignerAddresses) },
+            authorDomain
+        });
     }
 
     queryAllCommentModerations(opts?: ExportCommunityModLogsOptions): CommentModerationTableRow[] {
@@ -4057,52 +3993,30 @@ export class DbHandler {
         return result;
     }
 
+    // What a challenge, a ban check and the mod queue read for an author. The community judges the person, not the
+    // alias: asked about an author's own key it answers for the key and every alias it gave that author, asked about
+    // an alias it answers for the alias and the key behind it.
     queryCommunityAuthor(authorSignerAddress: string, authorDomain?: string): CommunityAuthor | undefined {
-        const authorSignerAddresses = new Set<string>([authorSignerAddress]);
-
-        // If the provided address is the original signer, include all alias signer addresses for that author
-        // (originalAuthorSignerAddress is derived from the original public key at insert and indexed, issue #351).
-        const aliasSignerRows = this._prepareCached(
-            `
+        // The addresses are a subquery of the two statements below, never a list bound to them: one author can have
+        // more aliases than a statement has variables, one per reply on a per-reply board (issue #767).
+        // originalAuthorSignerAddress is derived from the original public key at insert and indexed (issue #351); it is
+        // NULL for a key that could not be read, and such a row is skipped.
+        const addressesSql = `
+            SELECT @authorSignerAddress AS address
+            UNION
             SELECT comments.authorSignerAddress
             FROM ${TABLES.PSEUDONYMITY_ALIASES} AS alias
             INNER JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
-            WHERE alias.originalAuthorSignerAddress = ?
-        `
-        ).all(authorSignerAddress) as { authorSignerAddress: string | null }[];
-        for (const row of aliasSignerRows) if (row.authorSignerAddress) authorSignerAddresses.add(row.authorSignerAddress);
-
-        // If the provided address is an alias, include the original signer address for that alias.
-        const aliasRowsForAliasAddress = this._prepareCached(
-            `
-            SELECT alias.originalAuthorPublicKey
+            WHERE alias.originalAuthorSignerAddress = @authorSignerAddress AND comments.authorSignerAddress IS NOT NULL
+            UNION
+            SELECT alias.originalAuthorSignerAddress
             FROM ${TABLES.PSEUDONYMITY_ALIASES} AS alias
             INNER JOIN ${TABLES.COMMENTS} AS comments ON comments.cid = alias.commentCid
-            WHERE comments.authorSignerAddress = ?
-        `
-        ).all(authorSignerAddress) as Pick<PseudonymityAliasRow, "originalAuthorPublicKey">[];
-        for (const aliasRow of aliasRowsForAliasAddress) {
-            try {
-                const originalAddress = getPKCAddressFromPublicKeySync(aliasRow.originalAuthorPublicKey);
-                authorSignerAddresses.add(originalAddress);
-            } catch {
-                // ignore malformed keys
-            }
-        }
+            WHERE comments.authorSignerAddress = @authorSignerAddress AND alias.originalAuthorSignerAddress IS NOT NULL
+        `;
+        const params = { authorSignerAddress };
 
-        return this._queryCommunityAuthorByAddresses([...authorSignerAddresses], undefined, authorDomain);
-    }
-
-    /** Shared helper: query karma for a set of addresses, with optional separate addresses for mod edits */
-    private _queryCommunityAuthorByAddresses(
-        karmaAddresses: string[],
-        modEditAddresses: string[] = karmaAddresses,
-        authorDomain?: string
-    ): CommunityAuthor | undefined {
-        if (karmaAddresses.length === 0) return undefined;
-        const placeholders = karmaAddresses.map(() => "?").join(", ");
-
-        const modAuthorEdits = this.queryAuthorModEdits({ authorSignerAddresses: modEditAddresses, authorDomain });
+        const modAuthorEdits = this._queryAuthorModEdits({ addressesSql, params, authorDomain });
 
         const authorCommentsData = this._prepareCached(
             `
@@ -4110,9 +4024,9 @@ export class DbHandler {
                    COALESCE(SUM(CASE WHEN v.vote = 1 THEN 1 ELSE 0 END), 0) as upvoteCount,
                    COALESCE(SUM(CASE WHEN v.vote = -1 THEN 1 ELSE 0 END), 0) as downvoteCount
             FROM ${TABLES.COMMENTS} c LEFT JOIN ${TABLES.VOTES} v ON c.cid = v.commentCid
-            WHERE c.authorSignerAddress IN (${placeholders}) GROUP BY c.cid
+            WHERE c.authorSignerAddress IN (${addressesSql}) GROUP BY c.cid
         `
-        ).all(...karmaAddresses) as (Pick<CommentsTableRow, "depth" | "timestamp" | "cid"> & {
+        ).all(params) as (Pick<CommentsTableRow, "depth" | "timestamp" | "cid"> & {
             rowid: number;
             upvoteCount: number;
             downvoteCount: number;
