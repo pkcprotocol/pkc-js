@@ -106,7 +106,7 @@ type IndexChild = { cid: string; firstEntryCid: string; pageCount: number };
 
 // Whether an index node starts at this child. The level is part of the hash: a child that starts a node at one level
 // must not start one at every level above it, or the tree would never narrow to a root.
-const childStartsIndexNode = (level: number, firstEntryCid: string): boolean =>
+export const childStartsIndexNode = (level: number, firstEntryCid: string): boolean =>
     hashOf(`index:${level}:${firstEntryCid}`) % INDEX_FANOUT === 0;
 
 // The index of a list's pages. `putNode` stores a node and gives its cid; it is called for every node of the tree, and
