@@ -497,6 +497,7 @@ export enum messages {
     ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED = "The challenge's validateChallengeSettings hook rejected settings.challenges[i]",
     ERR_CHALLENGE_SETTINGS_VALIDATION_FAILED_FOR_CHALLENGES = "One or more challenges in settings.challenges failed validation",
     ERR_REGISTRY_ENTRY_IS_NOT_A_FACTORY = "A challenge or page sort to register has to be the factory function its package exports",
+    ERR_REGISTRY_NAME_IS_RESERVED = "A challenge or page sort cannot be registered under the name __proto__: an object cannot keep an entry of that name",
     ERR_CAN_NOT_CHANGE_REGISTRIES_OF_RPC_CLIENT = "The challenges and page sorts of an RPC client are the ones registered on its RPC server, register them on the PKC instance of the server",
     ERR_CHALLENGE_NOT_REGISTERED = "settings.challenges[i].name is not a challenge registered on this node, install its package or remove it from settings.challenges",
     ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD = "One or more challenges in settings.challenges could not be loaded, so the community cannot start until they are installed or removed from settings.challenges",

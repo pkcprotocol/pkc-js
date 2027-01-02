@@ -173,6 +173,33 @@ describeSkipIfRpc("pkc.settings.challenges and pkc.settings.pageSorts (issue #77
         expect(events).to.have.length(0);
     });
 
+    // An own "__proto__" key assigned on a plain object sets its prototype instead of adding an entry, so the name
+    // would never be listed, every repeated call would emit an event and unregistering would do nothing
+    it("refuses the name __proto__, which cannot be kept as an entry, and registers nothing of that call", () => {
+        const challengeEvents: unknown[] = [];
+        const pageSortEvents: unknown[] = [];
+        pkc.on("challengeschange", (event) => challengeEvents.push(event));
+        pkc.on("pagesortschange", (event) => pageSortEvents.push(event));
+        const codeOf = (register: () => void): string | undefined => {
+            try {
+                register();
+            } catch (e) {
+                return (e as PKCError).code;
+            }
+            return undefined;
+        };
+        expect(
+            codeOf(() => pkc.registerChallenges({ challenges: { fine: makeChallenge("fine"), ["__proto__"]: makeChallenge("no") } }))
+        ).to.equal("ERR_REGISTRY_NAME_IS_RESERVED");
+        expect(
+            codeOf(() => pkc.registerPageSorts({ pageSorts: { fine: makePageSort("fine"), ["__proto__"]: makePageSort("no") } }))
+        ).to.equal("ERR_REGISTRY_NAME_IS_RESERVED");
+        expect(pkc.settings.challenges).to.not.have.property("fine");
+        expect(pkc.settings.pageSorts).to.not.have.property("fine");
+        expect(challengeEvents).to.have.length(0);
+        expect(pageSortEvents).to.have.length(0);
+    });
+
     it("a change of one instance does not reach another instance", async () => {
         const other = await mockPKCNoDataPathWithOnlyKuboClient();
         try {

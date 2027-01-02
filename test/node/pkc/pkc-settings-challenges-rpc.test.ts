@@ -146,7 +146,7 @@ describe("pkc.settings.challenges over RPC", () => {
                 dataPath: path.join(process.cwd(), ".pkc-rpc-settings-challenges-test"),
                 ...newOptions
             });
-            // the server passes what was registered on the pkc it replaces in the options (issue #775)
+            // the server registers on it what is registered on the pkc it replaces (issue #775)
             return newPKC;
         };
         mockRpcServerForTests(rpcServer);
@@ -303,6 +303,41 @@ describe("pkc.settings.challenges over RPC", () => {
         expect(challenges["runtime-added"].description).to.equal("A custom challenge asking about the sky color.");
 
         await clientPKC.destroy();
+    });
+
+    it(`a challenge whose factory throws is left out of the settings, and the other challenges still reach the client`, async () => {
+        const clientPKC = await PKC({ pkcRpcClientsOptions: [RPC_URL], dataPath: undefined, httpRoutersOptions: [] });
+        clientPKC.on("error", () => {}); // Prevent uncaught errors from WebSocket reconnection
+        const rpcClient = clientPKC.clients.pkcRpcClients[RPC_URL];
+        const throwsWithoutOptions = (() => {
+            throw new Error("this challenge needs options");
+        }) as unknown as typeof customSkyChallenge;
+        try {
+            await resolveWhenConditionIsTrue({
+                toUpdate: clientPKC,
+                predicate: async () => Boolean(rpcClient.settings?.challenges),
+                eventName: "settingschange"
+            });
+            const events: { names: string[] }[] = [];
+            clientPKC.on("challengeschange", (event) => events.push(event));
+            serverPKC.registerChallenges({
+                challenges: { "throws-without-options": throwsWithoutOptions, "next-to-broken": customSkyChallenge }
+            });
+            await resolveWhenConditionIsTrue({
+                toUpdate: clientPKC,
+                predicate: async () => events.length > 0,
+                eventName: "challengeschange"
+            });
+            // settingschange is sent before the event, so the settings are the new ones by now
+            expect(rpcClient.settings!.challenges["next-to-broken"]?.description).to.equal(
+                "A custom challenge asking about the sky color."
+            );
+            expect(rpcClient.settings!.challenges).to.not.have.property("throws-without-options");
+            expect(rpcClient.settings!.challenges["sky-color"]).to.be.an("object");
+        } finally {
+            serverPKC.unregisterChallenges({ names: ["throws-without-options", "next-to-broken"] });
+            await clientPKC.destroy();
+        }
     });
 
     // The owner-facing configuration UI is the consumer these checks exist to serve, and it usually talks to

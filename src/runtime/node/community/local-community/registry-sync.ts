@@ -18,8 +18,10 @@ import type { PageSortFileFactoryInput } from "../../../../community/types.js";
 // they already run the new code; what goes stale is everything derived once: the record's community.challenges, the
 // resolved page sorts and the record's community.pageSorts. They are derived again here: at the start of every cycle,
 // before any CommentUpdate or page is generated, and between cycles when the instance says an entry this community
-// names has changed (registry-events.ts, issue #775). Nothing asks the registries on a timer, so a factory is called
-// again only when its entry is replaced: one that starts to return something else on its own is not noticed.
+// names has changed (registry-events.ts, issue #775). Nothing asks the registries on a timer. A page sort is resolved
+// again only when its factory is another one, so a sort factory that starts to return something else on its own is
+// not noticed. Challenge factories are called in every cycle, so one that does is picked up at the next cycle,
+// whenever the community runs one.
 
 const PAGE_SORTS_FINGERPRINT_KEY = STORAGE_KEYS[STORAGE_KEYS.PAGE_SORTS_FINGERPRINT];
 

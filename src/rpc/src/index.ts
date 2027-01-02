@@ -1308,19 +1308,30 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         // (issue #775).
         // A factory always gets a logger (issue #625). This listing belongs to no community, so it is the server's own
         // child under the package's namespace, with no publicKey or challengeIndex tag.
-        const challenges = mapValues(pkc.settings?.challenges ?? {}, ({ factory, source }, name) => ({
-            // both dropped keys are functions: they cannot be serialized, and both only ever run
-            // community-side on the node that owns the community
-            ...omit(factory({ challengeSettings: {}, log: this._log.child({ namespace: `challenge:${name}` }) }), [
-                "getChallenge",
-                "validateChallengeSettings"
-            ]),
-            source
-        }));
+        // A factory that throws with no options is a broken package: it is left out of the listing rather than failing
+        // the whole settings payload, which would keep every other entry from the clients too.
+        const challenges: PKCWsServerSettingsSerialized["challenges"] = {};
+        for (const [name, { factory, source }] of Object.entries(pkc.settings?.challenges ?? {})) {
+            try {
+                challenges[name] = {
+                    // both dropped keys are functions: they cannot be serialized, and both only ever run
+                    // community-side on the node that owns the community
+                    ...omit(factory({ challengeSettings: {}, log: this._log.child({ namespace: `challenge:${name}` }) }), [
+                        "getChallenge",
+                        "validateChallengeSettings"
+                    ]),
+                    source
+                };
+            } catch (e) {
+                this._log.error(
+                    `_serializeSettingsFromPKC: Challenge "${name}" could not be listed in the RPC settings because its factory threw`,
+                    e
+                );
+            }
+        }
 
         // Page sorts (issue #73): the same projection, functions dropped and `requireReplies` kept so a config UI can
-        // show what a sort costs. A factory that throws with no options is a broken package and is left out of the
-        // listing rather than failing the whole settings payload.
+        // show what a sort costs. A factory that throws is left out, as for challenges.
         const pageSorts: NonNullable<PKCWsServerSettingsSerialized["pageSorts"]> = {};
         for (const [name, { factory, source }] of Object.entries(pkc.settings?.pageSorts ?? {})) {
             try {
@@ -1528,8 +1539,15 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // this server's state live under it, so a client moving it would strand all of them, and it would let a
             // client point the server at any directory. Applied before the comparison, so a call that differs only in
             // dataPath is the no-op it should be
-            settings.pkcOptions = { ...settings.pkcOptions, dataPath: currentSettings.pkcOptions.dataPath };
-            if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentSettings.pkcOptions)) {
+            //
+            // `challenges` and `pageSorts` are the registries, which no client can send (a factory is a function) and
+            // which the server carries over by itself (issue #775). They are dropped from what the client sent and left
+            // out of the comparison: the pkc of a host that registers its packages through the options has both keys,
+            // and a client repeating its last call has neither, which must stay the no-op it is
+            const { challenges: _stripChallenges, pageSorts: _stripPageSorts, ...pkcOptionsOfClient } = settings.pkcOptions;
+            settings.pkcOptions = { ...pkcOptionsOfClient, dataPath: currentSettings.pkcOptions.dataPath };
+            const currentPKCOptionsWithoutRegistries = omit(currentSettings.pkcOptions, ["challenges", "pageSorts"]);
+            if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentPKCOptionsWithoutRegistries)) {
                 this._log("setSettings: RPC client called setSettings with the same settings as the current one, aborting");
                 return;
             }
@@ -1543,12 +1561,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             const newPKC = await this._createPKCInstanceFromSetSettings({
                 ...pkcOptionsWithoutNameResolvers,
                 nameResolvers: this.pkc.parsedPKCOptions.nameResolvers,
-                // What was registered on the instance being replaced, also after it was created (issue #775): a
-                // factory is a function no client can send, so without this every installed package would be gone
-                challenges: registeredFactories(this.pkc.settings.challenges),
-                pageSorts: registeredFactories(this.pkc.settings.pageSorts),
                 logger: { instance: this.pkc.logger }
             } as InputPKCOptions);
+            // What is registered on the instance being replaced (issue #775): a factory is a function no client can
+            // send, so without this every installed package would be gone. Read now and not before the wait above, with
+            // no await between here and the swap: a host can register and unregister on the old instance for as long
+            // as the server runs it, and none of that may be lost
+            newPKC.registerChallenges({ challenges: registeredFactories(oldPKC.settings.challenges) });
+            newPKC.registerPageSorts({ pageSorts: registeredFactories(oldPKC.settings.pageSorts) });
             this._initPKC(newPKC); // swap to new instance first so new RPC calls don't hit a destroyed pkc
             // Now, not when the old pkc is destroyed a minute later. Their subscribers are told why
             await oldPKC._cancelExports({ code: "ERR_EXPORT_SETTINGS_CHANGED", message: messages.ERR_EXPORT_SETTINGS_CHANGED });

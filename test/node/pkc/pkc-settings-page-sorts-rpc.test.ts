@@ -8,6 +8,7 @@ import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
 import type { RpcLocalCommunity } from "../../../dist/node/community/rpc-local-community.js";
 import type { PKCError } from "../../../dist/node/pkc-error.js";
 import type { PageSortFileFactory } from "../../../dist/node/community/types.js";
+import type { PKCWsServerSettingsSerialized } from "../../../dist/node/rpc/src/types.js";
 
 type PKCWsServerType = Awaited<ReturnType<typeof PKCWsServer.PKCWsServer>>;
 
@@ -426,6 +427,77 @@ describe("pkc.settings.pageSorts over RPC", () => {
             expect(events, "the instance that was replaced is not followed any more").to.deep.equal([{ names: ["carried-sort"] }]);
             expect(rpcClient.settings!.pageSorts!["carried-sort"].description).to.equal("on the new instance");
         } finally {
+            await clientPKC.destroy();
+        }
+    });
+
+    // The options a client can send, as a UI that changes one of them sends them
+    const optionsOfClient = (rpcClient: { settings?: PKCWsServerSettingsSerialized }, userAgent: string) => {
+        const currentOptions = rpcClient.settings!.pkcOptions;
+        return {
+            resolveAuthorNames: currentOptions.resolveAuthorNames,
+            validatePages: currentOptions.validatePages,
+            publishInterval: currentOptions.publishInterval,
+            updateInterval: currentOptions.updateInterval,
+            noData: currentOptions.noData,
+            httpRoutersOptions: currentOptions.httpRoutersOptions,
+            userAgent
+        };
+    };
+
+    it("a setSettings that repeats the options of the last one changes nothing, whatever is registered on the server", async () => {
+        const { clientPKC } = await connectClient();
+        const rpcClient = clientPKC.clients.pkcRpcClients[RPC_URL];
+        const server = rpcServer as unknown as { pkc: PKCType };
+        try {
+            // Every option as the server listed it, with one changed: what a settings UI sends. Without the registries,
+            // as a client that read its settings from a pkc created without them has it. The server's pkc may have
+            // both keys all the same: a host can pass its packages through the options
+            const { challenges: _challenges, pageSorts: _pageSorts, ...listedOptions } = rpcClient.settings!.pkcOptions;
+            const pkcOptions = { ...listedOptions, userAgent: "test-agent-repeated-" + Date.now() };
+            // the options as they arrived over the wire are wider than the input type
+            const newSettings = { pkcOptions } as unknown as Parameters<typeof rpcClient.setSettings>[0];
+            await rpcClient.setSettings(newSettings);
+            const pkcAfterTheFirstCall = server.pkc;
+            expect(pkcAfterTheFirstCall.parsedPKCOptions.userAgent).to.equal(pkcOptions.userAgent);
+            await rpcClient.setSettings(newSettings);
+            expect(server.pkc, "the same options must not replace the pkc, which restarts every community").to.equal(pkcAfterTheFirstCall);
+        } finally {
+            await clientPKC.destroy();
+        }
+    });
+
+    it("what is registered or unregistered on the server while setSettings builds the new pkc is on the new pkc", async () => {
+        const { clientPKC } = await connectClient();
+        const rpcClient = clientPKC.clients.pkcRpcClients[RPC_URL];
+        const server = rpcServer as unknown as {
+            pkc: PKCType;
+            _createPKCInstanceFromSetSettings: (newOptions: Record<string, unknown>) => Promise<PKCType>;
+        };
+        const makeSort = (sortName: string) =>
+            (() => ({
+                sortName,
+                description: sortName,
+                score: ({ comment }: { comment: { timestamp: number } }) => comment.timestamp
+            })) as unknown as PageSortFileFactory;
+        const createPKC = server._createPKCInstanceFromSetSettings;
+        const oldPKC = server.pkc;
+        oldPKC.registerPageSorts({ pageSorts: { "removed-during-the-wait": makeSort("removed-during-the-wait") } });
+        try {
+            server._createPKCInstanceFromSetSettings = async (newOptions) => {
+                const newPKC = await createPKC(newOptions);
+                // the old pkc is still the one the server runs, and a host (a package reload) changes its registries
+                oldPKC.registerPageSorts({ pageSorts: { "added-during-the-wait": makeSort("added-during-the-wait") } });
+                oldPKC.unregisterPageSorts({ names: ["removed-during-the-wait"] });
+                return newPKC;
+            };
+            await rpcClient.setSettings({ pkcOptions: optionsOfClient(rpcClient, "test-agent-during-" + Date.now()) });
+            expect(server.pkc, "the server runs on a new instance").to.not.equal(oldPKC);
+            expect(server.pkc.settings.pageSorts["added-during-the-wait"]?.source).to.equal("registered");
+            expect(server.pkc.settings.pageSorts).to.not.have.property("removed-during-the-wait");
+            expect(server.pkc.settings.pageSorts["custom-newest"]?.source).to.equal("registered");
+        } finally {
+            server._createPKCInstanceFromSetSettings = createPKC;
             await clientPKC.destroy();
         }
     });

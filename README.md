@@ -1487,7 +1487,7 @@ On an RPC client `pkc.settings` holds what the client's own pkc-js ships. What i
 
 - One call changes several entries and emits one event, with only the names that changed. Registering the factory that is already registered under a name, or unregistering a name that is not registered (or that is a built-in alone), does nothing and emits nothing.
 - A started community that names a changed entry follows it without a restart: its record is published again with the new `community.challenges` / `community.pageSorts`, and its pages are generated again with the new sort. An RPC server tells its clients.
-- A factory is called again only when its entry is replaced. To change what a challenge or a sort does while communities run, register it again; a factory that starts to return something else on its own is not noticed.
+- Nothing asks the registries between publish cycles. To change what a challenge or a sort does while communities run, register it again. A page sort is resolved again only when its entry is replaced, so a sort factory that starts to return something else on its own is not noticed. A challenge factory is called in every publish cycle, so one that starts to return something else is picked up whenever the community next runs a cycle, which an idle community may not do for a long time.
 - On an RPC client all four throw `ERR_CAN_NOT_CHANGE_REGISTRIES_OF_RPC_CLIENT`: a factory is a function, which cannot be sent to the server. Register on the PKC instance the server runs.
 
 #### Example

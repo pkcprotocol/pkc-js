@@ -677,8 +677,8 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     //
     // Each call changes several entries and emits one event with the names that changed, or none when nothing did.
     // The started communities of this instance that use one of those names run their registry sync on the event, and
-    // an RPC server tells its clients. A factory is called again only when its entry is replaced: one that starts to
-    // return something else without being registered again is not noticed.
+    // an RPC server tells its clients. Nothing asks the registries between publish cycles: to change what an entry
+    // does, register it again (registry-sync.ts says what is noticed without that).
 
     // Adds challenges, or replaces the ones registered under the same names. A name pkc-js ships a challenge under
     // is taken over for as long as the entry is registered.
@@ -719,7 +719,11 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     // An entry is the function a package exports. Anything else (a registry entry passed back in, a module object)
     // would only fail later, wherever the entry is first called: in a community, or in the settings an RPC server
     // sends, which no client would then receive
+    //
+    // "__proto__" is refused as a name: assigned on a plain object it sets the prototype instead of adding an entry, so
+    // it would never be listed, every repeated call would emit a change and unregistering it would do nothing
     private _throwIfNotFactories(entries: Record<string, unknown>) {
+        if (Object.keys(entries).includes("__proto__")) throw new PKCError("ERR_REGISTRY_NAME_IS_RESERVED", { names: ["__proto__"] });
         const names = Object.keys(entries).filter((name) => typeof entries[name] !== "function");
         if (names.length > 0) throw new PKCError("ERR_REGISTRY_ENTRY_IS_NOT_A_FACTORY", { names });
     }

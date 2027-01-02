@@ -375,8 +375,10 @@ republished only when it changed. Challenges themselves already run the current 
 Nothing asks the registries on a timer (issue #775). `pkc.registerPageSorts`, `pkc.unregisterPageSorts`,
 `pkc.registerChallenges` and `pkc.unregisterChallenges` emit `pagesortschange` / `challengeschange` on the
 instance with the names that changed, and a started community that names one of them runs the checks above when
-the event arrives; every publish cycle runs them too. So a factory is called again only when its entry is
-replaced: a package that wants to change what a sort does registers it again. An RPC server sends both events
+the event arrives; every publish cycle runs them too. A page sort is resolved again only when its entry is
+replaced (the check compares the factory), so a package that wants to change what a sort does registers it
+again. Challenge factories are called in every publish cycle, so a challenge that starts to describe itself
+differently is picked up at the community's next cycle, whenever that is. An RPC server sends both events
 to its settings subscribers, after a `settingschange` with the registries as they are now, so connected clients
 see new names without reconnecting.
 
