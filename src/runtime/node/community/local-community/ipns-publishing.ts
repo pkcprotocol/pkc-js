@@ -44,6 +44,7 @@ import { providePubsubTopicRoutingCidsIfNeeded } from "./pubsub.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
 import { syncWithRegistries } from "./registry-sync.js";
+import { scalableRecordsOf } from "./scalable-records.js";
 
 export async function calculateNewPostUpdates(community: LocalCommunity): Promise<CommunityIpfsType["postUpdates"]> {
     const postUpdates: CommunityIpfsType["postUpdates"] = {};
@@ -198,7 +199,9 @@ async function calculateNextCommunityRecord(
     // before this point leaves every comment flagged for the next one.
     if (cidsUpdatedInThisCycle.length > 0) community._dbHandler.markCommentsAsPublishedToPostUpdates(cidsUpdatedInThisCycle);
 
-    const newPostUpdates = await community._calculateNewPostUpdates();
+    const scalable = scalableRecordsOf(community);
+    const scalableFolders = scalable ? await scalable.recordFolders() : undefined;
+    const newPostUpdates = scalableFolders ? scalableFolders.postUpdates : await community._calculateNewPostUpdates();
     const newModQueue = await community._pageGenerator.generateModQueuePages();
 
     const kuboRpcClient = community._clientsManager.getDefaultKuboRpcClient();
@@ -239,6 +242,7 @@ async function calculateNextCommunityRecord(
             statsCid,
             updatedAt,
             postUpdates: newPostUpdates,
+            ...(scalableFolders?.authors ? { authors: scalableFolders.authors } : {}),
             protocolVersion: env.PROTOCOL_VERSION
         })
     };
@@ -253,18 +257,23 @@ async function calculateNextCommunityRecord(
     const availablePostsSize = MAX_FILE_SIZE_BYTES_FOR_COMMUNITY_IPFS - communityWithoutPostsSignatureSize - expectedSignatureSize - 1000;
 
     // Which sorts are generated and which embed is settings.pages' call (issue #73); the preloaded ones share availablePostsSize
-    const generatedPosts = await generatePagesReportingFailedSorts({
-        community,
-        log,
-        generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
-    });
+    const generatedPosts = scalable
+        ? undefined
+        : await generatePagesReportingFailedSorts({
+              community,
+              log,
+              generate: () => community._pageGenerator.generateCommunityPosts({ preloadedPageSizeBytes: availablePostsSize })
+          });
+    const scalablePosts = scalable ? await scalable.recordPosts(availablePostsSize) : undefined;
 
     // posts should not be cleaned up because we want to make sure not to modify authors' posts
 
     // Extract allPageCids from generation result for DB CID-ref storage and unpinning
     const newPostsAllPageCids = generatedPosts && !("singlePreloadedPage" in generatedPosts) ? generatedPosts.allPageCids : undefined;
 
-    if (generatedPosts) {
+    if (scalablePosts) {
+        newIpns.posts = scalablePosts;
+    } else if (generatedPosts) {
         newIpns.posts = wirePagesFromGeneration(generatedPosts);
     } else {
         await community._updateDbInternalState({ posts: undefined }); // make sure db resets posts as well
@@ -532,6 +541,15 @@ export async function updateCommentsAndWritePostUpdates(community: LocalCommunit
     // contention into a full republish. Let the error propagate and let the retries do their job.
     const cidsUpdatedInThisCycle: string[] = [];
     let postRowsSeen = 0;
+    // Scalable format (issue #778): every update goes to one folder, slice by slice, and the post sorts are written last
+    const scalable = scalableRecordsOf(community);
+    if (scalable) {
+        await updateCommentsThatNeedToBeUpdated(community, (rows) => {
+            for (const row of rows) cidsUpdatedInThisCycle.push(row.newCommentUpdate.cid);
+        });
+        if (await scalable.writeFolder({ last: true })) community._communityUpdateTrigger = true;
+        return cidsUpdatedInThisCycle;
+    }
     await updateCommentsThatNeedToBeUpdated(community, async (rows) => {
         for (const row of rows) cidsUpdatedInThisCycle.push(row.newCommentUpdate.cid);
         const postRows = rows.filter(

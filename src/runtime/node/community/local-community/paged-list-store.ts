@@ -211,6 +211,20 @@ export class PagedListStore {
         return row?.rootCid ?? undefined;
     }
 
+    hasEntries(list: PagedListName): boolean {
+        const listId = this._listId(list, false);
+        return listId !== undefined && this._prepare(`SELECT 1 FROM ${TABLE_ENTRIES} WHERE listId = ? LIMIT 1`).get(listId) !== undefined;
+    }
+
+    // The ids of the first entries of a list, in its order
+    queryFirstEntryIds(list: PagedListName, limit: number): number[] {
+        const listId = this._listId(list, false);
+        if (listId === undefined) return [];
+        return (<{ commentId: number }[]>(
+            this._prepare(`SELECT commentId FROM ${TABLE_ENTRIES} WHERE listId = ? ORDER BY orderKey LIMIT ?`).all(listId, limit)
+        )).map((row) => row.commentId);
+    }
+
     // The blocks flush() made that the node does not have yet, oldest call first
     queryBlocksToPut(limit: number): { cid: string; bytes: Uint8Array }[] {
         return <{ cid: string; bytes: Uint8Array }[]>this._prepare(`SELECT cid, bytes FROM ${TABLE_BLOCKS} LIMIT ?`).all(limit);

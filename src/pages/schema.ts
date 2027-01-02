@@ -8,7 +8,10 @@ import { isForbiddenWireName } from "../object-key-util.js";
 
 export const PageIpfsSchema = z.object({
     comments: z.lazy(() => z.object({ comment: CommentIpfsSchema.loose(), commentUpdate: CommentUpdateSchema.loose() }).array()),
-    nextCid: CidStringSchema.optional()
+    nextCid: CidStringSchema.optional(),
+    // Scalable format (issue #778): the totals of the authors of the page's comments, by the public key on their
+    // comments. Only the page a community record embeds carries it.
+    authors: z.record(z.string(), CommunityAuthorSchema).optional()
 });
 
 // Any non-empty sort name a page-sort package declares (settings.pages, #73), except the ones that are not safe as
@@ -32,12 +35,16 @@ export const ReplySortNameSchema = z.enum(["best", "new", "old", "newFlat", "old
 // TODO combine the two into one schema
 export const PostsPagesIpfsSchema = z.object({
     pages: z.record(PostSortNameSchema, PageIpfsSchema), // pre loaded pages
-    pageCids: z.record(PostSortNameSchema, CidStringSchema).optional() // pageCids is optional if all posts can fit in one preloaded page
+    pageCids: z.record(PostSortNameSchema, CidStringSchema).optional(), // pageCids is optional if all posts can fit in one preloaded page
+    // Scalable format (issue #778): the index of each post sort's pages of links
+    pageIndexCids: z.record(PostSortNameSchema, CidStringSchema).optional()
 });
 
 export const RepliesPagesIpfsSchema = z.object({
     pages: z.record(ReplySortNameSchema, PageIpfsSchema), // pre loaded pages
-    pageCids: z.record(ReplySortNameSchema, CidStringSchema).optional() // pageCids is optional if all replies can fit in one preloaded page
+    pageCids: z.record(ReplySortNameSchema, CidStringSchema).optional(), // pageCids is optional if all replies can fit in one preloaded page
+    // Scalable format (issue #778): the index of each reply sort of the post's thread, a flat list of every reply under it
+    pageIndexCids: z.record(ReplySortNameSchema, CidStringSchema).optional()
 });
 
 export const ModQueuePagesIpfsSchema = z.object({
