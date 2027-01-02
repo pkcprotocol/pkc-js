@@ -461,6 +461,17 @@ export async function syncPostUpdatesWithIpfs(
 }
 
 export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity) {
+    // Scalable format (issue #778): both queries below read every post. A CPU profile of a stream of publications
+    // showed them to be a fifth of the host's CPU when run every cycle, so they run when a post is due to change
+    // bucket and at most once a minute. PROVISIONAL: a post may sit in its old bucket up to a minute longer.
+    const scalable = scalableRecordsOf(community);
+    if (scalable) {
+        if (!scalable.postBucketsCheckDue()) return;
+        for (const post of community._dbHandler.queryPostsWithOutdatedBuckets(community._postUpdatesBuckets))
+            scalable.enqueueCommentAndAncestors(post.cid);
+        scalable.notePostBucketsChecked(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
+        return;
+    }
     if (!community.postUpdates) return;
     // Look for posts whose buckets should be changed
 
@@ -469,9 +480,6 @@ export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity
     if (postsWithOutdatedPostUpdateBucket.length === 0) return;
 
     community._dbHandler.forceUpdateOnAllCommentsWithCid(postsWithOutdatedPostUpdateBucket.map((post) => post.cid));
-    // Scalable format (issue #778): the post is queued, and its folder moves to the new bucket when its update is written
-    const scalable = scalableRecordsOf(community);
-    if (scalable) for (const post of postsWithOutdatedPostUpdateBucket) scalable.enqueueCommentAndAncestors(post.cid);
 
     log(
         `_adjustPostUpdatesBucketsIfNeeded: Found ${postsWithOutdatedPostUpdateBucket.length} posts with outdated buckets and forced their updates`

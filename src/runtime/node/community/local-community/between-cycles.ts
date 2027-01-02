@@ -44,7 +44,9 @@ export function nextTimeDrivenStepDueAtMs(community: LocalCommunity): number | u
     };
     const retentionSeconds = community.settings?.purgeDisapprovedCommentsOlderThan;
     if (typeof retentionSeconds === "number") add(community._dbHandler.queryNextDisapprovedCommentPurgeAt(retentionSeconds));
-    if (community.postUpdates) add(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
+    const scalable = scalableRecordsOf(community);
+    if (scalable) add(scalable.postBucketsNextCheckAtSeconds());
+    else if (community.postUpdates) add(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
     add(community._dbHandler.queryNextWindowedReplySortChangeAt());
     // Due now, which the loop turns into one publishInterval from now. Not asked when a record was requested since:
     // the cycle that follows looks for itself, and this is asked again after it.

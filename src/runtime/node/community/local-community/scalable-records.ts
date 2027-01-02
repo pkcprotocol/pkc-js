@@ -416,6 +416,24 @@ export class ScalableRecords {
         this._writtenCids = [];
     }
 
+    // ---- posts ageing from one postUpdates bucket into the next ----
+
+    private _postBuckets: { checkedAtMs: number; nextChangeAtSeconds: number | undefined } | undefined;
+    // When it is next worth looking for posts that changed bucket, in seconds since the epoch: when the next post is
+    // due to, and no sooner than a minute after the last look. With no post due, an hour after it, for posts written since.
+    postBucketsNextCheckAtSeconds(): number {
+        if (!this._postBuckets) return 0;
+        const checkedAt = this._postBuckets.checkedAtMs / 1000;
+        const nextChangeAt = this._postBuckets.nextChangeAtSeconds;
+        return nextChangeAt === undefined ? checkedAt + 3600 : Math.max(nextChangeAt, checkedAt + 60);
+    }
+    postBucketsCheckDue(): boolean {
+        return Date.now() / 1000 >= this.postBucketsNextCheckAtSeconds();
+    }
+    notePostBucketsChecked(nextChangeAtSeconds: number | undefined): void {
+        this._postBuckets = { checkedAtMs: Date.now(), nextChangeAtSeconds };
+    }
+
     // ---- the community record ----
 
     private _stats: { value: ReturnType<LocalCommunity["_dbHandler"]["queryCommunityStats"]>; countedAtMs: number } | undefined;
