@@ -81,6 +81,7 @@ import { messages } from "../../../errors.js";
 import type { PseudonymityAliasRow, PurgedCommentTableRows } from "./db-handler-types.js";
 import { getAuthorNameFromWire } from "../../../publications/publication-author.js";
 import type { PageSortReplyEntry } from "../../../pages/types.js";
+import { scalableRecordsOf } from "./local-community/scalable-records.js";
 
 // What the update cycle calculates per comment (issue #352): everything of a CommentUpdate but the signature, the
 // timestamp, the reply pages and the protocol version
@@ -1796,6 +1797,8 @@ export class DbHandler {
         });
 
         insertMany(processedVotes);
+        const scalable = scalableRecordsOf(this._community);
+        if (scalable) for (const vote of votes) scalable.enqueueCommentAndAncestors(vote.commentCid);
     }
 
     insertComments(comments: CommentsTableRowInsert[]): void {
@@ -1826,6 +1829,8 @@ export class DbHandler {
         });
 
         insertMany(processedComments);
+        const scalable = scalableRecordsOf(this._community);
+        if (scalable) for (const comment of comments) scalable.enqueueCommentAndAncestors(comment.cid);
     }
 
     insertPseudonymityAliases(aliases: PseudonymityAliasRow[]): void {
@@ -1925,6 +1930,8 @@ export class DbHandler {
         });
 
         insertMany(processedModerations);
+        const scalable = scalableRecordsOf(this._community);
+        if (scalable) for (const moderation of moderations) scalable.enqueueCommentAndAncestors(moderation.commentCid);
     }
 
     insertCommentEdits(edits: CommentEditsTableRowInsert[]): void {
@@ -1953,6 +1960,8 @@ export class DbHandler {
         });
 
         insertMany(processedEdits);
+        const scalable = scalableRecordsOf(this._community);
+        if (scalable) for (const edit of edits) scalable.enqueueCommentAndAncestors(edit.commentCid);
     }
 
     queryVote(commentCid: string, authorSignerAddress: string): VotesTableRow | undefined {

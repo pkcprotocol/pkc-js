@@ -80,6 +80,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
     challenges?: CommunityIpfsType["challenges"];
     pageSorts?: CommunityIpfsType["pageSorts"]; // what the community publishes about its configured page sorts (issue #73)
     postUpdates?: CommunityIpfsType["postUpdates"];
+    authors?: CommunityIpfsType["authors"]; // scalable format (issue #778): the folder of author records
 
     // to be overridden by local community classes
     startedState?: "stopped" | CommunityStartedState = "stopped";
@@ -421,6 +422,7 @@ export class RemoteCommunity extends TypedEmitter<CommunityEvents> implements Om
         this.rules = newProps.rules;
         this.flairs = newProps.flairs;
         this.postUpdates = newProps.postUpdates;
+        this.authors = newProps.authors;
         this.challenges = newProps.challenges;
         this.pageSorts = newProps.pageSorts;
         this.statsCid = newProps.statsCid;

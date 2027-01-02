@@ -23,6 +23,7 @@ import { rmUnneededMfsPaths } from "./cleanup.js";
 import { writePostUpdatesToBucket } from "./post-updates-bucket.js";
 import { wirePagesFromGeneration } from "../page-generator.js";
 import { generatePagesReportingFailedSorts } from "../page-sorts/index.js";
+import { scalableRecordsOf } from "./scalable-records.js";
 
 const textEncoder = new TextEncoder();
 
@@ -131,15 +132,26 @@ export async function calculateNewCommentUpdate(opts: {
     });
     const adjustedPreloadedRepliesPageSizeBytes = Math.max(inlineRepliesBudget, 1);
 
+    // Scalable format (issue #778): the update carries the comment's own data. The author's totals are a record of
+    // their own, no reply is embedded, and a post names the index of each sort of its thread.
+    const scalable = scalableRecordsOf(community);
+    if (scalable) {
+        delete commentUpdatePriorToSigning.author;
+        const threadLists = comment.depth === 0 ? scalable.flushThreadAndGetReplies(comment.cid) : undefined;
+        if (threadLists) commentUpdatePriorToSigning.replies = threadLists;
+    }
+
     // Which reply sorts are generated and which embed is settings.pages' call (issue #73)
-    const generatedRepliesPages = await generatePagesReportingFailedSorts({
-        community,
-        log,
-        generate: () =>
-            comment.depth === 0
-                ? community._pageGenerator.generatePostPages(comment, adjustedPreloadedRepliesPageSizeBytes)
-                : community._pageGenerator.generateReplyPages(comment, adjustedPreloadedRepliesPageSizeBytes)
-    });
+    const generatedRepliesPages = scalable
+        ? undefined
+        : await generatePagesReportingFailedSorts({
+              community,
+              log,
+              generate: () =>
+                  comment.depth === 0
+                      ? community._pageGenerator.generatePostPages(comment, adjustedPreloadedRepliesPageSizeBytes)
+                      : community._pageGenerator.generateReplyPages(comment, adjustedPreloadedRepliesPageSizeBytes)
+          });
 
     // we have to make sure not clean up submissions of authors by calling cleanUpBeforePublishing
     if (generatedRepliesPages) commentUpdatePriorToSigning.replies = wirePagesFromGeneration(generatedRepliesPages);
@@ -253,7 +265,9 @@ export async function updateCommentsThatNeedToBeUpdated(
     // Which comments to update, as one cid per comment grouped by depth and nothing else: at 3.1M comments
     // the full rows were 2.7 GB of heap before the first CommentUpdate was calculated (issue #355). Each
     // slice below loads its own rows.
-    const cidsByDepth = community._dbHandler.queryCidsToBeUpdatedByDepth();
+    // Scalable format (issue #778): the comments to update were queued as their publications were written
+    const scalable = scalableRecordsOf(community);
+    const cidsByDepth = scalable ? scalable.takeQueuedCidsByDepth() : community._dbHandler.queryCidsToBeUpdatedByDepth();
     let commentsToUpdateCount = 0;
     for (const cids of cidsByDepth.values()) commentsToUpdateCount += cids.length;
 
@@ -300,6 +314,20 @@ export async function updateCommentsThatNeedToBeUpdated(
                 )
             );
             community._dbHandler.upsertCommentUpdates(sliceResults.map((result) => result.newCommentUpdateToWriteToDb));
+            if (scalable) {
+                slice.forEach((comment, i) => {
+                    scalable.noteCommentUpdateWritten({
+                        comment,
+                        update: sliceResults[i].newCommentUpdate,
+                        bucket: sliceResults[i].newCommentUpdateToWriteToDb.postUpdatesBucket ?? undefined,
+                        bucketBefore: stored.get(comment.cid)?.postUpdatesBucket ?? undefined
+                    });
+                    // the totals of an author change with their own comments and the votes on them, not with replies under them
+                    if (scalable.isDirectlyQueued(comment.cid)) scalable.noteAuthorToWrite(comment);
+                });
+                // each slice goes to the folder before the next is calculated: a cycle over a whole board holds one slice
+                await scalable.writeFolder({ last: false });
+            }
             if (onCommentUpdatesWritten) await onCommentUpdatesWritten(sliceResults);
             else allCommentUpdateRows!.push(...sliceResults);
         }
@@ -433,6 +461,17 @@ export async function syncPostUpdatesWithIpfs(
 }
 
 export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity) {
+    // Scalable format (issue #778): both queries below read every post. A CPU profile of a stream of publications
+    // showed them to be a fifth of the host's CPU when run every cycle, so they run when a post is due to change
+    // bucket and at most once a minute. PROVISIONAL: a post may sit in its old bucket up to a minute longer.
+    const scalable = scalableRecordsOf(community);
+    if (scalable) {
+        if (!scalable.postBucketsCheckDue()) return;
+        for (const post of community._dbHandler.queryPostsWithOutdatedBuckets(community._postUpdatesBuckets))
+            scalable.enqueueCommentAndAncestors(post.cid);
+        scalable.notePostBucketsChecked(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
+        return;
+    }
     if (!community.postUpdates) return;
     // Look for posts whose buckets should be changed
 

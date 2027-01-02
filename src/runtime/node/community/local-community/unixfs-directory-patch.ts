@@ -60,7 +60,13 @@ export async function patchUnixFsDirectory({
     getBlock: (cid: CID) => Promise<Uint8Array>;
     // A basic directory whose links (name + cid bytes) add up to more than this becomes a HAMT
     shardSplitThresholdBytes: number;
-}): Promise<{ cid: CID; newBlocks: UnixFsBlock[] }> {
+}): Promise<{
+    cid: CID;
+    newBlocks: UnixFsBlock[];
+    // The size a link to the directory carries (its own blocks plus everything under it). Set when the directory
+    // changed: a directory left as it was keeps the link it had.
+    size?: number;
+}> {
     const cidVersion = directoryCid?.version ?? 0;
     const newBlocks: UnixFsBlock[] = [];
     const storeNode = async (node: dagPb.PBNode): Promise<{ cid: CID; bytes: Uint8Array }> => {
@@ -216,8 +222,9 @@ export async function patchUnixFsDirectory({
         const unixfs = UnixFS.unmarshal(node.Data);
         metadata = { mode: unixfs.mode, mtime: unixfs.mtime };
         if (unixfs.type === "hamt-sharded-directory") {
-            const cid = await patchHamt(new HamtShard({ cid: directoryCid, size: 0 }), metadata);
-            return { cid, newBlocks };
+            const root = new HamtShard({ cid: directoryCid, size: 0 });
+            const cid = await patchHamt(root, metadata);
+            return { cid, newBlocks, size: cid.equals(directoryCid) ? undefined : root.stored!.size };
         }
         if (unixfs.type !== "directory") throw Error(`Expected a UnixFS directory at ${directoryCid.toString()}, got ${unixfs.type}`);
         for (const link of node.Links) {
@@ -242,13 +249,78 @@ export async function patchUnixFsDirectory({
     if (linksBytes > shardSplitThresholdBytes) {
         const root = new HamtShard();
         for (const entry of entries.values()) await putEntry(root, 0, entry);
-        return { cid: (await storeShard(root, metadata)).cid, newBlocks };
+        const stored = await storeShard(root, metadata);
+        return { cid: stored.cid, newBlocks, size: stored.size };
     }
-    const { cid } = await storeNode({
+    let linkedSize = 0;
+    for (const entry of entries.values()) linkedSize += entry.size;
+    const { cid, bytes } = await storeNode({
         Data: new UnixFS({ type: "directory", mode: metadata.mode, mtime: metadata.mtime }).marshal(),
         Links: [...entries.values()].map((entry) => ({ Name: entry.name, Hash: entry.cid, Tsize: entry.size }))
     });
-    return { cid, newBlocks };
+    return { cid, newBlocks, size: bytes.length + linkedSize };
+}
+
+// The entries some names have in a directory, reading only the nodes on those names' paths. A name the directory does
+// not hold is absent from the result.
+export async function lookupUnixFsDirectoryEntries({
+    directoryCid,
+    names,
+    getBlock
+}: {
+    directoryCid: CID;
+    names: readonly string[];
+    getBlock: (cid: CID) => Promise<Uint8Array>;
+}): Promise<Map<string, UnixFsDirectoryEntry>> {
+    const found = new Map<string, UnixFsDirectoryEntry>();
+    const rootNode = dagPb.decode(await getBlock(directoryCid));
+    if (!rootNode.Data) throw Error(`Expected a UnixFS directory at ${directoryCid.toString()}, got a node without data`);
+    const rootType = UnixFS.unmarshal(rootNode.Data).type;
+    if (rootType === "directory") {
+        const wanted = new Set(names);
+        for (const link of rootNode.Links) {
+            const name = link.Name ?? "";
+            if (wanted.has(name)) found.set(name, { name, cid: CID.decode(link.Hash.bytes), size: link.Tsize ?? 0 });
+        }
+        return found;
+    }
+    if (rootType !== "hamt-sharded-directory") throw Error(`Expected a UnixFS directory at ${directoryCid.toString()}, got ${rootType}`);
+    // shards are read once however many names pass through them
+    const shards = new Map<string, Promise<dagPb.PBNode>>([[directoryCid.toString(), Promise.resolve(rootNode)]]);
+    const shardAt = (cid: CID) => {
+        let shard = shards.get(cid.toString());
+        if (!shard) {
+            shard = getBlock(cid).then((bytes) => {
+                const node = dagPb.decode(bytes);
+                readHamtShardMetadata(node, cid);
+                return node;
+            });
+            shards.set(cid.toString(), shard);
+        }
+        return shard;
+    };
+    const limit = pLimit(SHARD_FETCH_CONCURRENCY);
+    await Promise.all(
+        names.map((name) =>
+            limit(async () => {
+                const slots = (await murmur3128.encode(textEncoder.encode(name))).subarray(0, HAMT_MAX_DEPTH);
+                let shardCid = directoryCid;
+                for (let depth = 0; depth < HAMT_MAX_DEPTH; depth++) {
+                    const prefix = slots[depth].toString(16).toUpperCase().padStart(HAMT_SLOT_PREFIX_LENGTH, "0");
+                    const link = (await shardAt(shardCid)).Links.find((candidate) => (candidate.Name ?? "").startsWith(prefix));
+                    if (!link) return;
+                    const linkName = link.Name ?? "";
+                    if (linkName.length > HAMT_SLOT_PREFIX_LENGTH) {
+                        if (linkName.slice(HAMT_SLOT_PREFIX_LENGTH) === name)
+                            found.set(name, { name, cid: CID.decode(link.Hash.bytes), size: link.Tsize ?? 0 });
+                        return;
+                    }
+                    shardCid = CID.decode(link.Hash.bytes);
+                }
+            })
+        )
+    );
+    return found;
 }
 
 function readHamtShardMetadata(node: dagPb.PBNode, cid: CID): UnixFS {

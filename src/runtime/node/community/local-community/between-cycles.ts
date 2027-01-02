@@ -20,6 +20,7 @@
 // written again. Both are rows in the DB and neither asks for a record. The cycle every publishInterval used to find
 // them, so the loop asks the DB after each cycle whether any comment is flagged, and if so runs the next cycle one
 // publishInterval later, as before. A wake for the checks alone still reads no DB.
+import { scalableRecordsOf } from "./scalable-records.js";
 import type { LocalCommunity } from "../local-community.js";
 import { syncWithRegistries } from "./registry-sync.js";
 
@@ -43,10 +44,16 @@ export function nextTimeDrivenStepDueAtMs(community: LocalCommunity): number | u
     };
     const retentionSeconds = community.settings?.purgeDisapprovedCommentsOlderThan;
     if (typeof retentionSeconds === "number") add(community._dbHandler.queryNextDisapprovedCommentPurgeAt(retentionSeconds));
-    if (community.postUpdates) add(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
+    const scalable = scalableRecordsOf(community);
+    if (scalable) add(scalable.postBucketsNextCheckAtSeconds());
+    else if (community.postUpdates) add(community._dbHandler.queryNextPostUpdatesBucketChangeAt(community._postUpdatesBuckets));
     add(community._dbHandler.queryNextWindowedReplySortChangeAt());
     // Due now, which the loop turns into one publishInterval from now. Not asked when a record was requested since:
     // the cycle that follows looks for itself, and this is asked again after it.
-    if (!community._communityUpdateTrigger && community._dbHandler.queryHasCommentsToBeUpdated()) add(0);
+    if (
+        !community._communityUpdateTrigger &&
+        (scalableRecordsOf(community)?.hasQueuedComments() ?? community._dbHandler.queryHasCommentsToBeUpdated())
+    )
+        add(0);
     return dueAtSeconds.length > 0 ? Math.min(...dueAtSeconds) * 1000 : undefined;
 }

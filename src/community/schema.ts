@@ -437,6 +437,7 @@ export const CommunityIpfsSchema = z
         statsCid: CidStringSchema.optional(),
         protocolVersion: ProtocolVersionSchema,
         postUpdates: z.record(nonNegativeIntStringSchema, CidStringSchema).optional(),
+        authors: CidStringSchema.optional(), // scalable format (issue #778): the folder of author records, one file per author public key
         title: z.string().optional(),
         description: z.string().optional(),
         roles: z.record(CommunityRoleKeySchema, CommunityRoleSchema).optional(),

@@ -46,8 +46,17 @@ export interface SeedLargeBoardOptions {
     batchSize?: number;
     /** Timestamp of the first post; posts are one minute apart, replies five seconds apart after their post. */
     firstPostTimestamp?: number;
+    /**
+     * The text of each comment, asked once per comment in seeding order. Left out, every comment carries the fixed
+     * 200-character content and posts the title `post <n>`. `random` is the seeder's own generator, so drawing from
+     * it keeps a run reproducible (and changes the board shape that the same seed gives without this option).
+     */
+    contentOf?: (kind: "post" | "reply", random: () => number) => SeededCommentText;
     onProgress?: (progress: { posts: number; comments: number; elapsedMs: number }) => void;
 }
+
+/** What an author writes in a comment: a post has a title, and either content or a link. */
+export type SeededCommentText = Pick<CommentOptionsToSign, "content" | "title" | "link">;
 
 export interface SeedLargeBoardResult {
     posts: number;
@@ -59,6 +68,8 @@ export interface SeedLargeBoardResult {
     newestPostCid: string;
     /** One past the last seeded timestamp, so a later call can append to the same board. */
     nextTimestamp: number;
+    /** The author pool every comment was signed from, so a caller can sign an edit as a comment's own author. */
+    authorSigners: SignerType[];
 }
 
 const CONTENT = "x".repeat(200); // the bench's entry size, so page byte sizes line up with its tables
@@ -90,7 +101,7 @@ export async function buildSeededCommentRow({
     community: LocalCommunity;
     signer: SignerType;
     depth: number;
-    fields: Pick<CommentOptionsToSign, "content" | "title" | "parentCid" | "postCid" | "timestamp">;
+    fields: Pick<CommentOptionsToSign, "content" | "title" | "link" | "parentCid" | "postCid" | "timestamp">;
 }): Promise<{ cid: string; row: CommentsTableRowInsert }> {
     // A wire author with no fields is dropped by cleanWireAuthor, which would leave the stored comment without the
     // `author` its signature names; production comments carry a displayName, so these do too. Whether a real
@@ -170,7 +181,10 @@ export async function seedLargeBoard(opts: SeedLargeBoardOptions): Promise<SeedL
             community,
             signer: nextAuthor(),
             depth: 0,
-            fields: { title: `post ${i}`, content: CONTENT, timestamp: postTimestamp }
+            fields: {
+                ...(opts.contentOf ? opts.contentOf("post", random) : { title: `post ${i}`, content: CONTENT }),
+                timestamp: postTimestamp
+            }
         });
         await push(post.row);
         newestPostCid = post.cid;
@@ -185,7 +199,12 @@ export async function seedLargeBoard(opts: SeedLargeBoardOptions): Promise<SeedL
                 community,
                 signer: nextAuthor(),
                 depth,
-                fields: { content: CONTENT, parentCid: nested ? nested.cid : post.cid, postCid: post.cid, timestamp }
+                fields: {
+                    ...(opts.contentOf ? opts.contentOf("reply", random) : { content: CONTENT }),
+                    parentCid: nested ? nested.cid : post.cid,
+                    postCid: post.cid,
+                    timestamp
+                }
             });
             await push(reply.row);
             replies.push({ cid: reply.cid, depth });
@@ -204,6 +223,7 @@ export async function seedLargeBoard(opts: SeedLargeBoardOptions): Promise<SeedL
         authors: authorCount,
         seedMs: Math.round(performance.now() - start),
         newestPostCid,
-        nextTimestamp
+        nextTimestamp,
+        authorSigners: authors
     };
 }

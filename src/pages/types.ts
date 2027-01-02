@@ -1,6 +1,10 @@
 import { z } from "zod";
 import {
+    AuthorRecordIpfsSchema,
     GetPageParamSchema,
+    LinkPageEntrySchema,
+    LinkPageIpfsSchema,
+    PageIndexNodeIpfsSchema,
     PageIpfsSchema,
     PostSortNameSchema,
     PostsPagesIpfsSchema,
@@ -18,6 +22,12 @@ import { JsonOfClass } from "../types.js";
 import { PostsPages, RepliesPages } from "./pages.js";
 
 export type PageIpfs = z.infer<typeof PageIpfsSchema>;
+
+// The records of the scalable format (issue #778)
+export type LinkPageEntry = z.infer<typeof LinkPageEntrySchema>;
+export type LinkPageIpfs = z.infer<typeof LinkPageIpfsSchema>;
+export type PageIndexNodeIpfs = z.infer<typeof PageIndexNodeIpfsSchema>;
+export type AuthorRecordIpfs = z.infer<typeof AuthorRecordIpfsSchema>;
 
 export type RepliesPagesTypeIpfs = z.infer<typeof RepliesPagesIpfsSchema>;
 
