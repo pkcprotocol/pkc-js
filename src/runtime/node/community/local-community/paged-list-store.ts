@@ -8,8 +8,8 @@ import { stringify as deterministicStringify } from "safe-stable-stringify";
 import {
     INDEX_FANOUT,
     INDEX_NODE_MAX_CHILDREN,
+    PAGE_MAX_ENTRIES,
     childStartsIndexNode,
-    cutIntoPages,
     entryEndsPage,
     type PageIndexNode
 } from "../../../../pages/paged-list.js";
@@ -40,19 +40,26 @@ const TABLE_DIRTY = "pagedListDirtyKeys";
 const TABLE_BLOCKS = "pagedListBlocksToPut";
 
 // An entry's place in its list, as bytes that compare the way the list is ordered: the sort values in order, each as
-// eight bytes that compare like the number, then the comment's cid so no two entries share a place. Values sort
-// ascending; a list that shows the highest first stores the value negated.
-export function encodeOrderKey({ sortValues, cid }: { sortValues: readonly number[]; cid: string }): Buffer {
-    const key = Buffer.alloc(sortValues.length * 8);
+// eight bytes that compare like the number, then the comment's id so no two entries share a place and entries with
+// equal values keep the order of their ids. Values sort ascending; a list that shows the highest first stores the
+// value negated.
+export function encodeOrderKey({ sortValues, id }: { sortValues: readonly number[]; id: number }): Buffer {
+    if (!Number.isSafeInteger(id) || id < 0) throw Error(`The id of a list entry has to be a whole number from zero up, got ${id}`);
+    const key = Buffer.alloc(sortValues.length * 8 + 8);
+    key.writeBigUInt64BE(BigInt(id), sortValues.length * 8);
     sortValues.forEach((value, i) => {
-        if (Number.isNaN(value)) throw Error(`A sort value of ${cid} is not a number`);
+        if (Number.isNaN(value)) throw Error(`A sort value of entry ${id} is not a number`);
         const offset = i * 8;
         key.writeDoubleBE(value === 0 ? 0 : value, offset); // no negative zero: it would sort apart from zero
         if (key[offset] & 0x80) for (let b = offset; b < offset + 8; b++) key[b] = ~key[b] & 0xff;
         else key[offset] |= 0x80;
     });
-    return Buffer.concat([key, Buffer.from(cid, "utf8")]);
+    return key;
 }
+
+// What a page says of an entry. The store keeps neither: the database already has a comment's cid and the cid of its
+// current update, and a list entry is only the comment's id and its place.
+export type PagedListEntryCids = { cid: string; updateCid: string };
 
 // The block Kubo makes of a small file added with its defaults: one dag-pb UnixFS node, CIDv0
 function fileBlock(content: string): { cid: string; bytes: Uint8Array } {
@@ -72,9 +79,18 @@ type KeyRange = { from: Buffer | undefined; to: Buffer | undefined };
 
 export class PagedListStore {
     private _db: BetterSqlite3Database;
+    private _resolveEntries: (ids: readonly number[]) => Map<number, PagedListEntryCids>;
 
-    constructor({ db }: { db: BetterSqlite3Database }) {
+    constructor({
+        db,
+        resolveEntries
+    }: {
+        db: BetterSqlite3Database;
+        // The cid and current update cid of the comments with these ids, read when a page holding them is written
+        resolveEntries: (ids: readonly number[]) => Map<number, PagedListEntryCids>;
+    }) {
         this._db = db;
+        this._resolveEntries = resolveEntries;
     }
 
     // every statement is compiled once: a flush runs the same few statements many times
@@ -97,13 +113,12 @@ export class PagedListStore {
             );
             CREATE TABLE IF NOT EXISTS ${TABLE_ENTRIES} (
                 listId INTEGER NOT NULL,
-                orderKey BLOB NOT NULL,
-                commentCid TEXT NOT NULL,
-                updateCid TEXT NOT NULL,
-                endsPage INTEGER NOT NULL, -- 1 when a page ends at this entry by its own hash
+                orderKey BLOB NOT NULL, -- the sort values, then the comment's id
+                commentId INTEGER NOT NULL,
+                endsPage INTEGER NOT NULL, -- 1 when a page ends at this entry by the hash of the comment's cid
                 PRIMARY KEY (listId, orderKey)
             ) WITHOUT ROWID;
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_${TABLE_ENTRIES}_comment ON ${TABLE_ENTRIES} (listId, commentCid);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_${TABLE_ENTRIES}_comment ON ${TABLE_ENTRIES} (listId, commentId);
             -- level 0: the pages. level n: the index nodes whose children are the rows of level n - 1.
             CREATE TABLE IF NOT EXISTS ${TABLE_NODES} (
                 listId INTEGER NOT NULL,
@@ -139,39 +154,33 @@ export class PagedListStore {
         );
     }
 
-    // Puts a comment in a list, moves it when its sort values changed, or records its new update
-    putEntry({
-        list,
-        cid,
-        updateCid,
-        sortValues
-    }: {
-        list: PagedListName;
-        cid: string;
-        updateCid: string;
-        sortValues: readonly number[];
-    }): void {
+    // Puts a comment in a list or moves it when its sort values changed. Either way the page it is in is written
+    // again, so this is also what to call when only the comment's update changed.
+    putEntry({ list, id, cid, sortValues }: { list: PagedListName; id: number; cid: string; sortValues: readonly number[] }): void {
         const listId = this._listId(list, true)!;
-        const orderKey = encodeOrderKey({ sortValues, cid });
-        const existing = <{ orderKey: Buffer; updateCid: string } | undefined>(
-            this._prepare(`SELECT orderKey, updateCid FROM ${TABLE_ENTRIES} WHERE listId = ? AND commentCid = ?`).get(listId, cid)
+        const orderKey = encodeOrderKey({ sortValues, id });
+        const existing = <{ orderKey: Buffer } | undefined>(
+            this._prepare(`SELECT orderKey FROM ${TABLE_ENTRIES} WHERE listId = ? AND commentId = ?`).get(listId, id)
         );
-        if (existing && existing.orderKey.equals(orderKey) && existing.updateCid === updateCid) return;
-        if (existing) {
+        if (existing && !existing.orderKey.equals(orderKey)) {
             this._prepare(`DELETE FROM ${TABLE_ENTRIES} WHERE listId = ? AND orderKey = ?`).run(listId, existing.orderKey);
             this._markDirty(listId, existing.orderKey);
         }
-        this._db
-            .prepare(`INSERT INTO ${TABLE_ENTRIES} (listId, orderKey, commentCid, updateCid, endsPage) VALUES (?, ?, ?, ?, ?)`)
-            .run(listId, orderKey, cid, updateCid, entryEndsPage(cid) ? 1 : 0);
+        if (!existing || !existing.orderKey.equals(orderKey))
+            this._prepare(`INSERT INTO ${TABLE_ENTRIES} (listId, orderKey, commentId, endsPage) VALUES (?, ?, ?, ?)`).run(
+                listId,
+                orderKey,
+                id,
+                entryEndsPage(cid) ? 1 : 0
+            );
         this._markDirty(listId, orderKey);
     }
 
-    removeEntry({ list, cid }: { list: PagedListName; cid: string }): void {
+    removeEntry({ list, id }: { list: PagedListName; id: number }): void {
         const listId = this._listId(list, false);
         if (listId === undefined) return;
         const existing = <{ orderKey: Buffer } | undefined>(
-            this._prepare(`SELECT orderKey FROM ${TABLE_ENTRIES} WHERE listId = ? AND commentCid = ?`).get(listId, cid)
+            this._prepare(`SELECT orderKey FROM ${TABLE_ENTRIES} WHERE listId = ? AND commentId = ?`).get(listId, id)
         );
         if (!existing) return;
         this._prepare(`DELETE FROM ${TABLE_ENTRIES} WHERE listId = ? AND orderKey = ?`).run(listId, existing.orderKey);
@@ -359,23 +368,35 @@ export class PagedListStore {
                 conditions.push("orderKey < ?");
                 params.push(stretch.to);
             }
-            const entries = <{ orderKey: Buffer; cid: string; updateCid: string }[]>(
-                this._db
-                    .prepare(
-                        `SELECT orderKey, commentCid AS cid, updateCid FROM ${TABLE_ENTRIES} WHERE ${conditions.join(" AND ")} ORDER BY orderKey`
-                    )
-                    .all(...params)
+            const entries = <{ orderKey: Buffer; commentId: number; endsPage: number }[]>(
+                this._prepare(
+                    `SELECT orderKey, commentId, endsPage FROM ${TABLE_ENTRIES} WHERE ${conditions.join(" AND ")} ORDER BY orderKey`
+                ).all(...params)
             );
-            for (const page of cutIntoPages(entries)) {
-                const cid = this._putBlock({ comments: page.map((entry) => ({ cid: entry.cid, updateCid: entry.updateCid })) }, replaced);
+            const cids = this._resolveEntries(entries.map((entry) => entry.commentId));
+            // cut as cutIntoPages cuts, by the flag stored with each entry instead of hashing its cid again
+            let page: typeof entries = [];
+            const writePage = () => {
+                const comments = page.map((entry) => {
+                    const ofEntry = cids.get(entry.commentId);
+                    if (!ofEntry)
+                        throw Error(`The comment with id ${entry.commentId} is in a list and has no cid and update to put in its page`);
+                    return { cid: ofEntry.cid, updateCid: ofEntry.updateCid };
+                });
                 this._insertRow(listId, 0, {
                     firstKey: page[0].orderKey,
                     lastKey: page[page.length - 1].orderKey,
-                    cid,
-                    firstEntryCid: page[0].cid,
+                    cid: this._putBlock({ comments }, replaced),
+                    firstEntryCid: comments[0].cid,
                     pageCount: 1
                 });
+                page = [];
+            };
+            for (const entry of entries) {
+                page.push(entry);
+                if (entry.endsPage === 1 || page.length >= PAGE_MAX_ENTRIES) writePage();
             }
+            if (page.length > 0) writePage();
             done.push(stretch);
         }
         return done;

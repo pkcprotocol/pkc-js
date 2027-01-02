@@ -35,7 +35,13 @@ for (const size of sizes) {
     rmSync(file, { force: true });
     const db = new Database(file);
     db.pragma("journal_mode = WAL");
-    const store = new PagedListStore({ db });
+    // the cid of a comment's current update, as the comments' own tables would give it
+    const updateVersion = new Map();
+    const store = new PagedListStore({
+        db,
+        resolveEntries: (ids) =>
+            new Map(ids.map((id) => [id, { cid: cidOf("E", id), updateCid: cidOf("V" + (updateVersion.get(id) ?? ""), id) }]))
+    });
     store.createTablesIfNeeded();
     const list = { kind: "posts", ownerCid: "", sort: "hot" };
 
@@ -43,7 +49,7 @@ for (const size of sizes) {
     for (let from = 0; from < size; from += 50_000)
         db.transaction(() => {
             for (let i = from; i < Math.min(size, from + 50_000); i++)
-                store.putEntry({ list, cid: cidOf("E", i), updateCid: cidOf("U", i), sortValues: [random() * 1e6] });
+                store.putEntry({ list, id: i, cid: cidOf("E", i), sortValues: [random() * 1e6] });
         })();
     const loadSeconds = (performance.now() - started) / 1000;
     started = performance.now();
@@ -67,7 +73,8 @@ for (const size of sizes) {
         const begin = performance.now();
         db.transaction(() => {
             // a vote: the entry gets a new update and moves in the order
-            store.putEntry({ list, cid: cidOf("E", i), updateCid: cidOf("V" + (change % 50), i), sortValues: [random() * 1e6] });
+            updateVersion.set(i, change % 50);
+            store.putEntry({ list, id: i, cid: cidOf("E", i), sortValues: [random() * 1e6] });
             store.flush(list);
         })();
         times.push(performance.now() - begin);
