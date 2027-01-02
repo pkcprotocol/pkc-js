@@ -17,14 +17,23 @@ import type { CommunitySettings } from "../../../../community/types.js";
 // What creation and every edit that carries settings store: the same settings with settings.modQueue.visibility
 // written out. Settings are replaced as a whole by an edit, and one that leaves the mod queue out keeps it private.
 // A private mod queue is read through a communityQuery, which is a challenge exchange: asking for both is refused, so
-// a community never ends up with a mod queue nobody can reach
-export function settingsWithExplicitModQueueVisibility<T extends CommunitySettings>(settings: T): T {
-    if (settings.modQueue?.visibility === "private" && settings.disablePubsubChallengeExchange)
+// a community never ends up with a mod queue nobody can reach.
+// Only a community being created gets a public mod queue for having no challenge exchange: it holds nothing yet. An
+// edit that turns the exchange off has to say "public" itself, or it would publish what the community holds back
+export function settingsWithExplicitModQueueVisibility<T extends CommunitySettings>({
+    settings,
+    communityIsBeingCreated
+}: {
+    settings: T;
+    communityIsBeingCreated: boolean;
+}): T {
+    const visibility = settings.modQueue?.visibility ?? (communityIsBeingCreated ? modQueueVisibility(settings) : "private");
+    if (visibility === "private" && settings.disablePubsubChallengeExchange)
         throw new PKCError("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE", {
-            modQueue: settings.modQueue,
+            modQueue: { ...settings.modQueue, visibility },
             disablePubsubChallengeExchange: settings.disablePubsubChallengeExchange
         });
-    return { ...settings, modQueue: { ...settings.modQueue, visibility: modQueueVisibility(settings) } };
+    return { ...settings, modQueue: { ...settings.modQueue, visibility } };
 }
 
 // A page of a private mod queue is read with pkc.fetchCid(), which refuses a file over 1 MiB, and the page is stored as

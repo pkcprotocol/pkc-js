@@ -347,7 +347,7 @@ export async function createNewLocalCommunityDb(community: LocalCommunity) {
     // A new community keeps its mod queue private (issue #717): what is waiting for approval is what a challenge held
     // back, and publishing it serves it to everyone unmoderated. `settings.modQueue: { visibility: "public" }` at creation
     // publishes it. A community without a challenge exchange cannot answer a query, so its mod queue can only be public.
-    community.settings = settingsWithExplicitModQueueVisibility(community.settings);
+    community.settings = settingsWithExplicitModQueueVisibility({ settings: community.settings, communityIsBeingCreated: true });
 
     // Creation can throw: the DB file is only created further down, after every check that can refuse the settings,
     // so a refused creation leaves nothing on disk (issue #540).

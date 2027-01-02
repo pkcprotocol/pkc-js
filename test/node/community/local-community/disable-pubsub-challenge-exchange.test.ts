@@ -167,7 +167,9 @@ describeSkipIfRpc("kubo pubsub subscriptions follow the setting", async () => {
 
     it("enabling the setting unsubscribes on the next sync-loop iteration without a restart", async () => {
         const topic = toggledCommunity.pubsubTopic!;
-        await toggledCommunity.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true } });
+        await toggledCommunity.edit({
+            settings: { challenges: [], disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } }
+        });
         await resolveWhenConditionIsTrue({
             toUpdate: toggledCommunity,
             predicate: async () => !(await listSubscribedTopics(toggledCommunity)).includes(topic)
@@ -375,7 +377,7 @@ describe("toggling the exchange at runtime", async () => {
     it("enabling the setting drops pubsubTopic from the record without a restart", async () => {
         expect(community.pubsubTopic).to.equal(community.signer.address);
 
-        await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true } });
+        await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } } });
         await resolveWhenConditionIsTrue({
             toUpdate: community,
             predicate: async () => community.raw.communityIpfs?.pubsubTopic === undefined
@@ -438,7 +440,7 @@ describe("a reader watching the exchange being disabled", async () => {
     });
 
     it("clears both once the community publishes a record without pubsubTopic", async () => {
-        await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true } });
+        await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } } });
         await resolveWhenConditionIsTrue({
             toUpdate: reader,
             predicate: async () => reader.raw.communityIpfs?.pubsubTopic === undefined
@@ -496,7 +498,9 @@ describe("surviving a restart", async () => {
             await waitTillCommunityPublishedRecord(community);
             expect(community.raw.communityIpfs!.pubsubTopic).to.equal(community.signer.address);
 
-            await community.edit({ settings: { challenges: [], disablePubsubChallengeExchange: true } });
+            await community.edit({
+                settings: { challenges: [], disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } }
+            });
             await resolveWhenConditionIsTrue({
                 toUpdate: community,
                 predicate: async () => community.raw.communityIpfs?.pubsubTopic === undefined

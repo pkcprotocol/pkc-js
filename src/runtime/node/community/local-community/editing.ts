@@ -647,7 +647,13 @@ export async function editWithinOperation(community: LocalCommunity, newCommunit
     // settings is replaced wholesale, and the settings an edit stores always say whether the mod queue is private: one
     // that leaves settings.modQueue out keeps it private, so only a written "public" publishes the queue (issue #717)
     const editWithDerivedName = editWithDerivedNameAsPassed.settings
-        ? { ...editWithDerivedNameAsPassed, settings: settingsWithExplicitModQueueVisibility(editWithDerivedNameAsPassed.settings) }
+        ? {
+              ...editWithDerivedNameAsPassed,
+              settings: settingsWithExplicitModQueueVisibility({
+                  settings: editWithDerivedNameAsPassed.settings,
+                  communityIsBeingCreated: false
+              })
+          }
         : editWithDerivedNameAsPassed;
 
     // settings is replaced wholesale, so an edit carrying settings without `pages` unsets it too

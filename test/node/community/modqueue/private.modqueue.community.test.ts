@@ -571,6 +571,12 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
             signer: adminSigner
         });
         await publishWithExpectedResult({ publication: approvalOfQueued, expectedChallengeSuccess: true });
+        // and the record naming that state, which the next test starts from
+        const settled = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
+        await resolveWhenConditionIsTrue({
+            toUpdate: community,
+            predicate: async () => community.queries?.modQueue?.stateId === settled.query.raw.queryResult!.stateId
+        });
     });
 
     it("a mod's approval empties the queue and changes the stateId", async () => {
@@ -616,6 +622,30 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         }
         expect(community.settings?.disablePubsubChallengeExchange).to.be.undefined;
         expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
+    });
+
+    it("refuses an edit that turns off the challenge exchange and leaves modQueue out, and the queue stays private", async () => {
+        // settings are replaced as a whole, and this edit does not say "public": it must not publish what is held
+        const { modQueue: _modQueue, ...settingsWithoutModQueue } = community.settings!;
+        try {
+            await community.edit({ settings: { ...settingsWithoutModQueue, disablePubsubChallengeExchange: true } });
+            expect.fail("the edit should have been refused");
+        } catch (e) {
+            expect((e as { code?: string }).code).to.equal("ERR_PRIVATE_MOD_QUEUE_NEEDS_CHALLENGE_EXCHANGE");
+        }
+        expect(community.settings?.disablePubsubChallengeExchange).to.be.undefined;
+        expect(community.settings?.modQueue).to.deep.equal({ visibility: "private" });
+    });
+
+    it("an edit that turns off the challenge exchange and says public is accepted", async () => {
+        const publicCommunity = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
+        expect(publicCommunity.settings?.modQueue).to.deep.equal({ visibility: "private" });
+        await publicCommunity.edit({
+            settings: { ...publicCommunity.settings, disablePubsubChallengeExchange: true, modQueue: { visibility: "public" } }
+        });
+        expect(publicCommunity.settings?.modQueue).to.deep.equal({ visibility: "public" });
+        expect(publicCommunity.settings?.disablePubsubChallengeExchange).to.be.true;
+        await publicCommunity.delete();
     });
 
     it("only settings.modQueue.visibility public publishes modQueue, drops queries and refuses the query", async () => {
