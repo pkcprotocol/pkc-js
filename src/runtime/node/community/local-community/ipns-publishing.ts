@@ -182,6 +182,8 @@ type CommunityRecordBuild = {
 
 // Phase 1: gather DB stats, mark this cycle's CommentUpdates as published, compute the new (unsigned)
 // community record + posts/modQueue. The posts' MFS files were written as they were calculated.
+const STATS_MAX_AGE_MS = 10 * 60 * 1000;
+
 async function calculateNextCommunityRecord(
     community: LocalCommunity,
     cidsUpdatedInThisCycle: string[],
@@ -192,7 +194,10 @@ async function calculateNextCommunityRecord(
     const latestComment = community._dbHandler.queryLatestCommentCid();
     community._dbHandler.commitTransaction();
 
-    const stats = community._dbHandler.queryCommunityStats();
+    // Scalable format (issue #778): the stats count the whole board, which a CPU profile showed to be most of a cycle
+    // once nothing else reads the board (2.5 s at 200k comments, 16 s at 1M). They are counts per hour and longer, so
+    // PROVISIONALLY they are counted again at most every ten minutes.
+    const stats = scalableRecordsOf(community)?.statsCountedAtMostEvery(STATS_MAX_AGE_MS) ?? community._dbHandler.queryCommunityStats();
 
     // The posts' files are already in MFS: updateCommentsAndWritePostUpdates wrote each slice as it was
     // calculated. Marking stays here, where the whole-cycle sync used to run, so a cycle that fails

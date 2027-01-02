@@ -469,6 +469,9 @@ export async function adjustPostUpdatesBucketsIfNeeded(community: LocalCommunity
     if (postsWithOutdatedPostUpdateBucket.length === 0) return;
 
     community._dbHandler.forceUpdateOnAllCommentsWithCid(postsWithOutdatedPostUpdateBucket.map((post) => post.cid));
+    // Scalable format (issue #778): the post is queued, and its folder moves to the new bucket when its update is written
+    const scalable = scalableRecordsOf(community);
+    if (scalable) for (const post of postsWithOutdatedPostUpdateBucket) scalable.enqueueCommentAndAncestors(post.cid);
 
     log(
         `_adjustPostUpdatesBucketsIfNeeded: Found ${postsWithOutdatedPostUpdateBucket.length} posts with outdated buckets and forced their updates`

@@ -25,6 +25,8 @@ import {
 import { getPKCAddressFromPublicKey } from "../../../../dist/node/signer/util.js";
 import { communityIdentityPublicKey } from "../../../../dist/node/runtime/node/community/local-community/identity.js";
 import version from "../../../../dist/node/version.js";
+import { stringify as deterministicStringify } from "safe-stable-stringify";
+import { deriveCommentIpfsFromCommentTableRow } from "../../../../dist/node/runtime/node/util.js";
 import { kuboPids, startPhase } from "./meter.mjs";
 
 const [hostPort, dataDir] = process.argv.slice(2);
@@ -432,6 +434,248 @@ for (const reply of votedReplies) {
     community._communityUpdateTrigger = true;
     await until(() => cycles > before.cycles, "the cycle after a vote");
     log({ event: "host-vote", ...sentSince(before.sentBytes), usage: endPhase() });
+}
+
+// ---- a sustained stream of publications (STREAM_SECONDS > 0) ----
+// New replies, new posts, votes, author edits and removals are written to the database at a steady rate, the way the
+// challenge flow writes an accepted publication, while the publish loop runs. Reported: how long each cycle took and
+// how many publications it covered, the time from a publication being written to the end of the cycle that published
+// it, what was still waiting when the stream stopped, and CPU, memory and repo size along the way. The stream phase is
+// CPU-profiled into <data dir>/stream.cpuprofile. What this leaves out: pubsub and the challenge exchange themselves.
+const STREAM_SECONDS = env("STREAM_SECONDS", 0);
+if (STREAM_SECONDS > 0) {
+    const COMMENTS_PER_SECOND = env("COMMENTS_PER_SECOND", 2);
+    const VOTES_PER_SECOND = env("VOTES_PER_SECOND", 20);
+    const EDITS_PER_SECOND = env("EDITS_PER_SECOND", COMMENTS_PER_SECOND * 0.03);
+    const REMOVALS_PER_SECOND = env("REMOVALS_PER_SECOND", COMMENTS_PER_SECOND * 0.01);
+    const NEW_POST_SHARE = 0.05;
+    const streamRandom = () => Math.random();
+    const communityPublicKey = communityIdentityPublicKey(community);
+    const signerOf = new Map(authorSigners.map((signer) => [signer.address, signer]));
+    // activity goes to what is recent: the newest posts and comments of the board, and what the stream adds
+    const recentPosts = db._db.prepare("select cid from comments where depth = 0 order by rowid desc limit 500").pluck().all();
+    const recentComments = db._db
+        .prepare("select cid, postCid, depth, authorSignerAddress, author, timestamp from comments order by rowid desc limit 20000")
+        .all();
+    const pick = (list) => list[Math.floor(streamRandom() * list.length)];
+
+    // cycle boundaries: a cycle starts when it takes what there is to update and ends when its record is published
+    const waiting = []; // when each publication not yet published was written
+    const latencies = [];
+    const cycleStats = [];
+    let cycleStartedAt;
+    let coveredByRunningCycle = 0;
+    const onCycleStart = () => {
+        cycleStartedAt = performance.now();
+        coveredByRunningCycle = waiting.length;
+    };
+    const onCycleEnd = () => {
+        if (cycleStartedAt === undefined) return;
+        const now = performance.now();
+        for (const writtenAt of waiting.splice(0, coveredByRunningCycle)) latencies.push(now - writtenAt);
+        cycleStats.push({ ms: now - cycleStartedAt, publications: coveredByRunningCycle });
+        cycleStartedAt = undefined;
+    };
+    const takeQueued = ScalableRecords.prototype.takeQueuedCidsByDepth;
+    ScalableRecords.prototype.takeQueuedCidsByDepth = function () {
+        onCycleStart();
+        return takeQueued.call(this);
+    };
+    const flagged = db.queryCidsToBeUpdatedByDepth.bind(db);
+    db.queryCidsToBeUpdatedByDepth = () => {
+        onCycleStart();
+        return flagged();
+    };
+    // a cycle that had something to publish ends with a new record
+    community.on("update", onCycleEnd);
+
+    const publicationOf = async (toSign, sign) => {
+        const signature = await sign(toSign);
+        const { signer: _signer, communityAddress: _communityAddress, ...publication } = toSign;
+        return { ...publication, signature };
+    };
+    const totals = { replies: 0, posts: 0, votes: 0, edits: 0, removals: 0 };
+    const due = { comments: 0, votes: 0, edits: 0, removals: 0 };
+    const setNumber = db._db.prepare("update comments set number = (select coalesce(max(number), 0) + 1 from comments) where cid = ?");
+    async function writeDue() {
+        const now = Math.floor(Date.now() / 1000);
+        const comments = [];
+        const votes = [];
+        const edits = [];
+        const moderations = [];
+        for (; due.comments >= 1; due.comments--) {
+            const signer = await createSigner();
+            signerOf.set(signer.address, signer);
+            const isPost = streamRandom() < NEW_POST_SHARE;
+            const parent = isPost ? undefined : streamRandom() < 0.7 ? { cid: pick(recentPosts), depth: 0 } : pick(recentComments);
+            const postCid = parent ? (parent.depth === 0 ? parent.cid : parent.postCid) : undefined;
+            const text = contentOf(isPost ? "post" : "reply", streamRandom);
+            const built = await buildSeededCommentRow({
+                pkc: host,
+                community,
+                signer,
+                depth: parent ? parent.depth + 1 : 0,
+                fields: { ...text, ...(parent ? { parentCid: parent.cid, postCid } : {}), timestamp: now }
+            });
+            comments.push({ ...built.row, insertedAt: now });
+            // the comment itself goes to the node when it is stored, as the challenge flow does it
+            await kubo.add(deterministicStringify(deriveCommentIpfsFromCommentTableRow(built.row)), { pin: true });
+            if (isPost) recentPosts.push(built.cid);
+            recentComments.push({
+                cid: built.cid,
+                postCid: postCid ?? built.cid,
+                depth: parent ? parent.depth + 1 : 0,
+                authorSignerAddress: signer.address,
+                author: JSON.stringify(built.row.author),
+                timestamp: now
+            });
+            totals[isPost ? "posts" : "replies"]++;
+        }
+        for (; due.votes >= 1; due.votes--) {
+            const key = Buffer.alloc(32);
+            for (let b = 0; b < 32; b += 4) key.writeUInt32LE(Math.floor(streamRandom() * 4294967296), b);
+            votes.push({
+                commentCid: pick(recentComments).cid,
+                authorSignerAddress: await getPKCAddressFromPublicKey(key.toString("base64")),
+                vote: streamRandom() < 0.9 ? 1 : -1,
+                protocolVersion: version.PROTOCOL_VERSION,
+                timestamp: now,
+                insertedAt: now
+            });
+            totals.votes++;
+        }
+        for (; due.edits >= 1; due.edits--) {
+            const comment = pick(recentComments);
+            const signer = signerOf.get(comment.authorSignerAddress);
+            if (!signer) continue;
+            const edit = await publicationOf(
+                {
+                    commentCid: comment.cid,
+                    content: "edited " + words(lengthAround(streamRandom, 120, 1.1, 10_000)),
+                    reason: "typo",
+                    timestamp: now,
+                    author: typeof comment.author === "string" ? JSON.parse(comment.author) : comment.author,
+                    protocolVersion: version.PROTOCOL_VERSION,
+                    communityPublicKey,
+                    communityAddress: community.address,
+                    signer
+                },
+                (toSign) => signCommentEdit({ edit: toSign, pkc: host, log: noLog })
+            );
+            edits.push({ ...edit, isAuthorEdit: true, authorSignerAddress: comment.authorSignerAddress, insertedAt: now });
+            totals.edits++;
+        }
+        for (; moderator && due.removals >= 1; due.removals--) {
+            const comment = pick(recentComments);
+            if (comment.depth === 0) continue; // posts stay: the stream keeps replying to them
+            const moderation = await publicationOf(
+                {
+                    commentCid: comment.cid,
+                    commentModeration: { removed: true, reason: "rule 3" },
+                    timestamp: now,
+                    author: { displayName: "seeded moderator" },
+                    protocolVersion: version.PROTOCOL_VERSION,
+                    communityPublicKey,
+                    communityAddress: community.address,
+                    signer: moderator
+                },
+                (toSign) => signCommentModeration({ commentMod: toSign, pkc: host, log: noLog })
+            );
+            moderations.push({ ...moderation, modSignerAddress: moderator.address, insertedAt: now });
+            totals.removals++;
+        }
+        const written = comments.length + votes.length + edits.length + moderations.length;
+        if (written === 0) return;
+        db.createTransaction();
+        try {
+            db.insertComments(comments);
+            for (const comment of comments) setNumber.run(comment.cid);
+            db.insertVotes(votes);
+            db.insertCommentEdits(edits);
+            db.insertCommentModerations(moderations);
+            db.commitTransaction();
+        } catch (error) {
+            db.rollbackTransaction();
+            throw error;
+        }
+        const writtenAt = performance.now();
+        for (let i = 0; i < written; i++) waiting.push(writtenAt);
+        community._communityUpdateTrigger = true;
+    }
+
+    const { Session } = await import("node:inspector/promises");
+    const profiler = new Session();
+    profiler.connect();
+    await profiler.post("Profiler.enable");
+    await profiler.post("Profiler.start");
+    endPhase = startPhase("stream of publications", kuboPids());
+    const repoMB = () => {
+        try {
+            return Number(execFileSync("du", ["-sm", path.join(dataDir, "host")]).toString().split("\t")[0]);
+        } catch {
+            return undefined;
+        }
+    };
+    const repoMBAtStart = repoMB();
+    const sentAtStart = sentBytes;
+    const streamStartedAt = performance.now();
+    let lastTick = streamStartedAt;
+    let lastReport = streamStartedAt;
+    const cpuAtStart = process.cpuUsage();
+    while (performance.now() - streamStartedAt < STREAM_SECONDS * 1000) {
+        const now = performance.now();
+        const seconds = (now - lastTick) / 1000;
+        lastTick = now;
+        due.comments += seconds * COMMENTS_PER_SECOND;
+        due.votes += seconds * VOTES_PER_SECOND;
+        due.edits += seconds * EDITS_PER_SECOND;
+        due.removals += seconds * REMOVALS_PER_SECOND;
+        await writeDue();
+        if (now - lastReport >= 10_000) {
+            lastReport = now;
+            const cpu = process.cpuUsage(cpuAtStart);
+            log({
+                event: "stream-progress",
+                seconds: Math.round((now - streamStartedAt) / 1000),
+                written: { ...totals },
+                cycles: cycleStats.length,
+                waiting: waiting.length,
+                selfCpuSeconds: Math.round((cpu.user + cpu.system) / 1e4) / 100,
+                rssMB: Math.round(process.memoryUsage.rss() / 1048576),
+                repoMB: repoMB()
+            });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // what was still waiting is given two minutes to be published
+    const stoppedAt = performance.now();
+    const waitingAtStop = waiting.length;
+    await until(() => waiting.length === 0, "the stream's last publications", 120_000).catch(() => {});
+    const drainSeconds = Math.round((performance.now() - stoppedAt) / 100) / 10;
+    community.off("update", onCycleEnd);
+    const { profile } = await profiler.post("Profiler.stop");
+    writeFileSync(path.join(path.dirname(dataDir), path.basename(dataDir) + ".stream.cpuprofile"), JSON.stringify(profile));
+    const quantile = (values, q) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(values.length * q))];
+    const ms = (value) => (value === undefined ? undefined : Math.round(value));
+    log({
+        event: "stream",
+        seconds: STREAM_SECONDS,
+        perSecond: { comments: COMMENTS_PER_SECOND, votes: VOTES_PER_SECOND, edits: EDITS_PER_SECOND, removals: REMOVALS_PER_SECOND },
+        written: totals,
+        cycles: cycleStats.length,
+        cycleMs: { median: ms(quantile(cycleStats.map((c) => c.ms), 0.5)), p95: ms(quantile(cycleStats.map((c) => c.ms), 0.95)), max: ms(Math.max(...cycleStats.map((c) => c.ms))) },
+        publicationsPerCycle: { median: quantile(cycleStats.map((c) => c.publications), 0.5), max: Math.max(...cycleStats.map((c) => c.publications)) },
+        writtenToPublishedMs: { median: ms(quantile(latencies, 0.5)), p95: ms(quantile(latencies, 0.95)), max: ms(Math.max(...latencies)) },
+        published: latencies.length,
+        waitingWhenStreamStopped: waitingAtStop,
+        stillWaitingAfterTwoMinutes: waiting.length,
+        drainSeconds,
+        sentMB: Math.round((sentBytes - sentAtStart) / 1048576),
+        // the node's repo and the community's database share the folder
+        dataMBGrowth: repoMB() !== undefined && repoMBAtStart !== undefined ? repoMB() - repoMBAtStart : undefined,
+        usage: endPhase()
+    });
+    log(dbSize(db, "after the stream"));
 }
 
 // ---- hand over to the reader ----

@@ -6,10 +6,11 @@ import { CID } from "multiformats/cid";
 import * as Digest from "multiformats/hashes/digest";
 import { stringify as deterministicStringify } from "safe-stable-stringify";
 import type { LocalCommunity } from "../local-community.js";
-import type { CommentIpfsType, CommentUpdateType, CommentsTableRow, CommunityAuthor } from "../../../../publications/comment/types.js";
+import type { CommentUpdateType, CommentsTableRow, CommunityAuthor } from "../../../../publications/comment/types.js";
 import type { PageIpfs } from "../../../../pages/types.js";
 import { activeScore, bestScore, hotScore, topScore } from "../../../../pages/util.js";
 import { getAuthorNameFromWire } from "../../../../publications/publication-author.js";
+import { deriveCommentIpfsFromCommentTableRow } from "../../util.js";
 import { PagedListStore, type PagedListName } from "./paged-list-store.js";
 import { encodeCarV1 } from "./post-updates-bucket.js";
 import { lookupUnixFsDirectoryEntries } from "./unixfs-directory-patch.js";
@@ -417,6 +418,13 @@ export class ScalableRecords {
 
     // ---- the community record ----
 
+    private _stats: { value: ReturnType<LocalCommunity["_dbHandler"]["queryCommunityStats"]>; countedAtMs: number } | undefined;
+    statsCountedAtMostEvery(maxAgeMs: number): ReturnType<LocalCommunity["_dbHandler"]["queryCommunityStats"]> {
+        if (!this._stats || Date.now() - this._stats.countedAtMs > maxAgeMs)
+            this._stats = { value: this._community._dbHandler.queryCommunityStats(), countedAtMs: Date.now() };
+        return this._stats.value;
+    }
+
     private async _readJson<Value>(cid: string): Promise<Value> {
         const cached = this._jsonByCid.get(cid);
         if (cached !== undefined) return <Value>cached;
@@ -464,26 +472,20 @@ export class ScalableRecords {
         for (const id of this._store.queryFirstEntryIds(POSTS_LIST(PRELOADED_POST_SORT), 200)) {
             const cids = this._resolveEntries([id]).get(id);
             if (!cids) continue;
-            const [comment, commentUpdate] = await Promise.all([
-                this._readJson<CommentIpfsType>(cids.cid),
-                this._readJson<CommentUpdateType>(cids.updateCid)
-            ]);
-            const row = <Pick<CommentsTableRow, "authorSignerAddress" | "author"> | undefined>(
-                this._db.prepare(`SELECT authorSignerAddress, author FROM comments WHERE cid = ?`).get(cids.cid)
-            );
-            const author = row
-                ? this._community._dbHandler.queryCommunityAuthor(
-                      row.authorSignerAddress,
-                      getAuthorNameFromWire(typeof row.author === "string" ? JSON.parse(row.author) : row.author)
-                  )
-                : undefined;
+            // The comment comes from its row, as every page of today's format builds it. Its update is read back by
+            // cid: the file this community wrote, byte for byte what it signed.
+            const [row] = this._community._dbHandler.queryCommentsByCids([cids.cid]);
+            if (!row) continue;
+            const comment = deriveCommentIpfsFromCommentTableRow(row);
+            const commentUpdate = await this._readJson<CommentUpdateType>(cids.updateCid);
+            const author = this._community._dbHandler.queryCommunityAuthor(row.authorSignerAddress, getAuthorNameFromWire(row.author));
             const entryBytes =
                 Buffer.byteLength(JSON.stringify({ comment, commentUpdate }), "utf8") +
                 (author ? Buffer.byteLength(JSON.stringify(author)) + 60 : 0);
             if (bytes + entryBytes > preloadedPageSizeBytes) break;
             bytes += entryBytes;
             comments.push({ comment, commentUpdate });
-            if (row && author) authors[row.authorSignerAddress] = author;
+            if (author) authors[row.authorSignerAddress] = author;
         }
         if (Object.keys(pageIndexCids).length === 0) return undefined;
         return { pages: { [PRELOADED_POST_SORT]: <PageIpfs>(<unknown>{ comments, authors }) }, pageIndexCids };
