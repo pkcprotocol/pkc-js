@@ -132,6 +132,7 @@ export class PagedListStore {
                 PRIMARY KEY (listId, level, firstKey)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS idx_${TABLE_NODES}_cid ON ${TABLE_NODES} (cid);
+            CREATE INDEX IF NOT EXISTS idx_${TABLE_LISTS}_rootCid ON ${TABLE_LISTS} (rootCid);
             CREATE TABLE IF NOT EXISTS ${TABLE_DIRTY} (
                 listId INTEGER NOT NULL,
                 orderKey BLOB NOT NULL,

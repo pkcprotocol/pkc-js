@@ -496,7 +496,10 @@ if (STREAM_SECONDS > 0) {
     };
     const totals = { replies: 0, posts: 0, votes: 0, edits: 0, removals: 0 };
     const due = { comments: 0, votes: 0, edits: 0, removals: 0 };
-    const setNumber = db._db.prepare("update comments set number = (select coalesce(max(number), 0) + 1 from comments) where cid = ?");
+    // counted here: the comments table has no index on number, so asking for the highest one reads the whole table
+    let lastNumber = db._db.prepare("select coalesce(max(number), 0) as n from comments").get().n;
+    const setNumberOf = db._db.prepare("update comments set number = ? where cid = ?");
+    const setNumber = { run: (cid) => setNumberOf.run(++lastNumber, cid) };
     async function writeDue() {
         const now = Math.floor(Date.now() / 1000);
         const comments = [];
