@@ -100,7 +100,8 @@ describe("RPC client: reading a private mod queue through communityQuery (#717)"
 
         // the client, which made the query's key, read the answers and decrypts the page it fetched through the server
         const modQueue = query.result!;
-        expect(query.raw.queryResult!.key).to.be.a("string");
+        expect(modQueue._key).to.be.instanceOf(Uint8Array);
+        expect(JSON.stringify(query.raw.queryResult)).to.not.include("key");
         const page = await modQueue.getPage({ cid: modQueue.pageCids.pendingApproval });
         expect(page.comments.map((pending) => pending.cid)).to.deep.equal([comment.cid]);
         expect(page.comments[0].pendingApproval).to.be.true;

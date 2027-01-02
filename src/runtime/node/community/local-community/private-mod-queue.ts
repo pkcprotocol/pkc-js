@@ -155,7 +155,7 @@ export class PrivateModQueue {
     }
 
     // What the pages of the queue would hold: each pending comment and what the community says about its author
-    // (karma, a ban, a flair), which is signed into the comment update next to it. A moderator who bans the author of
+    // (a ban, a flair), which is signed into the comment update next to it. A moderator who bans the author of
     // a queued comment changes the page and not the set of comments, and has to be told to ask again
     private _pendingCommentsAndTheirAuthors(): [cid: string, authorInCommunity: string][] {
         const dbHandler = this._community._dbHandler;
@@ -163,7 +163,12 @@ export class PrivateModQueue {
         return dbHandler.queryCidsAndAuthorsOfPendingComments().map(({ cid, authorSignerAddress }) => {
             let author = authors.get(authorSignerAddress);
             if (author === undefined) {
-                author = deterministicStringify(dbHandler.queryCommunityAuthor(authorSignerAddress) ?? {});
+                // Not the author's scores nor their last comment: anyone changes those with a vote on, or the author
+                // with, a public comment, and a stateId that moved with them would tell the public record's readers
+                // that this author has a comment in the queue, and have the pages encrypted again at every vote
+                const { postScore, replyScore, lastCommentCid, ...setByTheCommunity } =
+                    dbHandler.queryCommunityAuthor(authorSignerAddress) ?? {};
+                author = deterministicStringify(setByTheCommunity);
                 authors.set(authorSignerAddress, author);
             }
             return [cid, author];

@@ -35,3 +35,8 @@ export type ModQueueQueryResult = z.infer<typeof ModQueueQueryResultSchema>;
 
 // The wire form of the answer, as the community encrypts it to the key of the query. One member per query name
 export type CommunityQueryResultWire = ModQueueQueryResult;
+
+// The answer as the query keeps it in `raw.queryResult`: without the key of the pages, which stays in memory only
+export type CommunityQueryResultWithoutKey = {
+    [K in keyof CommunityQueryResultWire as K extends "key" ? never : K]: CommunityQueryResultWire[K];
+};

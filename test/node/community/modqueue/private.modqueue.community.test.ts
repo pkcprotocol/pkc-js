@@ -173,6 +173,29 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         expect(page.nextCid).to.be.undefined;
     });
 
+    it("the key of the pages is not in the query's JSON, and the query still reads its pages", async () => {
+        const { query, challengeVerification } = await publishQuery({
+            pkc: remotePKC,
+            communityAddress: community.address,
+            signer: modSigner
+        });
+        // the answer as the community sent it, opened the way the query opens it
+        const communityKey = uint8ArrayToString(challengeVerification.signature.publicKey, "base64");
+        const answer = JSON.parse(
+            await decryptEd25519AesGcm(decodeEncrypted(challengeVerification.queryResult!), query._encryptionPrivateKey!, communityKey)
+        ) as { stateId: string; pageCids: { pendingApproval: string }; key: string };
+        expect(answer.key).to.be.a("string").with.length.greaterThan(0);
+
+        // The pages are public on IPFS: whoever reads a stored or logged query must not get the key that opens them
+        expect(JSON.stringify(query)).to.not.include(answer.key);
+        expect(JSON.stringify(query.raw)).to.not.include(answer.key);
+        expect(JSON.stringify(query.result)).to.not.include(answer.key);
+        expect(query.raw.queryResult).to.deep.equal({ stateId: answer.stateId, pageCids: answer.pageCids });
+
+        const page = await query.result!.getPage({ cid: query.result!.pageCids.pendingApproval });
+        expect(page.comments.map((comment) => comment.cid)).to.deep.equal([pendingCommentCid]);
+    });
+
     it("the page on IPFS is an aes-256-gcm envelope that does not show the comment", async () => {
         const { query } = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
         const pageCid = query.result!.pageCids.pendingApproval;
@@ -188,6 +211,8 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         const first = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: modSigner });
         const second = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
         expect(second.query.raw.queryResult).to.deep.equal(first.query.raw.queryResult);
+        expect(second.query.result!._key).to.deep.equal(first.query.result!._key);
+        expect(first.query.result!._key).to.be.instanceOf(Uint8Array);
     });
 
     it("refuses a signer without a role, naming the query", async () => {
@@ -319,7 +344,8 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
         const communityKey = uint8ArrayToString(first.challengeVerification.signature.publicKey, "base64");
 
         const opened = await decryptEd25519AesGcm(firstAnswer, first.query._encryptionPrivateKey!, communityKey);
-        expect(JSON.parse(opened)).to.deep.equal(first.query.raw.queryResult);
+        const { key: _keyOfThePages, ...openedWithoutKey } = JSON.parse(opened);
+        expect(openedWithoutKey).to.deep.equal(first.query.raw.queryResult);
 
         // What a replayed answer meets: the key of the query it is passed off as the answer to
         await expect(decryptEd25519AesGcm(firstAnswer, second.query._encryptionPrivateKey!, communityKey)).rejects.toThrow();
@@ -492,6 +518,59 @@ describeSkipIfRpc.sequential("Private mod queue through communityQuery", async (
             toUpdate: community,
             predicate: async () => community.queries?.modQueue?.stateId === after.query.raw.queryResult!.stateId
         });
+    });
+
+    it("a vote on a public comment of a queued comment's author does not change the stateId", async () => {
+        // An author with one public post (held, then approved) and one post still in the queue
+        const author = await pkc.createSigner();
+        const publicPost = (
+            await publishCommentToModQueue({
+                community,
+                pkc: remotePKC,
+                commentProps: { ...pendingApprovalCommentProps, signer: author }
+            })
+        ).comment;
+        const approval = await remotePKC.createCommentModeration({
+            communityAddress: community.address,
+            commentCid: publicPost.cid!,
+            commentModeration: { approved: true },
+            signer: adminSigner
+        });
+        await publishWithExpectedResult({ publication: approval, expectedChallengeSuccess: true });
+        const queuedPost = (
+            await publishCommentToModQueue({
+                community,
+                pkc: remotePKC,
+                commentProps: { ...pendingApprovalCommentProps, signer: author }
+            })
+        ).comment;
+
+        const before = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
+        const pageBefore = await before.query.result!.getPage({ cid: before.query.result!.pageCids.pendingApproval });
+        expect(pageBefore.comments.map((comment) => comment.cid)).to.include(queuedPost.cid);
+
+        // Anyone can vote on the public post. If that moved the stateId, a stranger would learn from the public record
+        // that this author has a comment in the queue, and every vote would have the pages encrypted again
+        const vote = await remotePKC.createVote({
+            communityAddress: community.address,
+            commentCid: publicPost.cid!,
+            vote: 1,
+            signer: modSigner
+        });
+        await publishWithExpectedResult({ publication: vote, expectedChallengeSuccess: true });
+
+        const after = await publishQuery({ pkc: remotePKC, communityAddress: community.address, signer: adminSigner });
+        expect(after.query.raw.queryResult!.stateId).to.equal(before.query.raw.queryResult!.stateId);
+        expect(after.query.result!.pageCids).to.deep.equal(before.query.result!.pageCids);
+
+        // leave the queue as the next test expects it: holding the first pending comment only
+        const approvalOfQueued = await remotePKC.createCommentModeration({
+            communityAddress: community.address,
+            commentCid: queuedPost.cid!,
+            commentModeration: { approved: true },
+            signer: adminSigner
+        });
+        await publishWithExpectedResult({ publication: approvalOfQueued, expectedChallengeSuccess: true });
     });
 
     it("a mod's approval empties the queue and changes the stateId", async () => {

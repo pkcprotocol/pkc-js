@@ -18,7 +18,8 @@ import { describe, it, beforeAll, afterAll, expect, vi } from "vitest";
 import type { PKC as PKCType } from "../../../../dist/node/pkc/pkc.js";
 import type { LocalCommunity } from "../../../../dist/node/runtime/node/community/local-community.js";
 import type { SignerType } from "../../../../dist/node/signer/types.js";
-import type { ModQueueQueryResult } from "../../../../dist/node/publications/community-query/types.js";
+import type { CommunityQueryResultWithoutKey } from "../../../../dist/node/publications/community-query/types.js";
+import { toString as uint8ArrayToString } from "uint8arrays/to-string";
 
 const pendingApprovalCommentProps = { challengeRequest: { challengeAnswers: { "0": "pending" } } };
 
@@ -48,7 +49,10 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         }
     };
 
-    const queryModQueue = async (): Promise<{ answer: ModQueueQueryResult; commentCids: string[] }> => {
+    const queryModQueue = async (): Promise<{
+        answer: CommunityQueryResultWithoutKey & { key?: string };
+        commentCids: string[];
+    }> => {
         const query = await remotePKC.createCommunityQuery({
             communityAddress: community.address,
             signer: modSigner,
@@ -57,8 +61,10 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         const verification = new Promise((resolve) => query.once("challengeverification", resolve));
         await query.publish();
         await verification;
-        const answer = query.raw.queryResult;
-        if (!answer) throw Error("the query was not answered: " + JSON.stringify(query.publishingState));
+        if (!query.raw.queryResult) throw Error("the query was not answered: " + JSON.stringify(query.publishingState));
+        // the key of the pages is not in raw.queryResult: it stays on the pages instance, in memory
+        const pagesKey = query.result!._key;
+        const answer = { ...query.raw.queryResult, ...(pagesKey ? { key: uint8ArrayToString(pagesKey, "base64") } : undefined) };
         const commentCids: string[] = [];
         let pageCid = query.result!.pageCids.pendingApproval as string | undefined;
         while (pageCid) {
@@ -69,7 +75,7 @@ describeSkipIfRpc.sequential("Private mod queue: the pins of its encrypted pages
         return { answer, commentCids };
     };
 
-    const pageCidOf = (answer: ModQueueQueryResult): string => {
+    const pageCidOf = (answer: CommunityQueryResultWithoutKey): string => {
         const cid = answer.pageCids?.pendingApproval;
         if (!cid) throw Error("the answer has no page");
         return cid;

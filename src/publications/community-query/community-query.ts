@@ -10,7 +10,7 @@ import { PKCError } from "../../pkc-error.js";
 import type {
     CommunityQueryPublicationOptionsToSign,
     CommunityQueryPubsubMessagePublication,
-    CommunityQueryResultWire,
+    CommunityQueryResultWithoutKey,
     CreateCommunityQueryPublicationOptions
 } from "./types.js";
 import type { SignerType } from "../../signer/types.js";
@@ -49,8 +49,9 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
 
     override raw: {
         pubsubMessageToPublish?: CommunityQueryPubsubMessagePublication;
-        // The answer as the community sent it, after decrypting it
-        queryResult?: CommunityQueryResultWire;
+        // The answer as the community sent it, after decrypting it, without the key of the pages. `raw` is part of the
+        // query's JSON and the pages are public on IPFS, so the key stays on `result`, in memory only
+        queryResult?: CommunityQueryResultWithoutKey;
     } = {};
 
     // The private half of `encryption.publicKey`. It exists only here, in memory: it is not part of toJSON, it is never
@@ -157,7 +158,8 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
             throw new PKCError("ERR_FAILED_TO_DECRYPT_COMMUNITY_QUERY_RESULT", { cause: e });
         }
         const result = parseCommunityQueryResultWithPKCErrorIfItFails(parseJsonWithPKCErrorIfFails(decrypted));
-        this.raw.queryResult = result;
+        const { key, ...resultWithoutKey } = result;
+        this.raw.queryResult = resultWithoutKey;
 
         this.result = new PrivateModQueuePages({
             pkc: this._pkc,
@@ -165,7 +167,7 @@ class CommunityQuery extends Publication implements CommunityQueryPubsubMessageP
             community: { publicKey: this.communityPublicKey, name: this.communityName },
             pageCids: result.pageCids ?? {}, // an empty queue is answered without pages
             pages: {},
-            key: result.key
+            key
         });
     }
 }
