@@ -100,7 +100,7 @@ describeSkipIfRpc.concurrent("settings.pages: validation", () => {
     it("rejects two registered names whose files export the same sortName, as an aggregated failure on the second entry", async () => {
         // The registry is keyed by the name an entry references, not by what the file declares: two PKC.pageSorts keys
         // can point at files that both export sortName "hot", and only the sortName is a key under posts.pages.
-        pkc.settings.pageSorts = { ...pkc.settings.pageSorts, "hot-alias": pkcJsPageSorts.hot };
+        pkc.registerPageSorts({ pageSorts: { "hot-alias": pkcJsPageSorts.hot } });
         try {
             const community = (await pkc.createCommunity()) as LocalCommunity;
             const error = await expectEditToFail(
@@ -110,7 +110,7 @@ describeSkipIfRpc.concurrent("settings.pages: validation", () => {
             );
             expect(error.details).to.include({ sortName: "hot", scope: "posts", pageSortIndex: 1, pageSortName: "hot-alias" });
         } finally {
-            delete pkc.settings.pageSorts!["hot-alias"];
+            pkc.unregisterPageSorts({ names: ["hot-alias"] });
         }
     });
 

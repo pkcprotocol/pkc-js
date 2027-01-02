@@ -50,7 +50,7 @@ describeSkipIfRpc("challenge-supplied commentUpdate extra key on a regular comme
     beforeAll(async () => {
         pkc = await mockPKC();
         remotePKC = await mockGatewayPKC();
-        pkc.settings = { challenges: { "extra-key-challenge": createExtraKeyChallengeFactory() } };
+        pkc.registerChallenges({ challenges: { "extra-key-challenge": createExtraKeyChallengeFactory() } });
 
         community = (await pkc.createCommunity()) as LocalCommunity | RpcLocalCommunity;
         community.setMaxListeners(100);

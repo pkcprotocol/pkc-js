@@ -212,7 +212,7 @@ export const CommunityChallengeSettingSchema = z
     .object({
         // the private settings of the challenge (community.settings.challenges)
         path: z.string().optional(), // (only if name is undefined) the path to the challenge js file, used to get the props ChallengeFile {optionInputs, type, getChallenge}
-        name: z.string().optional(), // (only if path is undefined) the challengeName from PKC.challenges to identify it
+        name: z.string().optional(), // (only if path is undefined) the challengeName from pkc.settings.challenges to identify it
         options: z.record(z.string(), z.string()).optional(), //{ [optionPropertyName: string]: string } the options to be used to the getChallenge function, all values must be strings for UI ease of use
         // The option names this owner chose to publish in community.challenges[i].publicOptions. Private is
         // the default, so an owner who sets nothing publishes nothing. Only options that are actually set in
@@ -318,7 +318,7 @@ export const ChallengeFileFactorySchema = z.function({ input: [ChallengeFileFact
 export const CommunityPageSortSettingSchema = z
     .object({
         path: z.string().optional(), // (only if name is undefined) the path to the page sort js file
-        name: z.string().optional(), // (only if path is undefined) the key in PKC.pageSorts (built-ins plus installed packages)
+        name: z.string().optional(), // (only if path is undefined) the key in pkc.settings.pageSorts (built-ins plus registered packages)
         // The key this entry publishes under (posts.pages / posts.pageCids / community.pageSorts, or replies.*), replacing
         // the file's own sortName. Lets one file be listed more than once per scope, e.g. two windowed `top` (issue #483)
         sortName: SortNameStringSchema.optional(),
@@ -388,7 +388,7 @@ export const PageSortFileFactorySchema = z.function({ input: [PageSortFileFactor
 // name, and to re-sort locally with the same package when the board fits in one chunk (docs/protocol/page-sorts.md,
 // "Client side").
 export const CommunityPageSortSchema = z.looseObject({
-    name: z.string().optional(), // the PKC.pageSorts key for name: entries; omitted for path: entries
+    name: z.string().optional(), // the pkc.settings.pageSorts key for name: entries; omitted for path: entries
     description: PageSortFileSchema.shape.description,
     // Every option the sort runs with, minus the names listed in privateOptions: the scope's reserved defaults,
     // then the file's defaultOptions, then the entry's options. The reserved options (maxAge, pinnedFirst, exclude*)

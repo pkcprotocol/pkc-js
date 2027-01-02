@@ -40,6 +40,8 @@ import WebSocket from "ws";
 import pTimeout from "p-timeout";
 import Publication from "../../publications/publication.js";
 import { PKCError } from "../../pkc-error.js";
+import { registeredFactories } from "../../pkc/registry.js";
+import { guardDetached } from "../../detached-guard.js";
 import { LocalCommunity } from "../../runtime/node/community/local-community.js";
 import { messages } from "../../errors.js";
 import { RemoteCommunity } from "../../community/remote-community.js";
@@ -50,6 +52,8 @@ import { MAX_COMMUNITY_LIST_SIZE_BYTES } from "../../community-list/schema.js";
 import { verifyCommunityList } from "../../signer/signatures.js";
 import { keys, mapValues, omit } from "remeda";
 import type { IncomingMessage } from "http";
+
+type RegistryChangeEvent = "challengeschange" | "pagesortschange";
 import type {
     CommentChallengeRequestToEncryptType,
     CommentIpfsType,
@@ -226,6 +230,14 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     // Only the settingsSubscribe senders. Unlike _onSettingsChange, whose handlers restart communities and re-subscribe
     // updates onto a new pkc, these just re-send `settingschange`, which is all notifySettingsChange needs.
     private _settingsSenders = new Map<string, (args: { newPKC: PKC }) => Promise<void>>();
+    // What sends `challengeschange` / `pagesortschange` to each settings subscription (issue #775)
+    private _registryChangeSenders = new Map<string, (event: RegistryChangeEvent, result: { names: string[] }) => void>();
+    // The listeners this server has on the registries of its pkc, to take them off the one a setSettings replaces
+    private _registryListeners?: {
+        pkc: PKC;
+        challenges: (event: { names: string[] }) => void;
+        pageSorts: (event: { names: string[] }) => void;
+    };
 
     private _startedCommunities: { [address: string]: "pending" | LocalCommunity } = {};
     // stopCommunity and deleteCommunity calls still running, which setSettings waits for before it moves communities
@@ -1292,33 +1304,44 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
 
     private _serializeSettingsFromPKC(pkc: PKC): PKCWsServerSettingsSerialized {
         const pkcOptions = pkc.parsedPKCOptions;
-        const builtInChallenges = PKCJs.PKC.challenges || {};
-        const allChallengeFactories = {
-            ...builtInChallenges, // built-ins first
-            ...(pkc.settings?.challenges || {}) // user-defined override
-        };
+        // The registry of the instance: the built-ins and what was registered on it, each entry with its `source`
+        // (issue #775).
         // A factory always gets a logger (issue #625). This listing belongs to no community, so it is the server's own
         // child under the package's namespace, with no publicKey or challengeIndex tag.
-        const challenges = mapValues(allChallengeFactories, (challengeFactory, name) =>
-            // both dropped keys are functions: they cannot be serialized, and both only ever run
-            // community-side on the node that owns the community
-            omit(challengeFactory({ challengeSettings: {}, log: this._log.child({ namespace: `challenge:${name}` }) }), [
-                "getChallenge",
-                "validateChallengeSettings"
-            ])
-        );
+        // A factory that throws with no options is a broken package: it is left out of the listing rather than failing
+        // the whole settings payload, which would keep every other entry from the clients too.
+        const challenges: PKCWsServerSettingsSerialized["challenges"] = {};
+        for (const [name, { factory, source }] of Object.entries(pkc.settings?.challenges ?? {})) {
+            try {
+                challenges[name] = {
+                    // both dropped keys are functions: they cannot be serialized, and both only ever run
+                    // community-side on the node that owns the community
+                    ...omit(factory({ challengeSettings: {}, log: this._log.child({ namespace: `challenge:${name}` }) }), [
+                        "getChallenge",
+                        "validateChallengeSettings"
+                    ]),
+                    source
+                };
+            } catch (e) {
+                this._log.error(
+                    `_serializeSettingsFromPKC: Challenge "${name}" could not be listed in the RPC settings because its factory threw`,
+                    e
+                );
+            }
+        }
 
         // Page sorts (issue #73): the same projection, functions dropped and `requireReplies` kept so a config UI can
-        // show what a sort costs. A factory that throws with no options is a broken package and is left out of the
-        // listing rather than failing the whole settings payload.
-        const allPageSortFactories = { ...(PKCJs.PKC.pageSorts || {}), ...(pkc.settings?.pageSorts || {}) };
-        const pageSorts: PKCWsServerSettingsSerialized["pageSorts"] = {};
-        for (const [name, pageSortFactory] of Object.entries(allPageSortFactories)) {
+        // show what a sort costs. A factory that throws is left out, as for challenges.
+        const pageSorts: NonNullable<PKCWsServerSettingsSerialized["pageSorts"]> = {};
+        for (const [name, { factory, source }] of Object.entries(pkc.settings?.pageSorts ?? {})) {
             try {
-                pageSorts[name] = omit(
-                    pageSortFactory({ pageSortSettings: { name }, log: this._log.child({ namespace: `page-sort:${name}` }) }),
-                    ["score", "validatePageSortSettings"]
-                );
+                pageSorts[name] = {
+                    ...omit(factory({ pageSortSettings: { name }, log: this._log.child({ namespace: `page-sort:${name}` }) }), [
+                        "score",
+                        "validatePageSortSettings"
+                    ]),
+                    source
+                };
             } catch (e) {
                 this._log.error(
                     `_serializeSettingsFromPKC: Page sort "${name}" could not be listed in the RPC settings because its factory threw`,
@@ -1350,10 +1373,12 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
         this.subscriptionCleanups[connectionId][subscriptionId] = async () => {
             if (this._onSettingsChange[connectionId]) delete this._onSettingsChange[connectionId][subscriptionId];
             this._settingsSenders.delete(senderKey);
+            this._registryChangeSenders.delete(senderKey);
         };
 
         this._onSettingsChange[connectionId][subscriptionId] = sendRpcSettings;
         this._settingsSenders.set(senderKey, sendRpcSettings);
+        this._registryChangeSenders.set(senderKey, sendEvent);
         await sendRpcSettings({ newPKC: this.pkc });
 
         return { subscriptionId };
@@ -1362,17 +1387,66 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     private _initPKC(pkc: PKC) {
         this.pkc = pkc;
         pkc.on("error", (error: any) => this._log.error("_initPKC: RPC server", "Received an error on pkc instance", error));
+        this._followRegistriesOf(pkc);
+    }
+
+    // A challenge or a page sort was registered on, or removed from, this server's pkc (pkc.registerChallenges and the
+    // like, issue #775): the settings subscribers are told which names changed. Only the pkc in use is followed.
+    private _followRegistriesOf(pkc: PKC) {
+        this._stopFollowingRegistries();
+        // Nothing awaits an event listener, so each goes through the guard. _notifyRegistryChange logs its own
+        // failures; whatever still escapes it is logged by the guard and stops there, the next change is told as usual.
+        const challenges = guardDetached({
+            entryPoint: "PKCWsServer pkc challengeschange",
+            log: this._log,
+            handler: (change: { names: string[] }) => this._notifyRegistryChange("challengeschange", change),
+            onFailure: () => undefined
+        });
+        const pageSorts = guardDetached({
+            entryPoint: "PKCWsServer pkc pagesortschange",
+            log: this._log,
+            handler: (change: { names: string[] }) => this._notifyRegistryChange("pagesortschange", change),
+            onFailure: () => undefined
+        });
+        pkc.on("challengeschange", challenges);
+        pkc.on("pagesortschange", pageSorts);
+        this._registryListeners = { pkc, challenges, pageSorts };
+    }
+
+    private _stopFollowingRegistries() {
+        const listeners = this._registryListeners;
+        if (!listeners) return;
+        listeners.pkc.off("challengeschange", listeners.challenges);
+        listeners.pkc.off("pagesortschange", listeners.pageSorts);
+        this._registryListeners = undefined;
+    }
+
+    // `settingschange` first, with the registries as they are now, and the event after it: a client that reads its
+    // settings when the event arrives finds the entries the event names.
+    private async _notifyRegistryChange(event: RegistryChangeEvent, { names }: { names: string[] }): Promise<void> {
+        try {
+            await this.notifySettingsChange();
+            for (const [senderKey, send] of [...this._registryChangeSenders]) {
+                try {
+                    send(event, { names });
+                } catch (error) {
+                    this._log.error(`_notifyRegistryChange: Failed to send ${event} to settings subscription ${senderKey}`, error);
+                }
+            }
+        } catch (error) {
+            this._log.error(`_notifyRegistryChange: Failed to tell the settings subscribers of ${event}`, names, error);
+        }
     }
 
     private async _createPKCInstanceFromSetSettings(newOptions: InputPKCOptions) {
         return PKCJs.PKC(newOptions);
     }
 
-    // For a host that changed the challenge or page sort registry of this server's pkc in place (bitsocial-cli's
-    // `challenge install` / `page-sort install` reload, issue #411): re-send `settingschange` with the current
-    // registries to every settings subscriber, so connected clients accept the new names without reconnecting. It only
-    // reads the in-memory registries. It does not run the other setSettings handlers, which restart every community;
-    // communities pick a registry change up on their own next cycle.
+    // Re-sends `settingschange` with the current registries to every settings subscriber, so connected clients accept
+    // new names without reconnecting (issue #411). The server calls it itself when a challenge or a page sort is
+    // registered on its pkc (issue #775), so a host has no reason to. It only reads the in-memory registries. It does
+    // not run the other setSettings handlers, which restart every community; a started community follows the
+    // registry event on its own.
     async notifySettingsChange(): Promise<void> {
         await this._setSettingsQueue; // never interleave with a setSettings swapping the pkc
         for (const [senderKey, send] of [...this._settingsSenders]) {
@@ -1465,8 +1539,15 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
             // this server's state live under it, so a client moving it would strand all of them, and it would let a
             // client point the server at any directory. Applied before the comparison, so a call that differs only in
             // dataPath is the no-op it should be
-            settings.pkcOptions = { ...settings.pkcOptions, dataPath: currentSettings.pkcOptions.dataPath };
-            if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentSettings.pkcOptions)) {
+            //
+            // `challenges` and `pageSorts` are the registries, which no client can send (a factory is a function) and
+            // which the server carries over by itself (issue #775). They are dropped from what the client sent and left
+            // out of the comparison: the pkc of a host that registers its packages through the options has both keys,
+            // and a client repeating its last call has neither, which must stay the no-op it is
+            const { challenges: _stripChallenges, pageSorts: _stripPageSorts, ...pkcOptionsOfClient } = settings.pkcOptions;
+            settings.pkcOptions = { ...pkcOptionsOfClient, dataPath: currentSettings.pkcOptions.dataPath };
+            const currentPKCOptionsWithoutRegistries = omit(currentSettings.pkcOptions, ["challenges", "pageSorts"]);
+            if (deterministicStringify(settings.pkcOptions) === deterministicStringify(currentPKCOptionsWithoutRegistries)) {
                 this._log("setSettings: RPC client called setSettings with the same settings as the current one, aborting");
                 return;
             }
@@ -1482,6 +1563,12 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
                 nameResolvers: this.pkc.parsedPKCOptions.nameResolvers,
                 logger: { instance: this.pkc.logger }
             } as InputPKCOptions);
+            // What is registered on the instance being replaced (issue #775): a factory is a function no client can
+            // send, so without this every installed package would be gone. Read now and not before the wait above, with
+            // no await between here and the swap: a host can register and unregister on the old instance for as long
+            // as the server runs it, and none of that may be lost
+            newPKC.registerChallenges({ challenges: registeredFactories(oldPKC.settings.challenges) });
+            newPKC.registerPageSorts({ pageSorts: registeredFactories(oldPKC.settings.pageSorts) });
             this._initPKC(newPKC); // swap to new instance first so new RPC calls don't hit a destroyed pkc
             // Now, not when the old pkc is destroyed a minute later. Their subscribers are told why
             await oldPKC._cancelExports({ code: "ERR_EXPORT_SETTINGS_CHANGED", message: messages.ERR_EXPORT_SETTINGS_CHANGED });
@@ -2594,6 +2681,7 @@ class PKCWsServer extends TypedEmitter<PKCRpcServerEvents> {
     }
 
     async destroy() {
+        this._stopFollowingRegistries();
         for (const connectionId of keys(this.subscriptionCleanups))
             for (const subscriptionId of keys(this.subscriptionCleanups[connectionId]))
                 await this.unsubscribe([{ subscriptionId: Number(subscriptionId) }], connectionId);

@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { createRegistry } from "../../dist/node/pkc/registry.js";
+import { pkcJsPageSorts } from "../../dist/node/pages/pkc-js-page-sorts/index.js";
 import { createLogger } from "@pkcprotocol/pkc-logger";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import PKC from "../../dist/node/index.js";
@@ -42,13 +44,12 @@ describe("the log handed to a challenge package (#625)", () => {
             }
         };
     };
-    const pkc = { settings: { challenges: { capture: captureChallenge } } };
+    const pkc = { settings: { challenges: createRegistry({ builtIns: {}, registered: { capture: captureChallenge } }) } };
     const challengeSettings = [{ name: "capture" }, { name: "capture" }];
 
     it("getChallenge receives a log tagged with the community's publicKey and its own challengeIndex", async () => {
         seenLogs.length = 0;
-        const realPkc = await PKC({ httpRoutersOptions: [] });
-        realPkc.settings = pkc.settings;
+        const realPkc = await PKC({ httpRoutersOptions: [], challenges: { capture: captureChallenge } });
         const community = { _log: communityLog(), _pkc: realPkc, settings: { challenges: challengeSettings } };
         const challengeRequestMessage = {
             comment: { author: { address: signers[2].address }, signature: { publicKey: signers[2].publicKey } }
@@ -126,7 +127,7 @@ describe("the log handed to a page sort package (#625)", () => {
         seenLogs.length = 0;
         const { failures } = await resolvePageSortsAndCollectFailures({
             pagesSettings: { posts: [{ name: "capture" }] },
-            pkc: { settings: { pageSorts: { capture: capturePageSort } } },
+            pkc: { settings: { pageSorts: createRegistry({ builtIns: pkcJsPageSorts, registered: { capture: capturePageSort } }) } },
             log: communityLog()
         });
         expect(failures).to.deep.equal([]);

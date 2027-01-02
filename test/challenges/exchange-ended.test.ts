@@ -2,6 +2,7 @@
 // so by aborting the signal it handed getChallengeVerification(). These tests drive that function directly, with a fake
 // community, and abort the signal at each point an exchange can be at.
 import { describe, expect, it } from "vitest";
+import { createRegistry, registerEntries, type Registry } from "../../dist/node/pkc/registry.js";
 import Logger from "@pkcprotocol/pkc-logger";
 import { getChallengeVerification } from "../../dist/node/runtime/node/community/challenges/index.js";
 import { PKCError } from "../../dist/node/pkc-error.js";
@@ -46,7 +47,10 @@ const fakeCommunity = (challengeSettings: CommunityChallengeSetting[], getChalle
         address: "test-community",
         _log: testLog,
         _slowGetChallengeWarningMs: 60_000,
-        _pkc: { getComment: async (): Promise<undefined> => undefined, settings: { challenges: factories } },
+        _pkc: {
+            getComment: async (): Promise<undefined> => undefined,
+            settings: { challenges: createRegistry({ builtIns: {}, registered: factories }) }
+        },
         settings: { challenges: challengeSettings }
     } as unknown as LocalCommunity;
 };
@@ -365,8 +369,11 @@ describe("a challenge exchange that the community ends (issue #656)", () => {
                 return released.promise;
             }
         });
-        (community._pkc.settings as { challenges: Record<string, ChallengeFileFactoryInput> }).challenges.probe = recordsItsEntry;
-        (community._pkc.settings as { challenges: Record<string, ChallengeFileFactoryInput> }).challenges.inserted = recordsItsEntry;
+        const fakePkc = community._pkc as unknown as { settings: { challenges: Registry<ChallengeFileFactoryInput> } };
+        fakePkc.settings.challenges = registerEntries({
+            registry: fakePkc.settings.challenges,
+            entries: { probe: recordsItsEntry, inserted: recordsItsEntry }
+        }).registry;
 
         const exchange = getChallengeVerification({ challengeRequestMessage: request, community, getChallengeAnswers: neverAnswered });
         await entered.promise;

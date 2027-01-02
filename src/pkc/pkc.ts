@@ -51,6 +51,9 @@ import PKCRpcClient from "../clients/rpc-client/pkc-rpc-client.js";
 import { PKCError } from "../pkc-error.js";
 import { NAME_RESOLVED_FALSE_TTL_MS, NAME_RESOLVED_TRUE_TTL_MS, NAME_RESOLVE_FAILED_RETRY_FLOOR_MS } from "../constants.js";
 import { InflightFetchManager } from "../util/inflight-fetch-manager.js";
+import { pkcJsChallenges } from "../runtime/node/community/challenges/index.js";
+import { pkcJsPageSorts } from "../pages/pkc-js-page-sorts/index.js";
+import { createRegistry, registerEntries, unregisterEntries, type Registry } from "./registry.js";
 import type {
     ChallengeFileFactoryInput,
     PageSortFileFactoryInput,
@@ -169,6 +172,12 @@ export function withoutSignerSecrets<T extends object>(options: T): T | (Omit<T,
     return { ...options, signer: pick(signer, ["type", "address", "publicKey"]) };
 }
 
+// pkc.settings: frozen, as are the two registries in it (registry.ts)
+export type PKCRegistries = Readonly<{
+    challenges: Registry<ChallengeFileFactoryInput>;
+    pageSorts: Registry<PageSortFileFactoryInput>;
+}>;
+
 export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions {
     ipfsGatewayUrls: ParsedPKCOptions["ipfsGatewayUrls"];
     kuboRpcClientsOptions?: ParsedPKCOptions["kuboRpcClientsOptions"];
@@ -198,10 +207,14 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
     };
     communities!: PKCCommunitiesEntry[]; // default is [], in case of RPC it will be the aggregate of all RPC servers' communities
 
-    settings: {
-        challenges?: Record<string, ChallengeFileFactoryInput>;
-        pageSorts?: Record<string, PageSortFileFactoryInput>; // PKC.pageSorts: page sorts a consumer registered or shadowed, by name (issue #73)
-    };
+    // The challenges and page sorts a community of this instance can name in settings.challenges and settings.pages:
+    // the built-ins of pkc-js and what was registered on the instance, each entry as { factory, source } (issue #775,
+    // registry.ts). Frozen: they change through registerChallenges, unregisterChallenges, registerPageSorts and
+    // unregisterPageSorts alone, which emit `challengeschange` / `pagesortschange`.
+    get settings(): PKCRegistries {
+        return this._settings;
+    }
+    private _settings!: PKCRegistries;
 
     // The root logger of this instance (issue #493): every logger in the tree below it is a child, so its buffer holds
     // every captured line this instance and the objects it creates emitted, queryable through pkc.getLogs(). It has
@@ -354,10 +367,10 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
         this.validatePages = this.parsedPKCOptions.validatePages;
         this.userAgent = this.parsedPKCOptions.userAgent;
         this.httpRoutersOptions = this.parsedPKCOptions.httpRoutersOptions;
-        this.settings = {
-            challenges: this.parsedPKCOptions.challenges,
-            pageSorts: this.parsedPKCOptions.pageSorts
-        };
+        this._settings = Object.freeze({
+            challenges: createRegistry({ builtIns: pkcJsChallenges, registered: this.parsedPKCOptions.challenges }),
+            pageSorts: createRegistry({ builtIns: pkcJsPageSorts, registered: this.parsedPKCOptions.pageSorts })
+        });
         // nameResolvers contains functions that can't be serialized over RPC, so skip for RPC clients
         this.nameResolvers = this.pkcRpcClientsOptions ? undefined : this.parsedPKCOptions.nameResolvers;
         this.on("communitieschange", ({ communities }) => {
@@ -660,6 +673,75 @@ export class PKC extends PKCTypedEmitter<PKCEvents> implements ParsedPKCOptions 
 
     // CommunityList: an immutable, signed IPFS file addressed by CID (docs/protocol/community-lists.md).
     // {signer, ...props} creates a publishable list; {cid} creates one that can update()
+    // ---- the challenge and page sort registries (issue #775) ----
+    //
+    // Each call changes several entries and emits one event with the names that changed, or none when nothing did.
+    // The started communities of this instance that use one of those names run their registry sync on the event, and
+    // an RPC server tells its clients. Nothing asks the registries between publish cycles: to change what an entry
+    // does, register it again (registry-sync.ts says what is noticed without that).
+
+    // Adds challenges, or replaces the ones registered under the same names. A name pkc-js ships a challenge under
+    // is taken over for as long as the entry is registered.
+    registerChallenges({ challenges }: { challenges: Record<string, ChallengeFileFactoryInput> }): void {
+        this._throwIfRegistriesAreNotOfThisInstance();
+        this._throwIfNotFactories(challenges);
+        const { registry, names } = registerEntries({ registry: this.settings.challenges, entries: challenges });
+        this._setRegistry({ kind: "challenges", registry, names });
+    }
+
+    // Removes registered challenges. A built-in of the same name is listed again. A name that is not registered, or
+    // that is a built-in alone, is left as it is.
+    unregisterChallenges({ names }: { names: string[] }): void {
+        this._throwIfRegistriesAreNotOfThisInstance();
+        const removed = unregisterEntries({ registry: this.settings.challenges, builtIns: pkcJsChallenges, names });
+        this._setRegistry({ kind: "challenges", ...removed });
+    }
+
+    registerPageSorts({ pageSorts }: { pageSorts: Record<string, PageSortFileFactoryInput> }): void {
+        this._throwIfRegistriesAreNotOfThisInstance();
+        this._throwIfNotFactories(pageSorts);
+        const { registry, names } = registerEntries({ registry: this.settings.pageSorts, entries: pageSorts });
+        this._setRegistry({ kind: "pageSorts", registry, names });
+    }
+
+    unregisterPageSorts({ names }: { names: string[] }): void {
+        this._throwIfRegistriesAreNotOfThisInstance();
+        const removed = unregisterEntries({ registry: this.settings.pageSorts, builtIns: pkcJsPageSorts, names });
+        this._setRegistry({ kind: "pageSorts", ...removed });
+    }
+
+    // The communities of an RPC client run on its server, with the server's registries, and a factory is a function:
+    // it cannot be sent there
+    private _throwIfRegistriesAreNotOfThisInstance() {
+        if (this.pkcRpcClientsOptions) throw new PKCError("ERR_CAN_NOT_CHANGE_REGISTRIES_OF_RPC_CLIENT");
+    }
+
+    // An entry is the function a package exports. Anything else (a registry entry passed back in, a module object)
+    // would only fail later, wherever the entry is first called: in a community, or in the settings an RPC server
+    // sends, which no client would then receive
+    //
+    // "__proto__" is refused as a name: assigned on a plain object it sets the prototype instead of adding an entry, so
+    // it would never be listed, every repeated call would emit a change and unregistering it would do nothing
+    private _throwIfNotFactories(entries: Record<string, unknown>) {
+        if (Object.keys(entries).includes("__proto__")) throw new PKCError("ERR_REGISTRY_NAME_IS_RESERVED", { names: ["__proto__"] });
+        const names = Object.keys(entries).filter((name) => typeof entries[name] !== "function");
+        if (names.length > 0) throw new PKCError("ERR_REGISTRY_ENTRY_IS_NOT_A_FACTORY", { names });
+    }
+
+    private _setRegistry(
+        change:
+            | { kind: "challenges"; registry: Registry<ChallengeFileFactoryInput>; names: string[] }
+            | { kind: "pageSorts"; registry: Registry<PageSortFileFactoryInput>; names: string[] }
+    ) {
+        if (change.names.length === 0) return;
+        this._settings = Object.freeze(
+            change.kind === "challenges"
+                ? { ...this._settings, challenges: change.registry }
+                : { ...this._settings, pageSorts: change.registry }
+        );
+        this.emit(change.kind === "challenges" ? "challengeschange" : "pagesortschange", { names: change.names });
+    }
+
     async createCommunityList(options: CreateCommunityListOptions): Promise<CommunityList> {
         if (options && typeof options === "object" && "cid" in options) {
             const parseRes = CreateCommunityListWithCidOptionsSchema.safeParse(options);

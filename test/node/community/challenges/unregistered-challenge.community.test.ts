@@ -36,7 +36,9 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
     beforeEach(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "my-challenge": makeChallenge("my challenge"), "other-challenge": makeChallenge("other challenge") };
+        pkc.registerChallenges({
+            challenges: { "my-challenge": makeChallenge("my challenge"), "other-challenge": makeChallenge("other challenge") }
+        });
         community = (await pkc.createCommunity({})) as LocalCommunity;
     });
 
@@ -76,8 +78,8 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
                 ]
             }
         });
-        delete pkc.settings.challenges!["my-challenge"];
-        delete pkc.settings.challenges!["other-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
+        pkc.unregisterChallenges({ names: ["other-challenge"] });
 
         const keyImportSpy = vi.spyOn(pkc._clientsManager.getDefaultKuboRpcClient()._client.key, "import");
         // a failed start must not run the running-community teardown either: it unsubscribes from pubsub and unpins
@@ -115,7 +117,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
     it("start() succeeds once the owner removes the entry", async () => {
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "my-challenge" }] } });
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
         await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD" });
 
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "other-challenge" }] } });
@@ -128,10 +130,10 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
     it("start() succeeds once the package is installed again", async () => {
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "my-challenge" }] } });
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
         await expect(community.start()).rejects.toMatchObject({ code: "ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD" });
 
-        pkc.settings.challenges!["my-challenge"] = makeChallenge("my challenge reinstalled");
+        pkc.registerChallenges({ challenges: { "my-challenge": makeChallenge("my challenge reinstalled") } });
         await community.start();
         expect(community.started).to.be.true;
         expect(community.challenges?.map((c) => c.description)).to.deep.equal(["my challenge reinstalled"]);
@@ -165,7 +167,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
         const errors: PKCError[] = [];
         community.on("error", (e) => errors.push(e as PKCError));
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
 
         await syncChallengesWithRegistry(community);
         await syncChallengesWithRegistry(community); // still missing: nothing new to report
@@ -184,12 +186,12 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
         const errors: PKCError[] = [];
         community.on("error", (e) => errors.push(e as PKCError));
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
         await syncChallengesWithRegistry(community);
 
         // the owner swaps in another package, which is then uninstalled before the next cycle succeeds
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "other-challenge" }] } });
-        delete pkc.settings.challenges!["other-challenge"];
+        pkc.unregisterChallenges({ names: ["other-challenge"] });
         await syncChallengesWithRegistry(community);
 
         const loadErrors = errors.filter((e) => e.code === "ERR_COMMUNITY_CHALLENGES_FAILED_TO_LOAD");
@@ -206,7 +208,7 @@ describeSkipIfRpc("unregistered challenge in settings.challenges (issue #428)", 
 
         const errors: PKCError[] = [];
         community.on("error", (e) => errors.push(e as PKCError));
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
 
         const verificationPromise = new Promise<ChallengeVerificationMessageType>((resolve) =>
             community.once("challengeverification", resolve)

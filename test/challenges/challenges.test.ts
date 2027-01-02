@@ -1,4 +1,5 @@
 import { beforeAll } from "vitest";
+import { createRegistry } from "../../dist/node/pkc/registry.js";
 import Logger from "@pkcprotocol/pkc-logger";
 import { fileURLToPath } from "node:url";
 import {
@@ -609,11 +610,14 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
     const createCommunity = () => {
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
         pkc.settings = {
-            challenges: {
-                "mock-spam-blocker": mockSpamBlockerFactory,
-                "mock-ai-moderation-allow": mockAiModerationAllowFactory,
-                "mock-ai-moderation-review": mockAiModerationReviewFactory
-            }
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: {
+                    "mock-spam-blocker": mockSpamBlockerFactory,
+                    "mock-ai-moderation-allow": mockAiModerationAllowFactory,
+                    "mock-ai-moderation-review": mockAiModerationReviewFactory
+                }
+            })
         };
         return {
             _log: testLog,
@@ -736,11 +740,14 @@ describe("real-world config: AI moderation getChallenge() fires even when exclud
     const createCommunityWithFailingSpamBlocker = () => {
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
         pkc.settings = {
-            challenges: {
-                "mock-spam-blocker": mockSpamBlockerFailFactory,
-                "mock-ai-moderation-allow": mockAiModerationAllowFactory,
-                "mock-ai-moderation-review": mockAiModerationReviewFactory
-            }
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: {
+                    "mock-spam-blocker": mockSpamBlockerFailFactory,
+                    "mock-ai-moderation-allow": mockAiModerationAllowFactory,
+                    "mock-ai-moderation-review": mockAiModerationReviewFactory
+                }
+            })
         };
         return {
             _log: testLog,
@@ -817,7 +824,9 @@ describe("request-only excludes fire before getChallenge()", () => {
             }
         });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "tracking-role-exclude": trackingFactory } };
+        pkc.settings = {
+            challenges: createRegistry({ builtIns: pkcJsChallenges, registered: { "tracking-role-exclude": trackingFactory } })
+        };
 
         const community = {
             _log: testLog,
@@ -857,7 +866,9 @@ describe("request-only excludes fire before getChallenge()", () => {
             }
         });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "tracking-karma-exclude": trackingFactory } };
+        pkc.settings = {
+            challenges: createRegistry({ builtIns: pkcJsChallenges, registered: { "tracking-karma-exclude": trackingFactory } })
+        };
 
         const community = {
             _log: testLog,
@@ -909,7 +920,9 @@ describe("incremental cycle-break", () => {
             }
         });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "cycle-c0": c0Factory, "cycle-c1": c1Factory } };
+        pkc.settings = {
+            challenges: createRegistry({ builtIns: pkcJsChallenges, registered: { "cycle-c0": c0Factory, "cycle-c1": c1Factory } })
+        };
 
         const community = {
             _log: testLog,
@@ -955,7 +968,12 @@ describe("incremental cycle-break", () => {
             }
         });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "cycle-fail-c0": c0Factory, "cycle-fail-c1": c1Factory } };
+        pkc.settings = {
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: { "cycle-fail-c0": c0Factory, "cycle-fail-c1": c1Factory }
+            })
+        };
 
         const community = {
             _log: testLog,
@@ -1024,7 +1042,12 @@ describe("deferred challenge resolution at verify time", () => {
     it("deferred challenge excluded when pending iframe verify returns success", async () => {
         const { iframeFactory, deferredFactory, counts } = buildIframeAndDeferred({ success: true });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "iframe-defer": iframeFactory, "deferred-target": deferredFactory } };
+        pkc.settings = {
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: { "iframe-defer": iframeFactory, "deferred-target": deferredFactory }
+            })
+        };
 
         const community = {
             _log: testLog,
@@ -1052,7 +1075,12 @@ describe("deferred challenge resolution at verify time", () => {
     it("deferred challenge runs when pending iframe verify returns failure", async () => {
         const { iframeFactory, deferredFactory, counts } = buildIframeAndDeferred({ success: false, error: "iframe denied" });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "iframe-fail": iframeFactory, "deferred-after-fail": deferredFactory } };
+        pkc.settings = {
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: { "iframe-fail": iframeFactory, "deferred-after-fail": deferredFactory }
+            })
+        };
 
         const community = {
             _log: testLog,
@@ -1084,7 +1112,12 @@ describe("deferred challenge resolution at verify time", () => {
     it("deferred bucket carried in pending response shape", async () => {
         const { iframeFactory, deferredFactory } = buildIframeAndDeferred({ success: true });
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
-        pkc.settings = { challenges: { "iframe-shape": iframeFactory, "deferred-shape": deferredFactory } };
+        pkc.settings = {
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: { "iframe-shape": iframeFactory, "deferred-shape": deferredFactory }
+            })
+        };
 
         const community = {
             _log: testLog,
@@ -1380,11 +1413,14 @@ describe("real-world bitsocial config: production-faithful coverage", () => {
     const createCommunity = (variant: CommunityVariant) => {
         const pkc = PKC() as ReturnType<typeof PKC> & { settings: { challenges: Record<string, unknown> } };
         pkc.settings = {
-            challenges: {
-                "mock-spam-blocker": buildSpamBlockerFactory(variant.spamBlocker),
-                "mock-ai-moderation-allow": buildAiAllowFactory(variant.aiAllow ?? true),
-                "mock-ai-moderation-review": buildAiReviewFactory(variant.aiReview ?? true)
-            }
+            challenges: createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: {
+                    "mock-spam-blocker": buildSpamBlockerFactory(variant.spamBlocker),
+                    "mock-ai-moderation-allow": buildAiAllowFactory(variant.aiAllow ?? true),
+                    "mock-ai-moderation-review": buildAiReviewFactory(variant.aiReview ?? true)
+                }
+            })
         };
         return {
             _log: testLog,

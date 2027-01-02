@@ -44,6 +44,7 @@ import {
 } from "./db-state.js";
 import { calculateLatestUpdateTrigger, msUntilLastPublishIsTooOld, syncIpnsWithDb } from "./ipns-publishing.js";
 import { nextTimeDrivenStepDueAtMs, runChecksOfSleepingCommunity } from "./between-cycles.js";
+import { followRegistryChangesOf } from "./registry-events.js";
 import { getPersistedAnchorRecordBytes, reprovideAnchorRecordIfDue, reprovideAnchorRecordIfNeeded } from "./anchor-publishing.js";
 import { cancelKuboIpnsPubsubSubscriptions } from "../../../../clients/kubo-ipns-pubsub.js";
 import type { CommunityState, CommunityUpdatingState } from "../../../../community/types.js";
@@ -134,7 +135,9 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
             if (shouldStopPublishLoop()) return true;
             readWhenAStepIsNextDue();
         } else if (shouldStopPublishLoop()) return true;
-        const recordAlreadyRequested = !lastSyncFailed && community._communityUpdateTrigger;
+        // A record was asked for, or a registry sync was (registry-events.ts), while the loop was not sleeping: nothing
+        // will wake it for either, so it only waits out the pause
+        const workAlreadyRequested = !lastSyncFailed && (community._communityUpdateTrigger || community._registrySyncRequested);
         // No cycle starts sooner than this after the last one ended. One publication writes several times in a row
         // and each write asks for a record: without the pause each write got a cycle and a published record of its
         // own, where the 100ms tick of the old loop took them together. It also keeps a cycle that always leaves the
@@ -158,7 +161,7 @@ export async function publishLoop(community: LocalCommunity, syncIntervalMs: num
                 clearTimeout(timer);
                 timer = setTimeout(endSleep, pauseLeftMs);
             };
-            timer = setTimeout(endSleep, recordAlreadyRequested ? minPauseMs : idleSleepMs);
+            timer = setTimeout(endSleep, workAlreadyRequested ? minPauseMs : idleSleepMs);
             community._wakePublishLoop = wake;
         });
         // A failed cycle, or a failed check, is followed by a cycle. So is stop(): a record that carries a pending
@@ -387,6 +390,7 @@ async function startCommunity({ community, giveUpKind }: { community: LocalCommu
         community._setState("started");
         await community._updateStartedValue();
         trackStartedCommunity(community._pkc, community);
+        followRegistryChangesOf(community._pkc);
         syncProcessStartedCommunity(community);
         await community._updateStartedValue();
         await community._dbHandler.initDbIfNeeded();

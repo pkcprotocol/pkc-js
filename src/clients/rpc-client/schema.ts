@@ -172,3 +172,7 @@ export const RpcPublishCommunityListResultSchema = z.object({ cid: CidStringSche
 // CIDv0 only, like the client's own check: the server is reachable by clients that skip it
 export const RpcFetchCommunityListParamSchema = z.object({ cid: CommunityListCidSchema });
 export const RpcFetchCommunityListResultSchema = z.object({ communityListRawString: z.string() });
+
+// The result of `challengeschange` and `pagesortschange` on a settings subscription (issue #775): the keys of
+// `challenges` / `pageSorts` in the server's settings whose entry was added, replaced or removed
+export const RpcRegistryChangeEventResultSchema = z.object({ names: z.string().array() });

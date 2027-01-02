@@ -81,6 +81,10 @@ export interface PKCEvents {
     error: (error: PKCError | Error) => void;
     communitieschange: (event: { communities: PKCCommunitiesEntry[] }) => void;
     settingschange: (newSettings: ParsedPKCOptions) => void;
+    // The keys of pkc.settings.challenges / pkc.settings.pageSorts whose entry was added, replaced or removed
+    // (issue #775). On an RPC client: the registries of its server
+    challengeschange: (event: { names: string[] }) => void;
+    pagesortschange: (event: { names: string[] }) => void;
 }
 
 export interface PKCRpcClientEvents {
@@ -88,6 +92,8 @@ export interface PKCRpcClientEvents {
     error: (error: PKCError | Error) => void;
     communitieschange: (event: { communities: PKCCommunitiesEntry[] }) => void;
     settingschange: (newSettings: PKCWsServerSettingsSerialized) => void;
+    challengeschange: (event: { names: string[] }) => void;
+    pagesortschange: (event: { names: string[] }) => void;
 }
 
 export interface GenericClientEvents<T extends string> {

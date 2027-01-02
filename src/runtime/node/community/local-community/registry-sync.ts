@@ -12,11 +12,16 @@ import {
 import type { LocalCommunity } from "../local-community.js";
 import type { PageSortFileFactoryInput } from "../../../../community/types.js";
 
-// Challenge and page sort factories live in a registry a consumer can change while communities run: bitsocial-cli's
-// `challenge install` / `page-sort install` re-import a package and replace its entry in PKC.challenges /
-// PKC.pageSorts (issues #410, #411). Challenges are resolved per request so they already run the new code; what goes
-// stale is everything derived once: the record's community.challenges, the resolved page sorts and the record's
-// community.pageSorts. Each cycle re-derives them here before any CommentUpdate or page is generated.
+// Challenge and page sort factories live in the registries of the PKC instance, which a consumer can change while
+// communities run: bitsocial-cli's `challenge install` / `page-sort install` re-import a package and register it
+// again (pkc.registerChallenges, pkc.registerPageSorts; issues #410, #411). Challenges are resolved per request so
+// they already run the new code; what goes stale is everything derived once: the record's community.challenges, the
+// resolved page sorts and the record's community.pageSorts. They are derived again here: at the start of every cycle,
+// before any CommentUpdate or page is generated, and between cycles when the instance says an entry this community
+// names has changed (registry-events.ts, issue #775). Nothing asks the registries on a timer. A page sort is resolved
+// again only when its factory is another one, so a sort factory that starts to return something else on its own is
+// not noticed. Challenge factories are called in every cycle, so one that does is picked up at the next cycle,
+// whenever the community runs one.
 
 const PAGE_SORTS_FINGERPRINT_KEY = STORAGE_KEYS[STORAGE_KEYS.PAGE_SORTS_FINGERPRINT];
 
@@ -110,7 +115,9 @@ export async function syncChallengesWithRegistry(community: LocalCommunity): Pro
     community._communityUpdateTrigger = true;
 }
 
+// Cleared before the registries are read: an entry replaced while this runs asks again
 export async function syncWithRegistries(community: LocalCommunity): Promise<void> {
+    community._registrySyncRequested = false;
     await syncChallengesWithRegistry(community);
     await syncPageSortsWithRegistry(community);
 }

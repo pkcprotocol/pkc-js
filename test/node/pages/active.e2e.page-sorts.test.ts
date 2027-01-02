@@ -10,7 +10,7 @@ import {
     resolveWhenConditionIsTrue,
     waitTillPostInCommunityPages
 } from "../../../dist/node/test/test-util.js";
-import { pageSorts as builtInPageSorts } from "../../../dist/node/index.js";
+import { pkcJsPageSorts as builtInPageSorts } from "../../../dist/node/pages/pkc-js-page-sorts/index.js";
 import { timestamp } from "../../../dist/node/util.js";
 import { DEFAULT_RESERVED_OPTIONS } from "../../../dist/node/pages/page-sort-options.js";
 import activeNoBumpKeywordPageSort from "../../fixtures/page-sorts/active-no-bump-keyword.js";
@@ -151,7 +151,7 @@ describe("built-in active sort end to end", () => {
                     );
             });
 
-            it("a client reproduces the community's active order with the built-in from PKC.pageSorts and the scope's default options", () => {
+            it("a client reproduces the community's active order with the built-in page sort and the scope's default options", () => {
                 // An unconfigured community publishes no pageSorts: its keys are the built-ins with the scope's reserved defaults
                 expect(remoteCommunity.pageSorts).to.be.undefined;
                 const resorted = resortPageLikeAUi({

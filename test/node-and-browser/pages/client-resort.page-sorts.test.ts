@@ -8,7 +8,7 @@ import {
     resolveWhenConditionIsTrue,
     PAGE_SORTS_TEST_COMMUNITY
 } from "../../../dist/node/test/test-util.js";
-import { pageSorts as builtInPageSorts } from "../../../dist/node/index.js";
+import { pkcJsPageSorts as builtInPageSorts } from "../../../dist/node/pages/pkc-js-page-sorts/index.js";
 import { timestamp } from "../../../dist/node/util.js";
 
 import type { PKC as PKCType } from "../../../dist/node/pkc/pkc.js";
@@ -71,7 +71,7 @@ getAvailablePKCConfigsToTestAgainst().map((config) => {
             expect(titlesOf(page.comments)).to.deep.equal(["page-sorts a", "page-sorts c", "page-sorts b"]);
 
             // The lookup a UI does: the package it installed under the published name, or a built-in
-            const factory = pkc.settings.pageSorts?.[published.name!] ?? builtInPageSorts[published.name!];
+            const factory = pkc.settings.pageSorts[published.name!]?.factory;
             expect(factory, "the package must be installed on the client under the published name").to.exist;
             const pageSortSettings = { name: published.name, options: published.publicOptions };
             expect(

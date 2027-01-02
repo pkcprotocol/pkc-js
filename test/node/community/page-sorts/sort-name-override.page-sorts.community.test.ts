@@ -467,7 +467,6 @@ describeSkipIfRpc.concurrent("settings.pages[].sortName: regeneration and finger
             })) as unknown as PageSortFileFactoryInput;
         const context = await createCommunityWithDefaultDb({ pageSorts: { [SWAPPED_NAME]: makeSwapped("swapped") } });
         try {
-            const registry = context.pkc.settings.pageSorts!;
             await context.community.edit({
                 settings: {
                     ...context.community.settings,
@@ -480,7 +479,7 @@ describeSkipIfRpc.concurrent("settings.pages[].sortName: regeneration and finger
 
             const errors: PKCError[] = [];
             context.community.on("error", (error) => errors.push(error as PKCError));
-            registry[SWAPPED_NAME] = makeSwapped("feed"); // the package's new version collides with the override
+            context.pkc.registerPageSorts({ pageSorts: { [SWAPPED_NAME]: makeSwapped("feed") } }); // the package's new version collides with the override
             await syncPageSortsWithRegistry(context.community);
 
             expect(errors.map((error) => error.code)).to.deep.equal(["ERR_PAGE_SORT_DUPLICATE_SORT_NAME"]);

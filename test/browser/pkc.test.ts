@@ -28,8 +28,11 @@ describe(`PKC.communities in browser`, async () => {
     });
 });
 
-describe(`PKC.challenges`, async () => {
-    it(`PKC.challenges = {} in browser environments`, async () => {
-        expect(PKC.challenges).to.deep.equal({});
+describe(`pkc.settings.challenges in browser`, async () => {
+    it(`no challenge is built into a browser PKC, and the registries are not on the class (issue #775)`, async () => {
+        const pkc = await PKC({ httpRoutersOptions: [] });
+        expect(pkc.settings.challenges).to.deep.equal({});
+        expect(PKC).to.not.have.property("challenges");
+        await pkc.destroy();
     });
 });

@@ -85,7 +85,7 @@ describeSkipIfRpc("no-response watchdog on a silent automatic exchange (#362)", 
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "slow-automatic": slowAutomaticChallenge };
+        pkc.registerChallenges({ challenges: { "slow-automatic": slowAutomaticChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({ settings: { challenges: [{ name: "slow-automatic" }] } });

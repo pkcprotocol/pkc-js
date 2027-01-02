@@ -13,6 +13,7 @@ import {
     type ParsedReservedPageSortOptions
 } from "../../../../pages/page-sort-options.js";
 import { pkcJsPageSorts } from "../../../../pages/pkc-js-page-sorts/index.js";
+import { hasOwnName, type Registry } from "../../../../pkc/registry.js";
 import type {
     CommunityPageSort,
     CommunityPageSortSetting,
@@ -33,7 +34,7 @@ import type { LocalCommunity } from "../local-community.js";
 
 // Use structural typing for the pkc param to avoid circular import issues
 export type PKCWithSettingsPageSorts = {
-    settings?: { pageSorts?: Record<string, PageSortFileFactoryInput> };
+    settings?: { pageSorts?: Registry<PageSortFileFactoryInput> };
 };
 
 // The built-in registry lives with the pure scorers in src/pages/pkc-js-page-sorts so the browser runtime exports it too
@@ -66,13 +67,13 @@ const resolvePageSortFactoryByName = ({
 }: {
     name: string;
     pkc?: PKCWithSettingsPageSorts;
-}): PageSortFileFactoryInput | undefined =>
-    // User-defined shadows built-ins
-    pkc?.settings?.pageSorts?.[name] ?? pkcJsPageSorts[name];
-
-// The built-ins as pkc-js shipped them. A consumer may shadow one in the shared registry, so "is this the built-in"
-// is an identity check against this snapshot, not a lookup in the registry.
-const shippedBuiltInPageSorts: Readonly<Record<string, PageSortFileFactoryInput>> = Object.freeze({ ...pkcJsPageSorts });
+}): PageSortFileFactoryInput | undefined => {
+    // The registry of the instance holds the built-ins too, with what was registered in their place (issue #775).
+    // Without an instance (a unit test, a caller with no PKC) the built-ins are all there is.
+    const registry = pkc?.settings?.pageSorts;
+    if (registry) return hasOwnName(registry, name) ? registry[name].factory : undefined;
+    return hasOwnName(pkcJsPageSorts, name) ? pkcJsPageSorts[name] : undefined;
+};
 
 const entriesOfEveryScope = (
     pagesSettings: CommunityPagesSettings | undefined
@@ -80,6 +81,13 @@ const entriesOfEveryScope = (
     { scope: "posts", entries: pagesSettings?.posts ?? DEFAULT_POST_SORT_SETTINGS },
     { scope: "replies", entries: pagesSettings?.replies ?? DEFAULT_REPLY_SORT_SETTINGS }
 ];
+
+// The registry names settings.pages refers to, the defaults of a scope it leaves out included
+export function pageSortNamesOf(pagesSettings: CommunityPagesSettings | undefined): string[] {
+    return entriesOfEveryScope(pagesSettings).flatMap(({ entries }) =>
+        entries.flatMap((entry) => (typeof entry.name === "string" ? [entry.name] : []))
+    );
+}
 
 // The factory each settings.pages entry resolves to right now, in posts-then-replies order. A `path` entry is
 // undefined: Node caches the imported module for the life of the process, so it can only change across a restart,
@@ -115,7 +123,7 @@ export function computePageSortsFingerprint({
     const factoryOfEntry = new Map(entries.map((entry, i) => [entry, factories[i]]));
     const isShippedBuiltIn = (entry: CommunityPageSortSetting) => {
         const factory = factoryOfEntry.get(entry);
-        return factory !== undefined && typeof entry.name === "string" && shippedBuiltInPageSorts[entry.name] === factory;
+        return factory !== undefined && typeof entry.name === "string" && pkcJsPageSorts[entry.name] === factory;
     };
     // a `path` entry or a missing factory is null: a path file's source is covered by the resolved file below
     const describeFactory = (entry: CommunityPageSortSetting) => {

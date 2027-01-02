@@ -18,16 +18,18 @@ describeSkipIfRpc("leak: db handle after a start() that fails early", () => {
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = {
-            "my-challenge": (() => ({
-                type: "text/plain",
-                description: "my challenge",
-                getChallenge: async () => ({ success: true })
-            })) as unknown as ChallengeFileFactoryInput
-        };
+        pkc.registerChallenges({
+            challenges: {
+                "my-challenge": (() => ({
+                    type: "text/plain",
+                    description: "my challenge",
+                    getChallenge: async () => ({ success: true })
+                })) as unknown as ChallengeFileFactoryInput
+            }
+        });
         community = (await pkc.createCommunity({})) as LocalCommunity;
         await community.edit({ settings: { ...community.settings, challenges: [{ name: "my-challenge" }] } });
-        delete pkc.settings.challenges!["my-challenge"];
+        pkc.unregisterChallenges({ names: ["my-challenge"] });
     });
 
     afterAll(async () => {

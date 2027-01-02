@@ -155,7 +155,7 @@ The server registers the following methods. Param shapes are defined in `src/cli
 - `method: publishAnchorRecord, params: [{name?: string, publicKey?: string, recordBase64: string}], result: {sequence: string, value: string, anchorPublicKey: string}` — hands the node an anchor record the client signed with its own key. The node verifies it is signed by the community's anchor, points at the node's own minter, and carries a strictly greater sequence, then publishes and keeps re-providing it. Sequences are strings because JSON numbers cannot hold an IPNS uint64
 - `method: fetchCid, params: [{cid: string}], result: {content: string}`
 - `method: resolveAuthorName, params: [{name: string, cache?: NameResolveCacheOptions}], result: {resolvedAuthorName: string | null}`
-- `method: setSettings, params: [{pkcOptions: PKCOptions}], result: {success: true}`. The server ignores `dataPath`, `nameResolvers` and `logger` in `pkcOptions` and keeps its own. Every started community is restarted under the new options, and open subscriptions carry over.
+- `method: setSettings, params: [{pkcOptions: PKCOptions}], result: {success: true}`. The server ignores `dataPath`, `nameResolvers`, `logger`, `challenges` and `pageSorts` in `pkcOptions` and keeps its own: the challenges and page sorts registered on the server stay registered, and neither key counts when the server decides whether the options changed. Every started community is restarted under the new options, and open subscriptions carry over.
 - `method: publishCommunityList, params: [{communityListRawString: string}], result: {cid: string}` — the client signs the `CommunityList` locally and sends the exact signed string; the server checks its size, schema and signature, then adds those bytes to IPFS (see `docs/protocol/community-lists.md`)
 - `method: fetchCommunityList, params: [{cid: string}], result: {communityListRawString: string}` — returns the raw record so the client can check the bytes against the cid and verify the signature itself
 - `method: exportCommunity, params: [{name?: string, publicKey?: string, includePrivateKey?: boolean}], result: {exportId: string}` — starts a database export of a local community; follow it with `exportsSubscribe`. At least one of `name` or `publicKey` is required. See [EXPORT_COMMUNITY_SPEC.md](EXPORT_COMMUNITY_SPEC.md)
@@ -582,7 +582,7 @@ Subscribe to the pkc rpc settings to receive notifications when they change
 
 #### Notification Format:
 
-The notification format is the same as seen in the pkc-js [PKC Events](https://github.com/pkcprotocol/pkc-js#pkc-events). `challenges` and `pageSorts` list the challenges and page sorts the server can run (built-in and registered), with their functions left out.
+The notification format is the same as seen in the pkc-js [PKC Events](https://github.com/pkcprotocol/pkc-js#pkc-events). `challenges` and `pageSorts` list the challenges and page sorts the server can run (built-in and registered), with their functions left out. Each entry has a `source`: `"built-in"` when the server's pkc-js ships it, `"registered"` when it was registered on the server, where it takes the place of a built-in of the same name.
 
 `settingschange` event:
 
@@ -594,13 +594,27 @@ The notification format is the same as seen in the pkc-js [PKC Events](https://g
     "result": {
       "pkcOptions": {...},
       "challenges": {
-        "challenge-name": {...}
+        "challenge-name": {"source": "built-in", ...}
       },
       "pageSorts": {
-        "sort-name": {...}
+        "sort-name": {"source": "registered", ...}
       }
     },
     "event": "settingschange",
+    "subscription": 23784
+  }
+}
+```
+
+`challengeschange` and `pagesortschange` events: a challenge or a page sort was registered on, replaced on or removed from the server while it runs (`pkc.registerChallenges`, `pkc.unregisterChallenges`, `pkc.registerPageSorts`, `pkc.unregisterPageSorts` on the server's PKC instance). `names` are the keys of `challenges` (or `pageSorts`) whose entry changed. The server sends a `settingschange` with the registries as they are now before the event, so a client that only needs the current registries can ignore both.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "settingsNotification",
+  "params": {
+    "result": { "names": ["challenge-name"] },
+    "event": "challengeschange",
     "subscription": 23784
   }
 }

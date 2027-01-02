@@ -205,6 +205,9 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // The unloadable settings.challenges entries syncChallengesWithRegistry last reported, so a package that stays
     // uninstalled is reported once instead of on every cycle (issue #428).
     _reportedChallengeLoadFailures: string | undefined = undefined;
+    // A challenge or a page sort this community names was registered or removed on its PKC instance since its last
+    // registry sync (issue #775, registry-events.ts). The publish loop syncs and clears it.
+    _registrySyncRequested = false;
     _dbHandler!: DbHandler;
     _startTakenByAnotherInstance = false; // set by the publish loop when another PKC instance has claimed this started community, read by the teardown of stop()
     _stopHasBeenCalled: boolean; // we use this to track if community.stop() has been called after community.start() or community.update()
@@ -640,6 +643,11 @@ export class LocalCommunity extends RpcLocalCommunity implements CreateNewLocalC
     // Synchronous: updateDbInternalState() reads through it inside its write transaction
     _getDbInternalState() {
         return getDbInternalState(this);
+    }
+
+    _requestRegistrySync() {
+        this._registrySyncRequested = true;
+        this._wakePublishLoop?.();
     }
 
     async _listenToIncomingRequests() {

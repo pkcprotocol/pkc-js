@@ -233,7 +233,7 @@ describeIfRpc("RPC subscriptions after the websocket auto-reconnects (#425)", ()
 
     beforeAll(async () => {
         serverPKC = await mockRpcServerPKC({ dataPath: uniqueTmpDataPath("pkc-rpc-reconnect-subscriptions") });
-        serverPKC.settings.challenges = { ...serverPKC.settings.challenges, "reconnect-gate": gatedChallenge };
+        serverPKC.registerChallenges({ challenges: { "reconnect-gate": gatedChallenge } });
 
         updatingCommunity = <LocalCommunity>await serverPKC.createCommunity({});
         await updatingCommunity.edit({ settings: { challenges: [] } });
@@ -507,7 +507,7 @@ describeIfRpc("RPC subscriptions after the websocket auto-reconnects (#425)", ()
                     errorEmitters: [client],
                     testCase: {
                         trigger: async () => {
-                            serverPKC.settings.challenges = { ...serverPKC.settings.challenges, [probeName]: gatedChallenge };
+                            serverPKC.registerChallenges({ challenges: { [probeName]: gatedChallenge } });
                             await rpcServer.notifySettingsChange();
                         },
                         delivered: () => Boolean(rpcClient.settings?.challenges?.[probeName]),

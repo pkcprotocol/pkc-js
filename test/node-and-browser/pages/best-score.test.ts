@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { bestScore } from "../../../dist/node/pages/util.js";
-import { pageSorts } from "../../../dist/node/index.js";
+import { pkcJsPageSorts as pageSorts } from "../../../dist/node/pages/pkc-js-page-sorts/index.js";
 
 import type { PageIpfs } from "../../../dist/node/pages/types.js";
 import Logger from "@pkcprotocol/pkc-logger";

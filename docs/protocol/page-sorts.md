@@ -38,7 +38,7 @@ await community.edit({
 
 | Field | Meaning |
 |---|---|
-| `name` | Key in `PKC.pageSorts`: the built-ins below, plus anything registered through the `pageSorts` PKC option (which shadows built-ins by name) |
+| `name` | Key in `pkc.settings.pageSorts`: the built-ins below, plus anything registered on the instance through the `pageSorts` PKC option or `pkc.registerPageSorts` (a registered entry takes the place of the built-in of its name) |
 | `path` | Path to a page sort file on the filesystem of the process running the community (the RPC server under RPC), like a challenge `path` |
 | `sortName` | The wire key this entry publishes under, replacing the file's own `sortName`. Optional; see [Choosing the wire key](#choosing-the-wire-key) |
 | `options` | `Record<string, string>`, passed to the file unstripped. Lists are comma-separated by package convention |
@@ -339,8 +339,8 @@ factory directly must pass one), `PageSortReplyEntry` one element of `replies`, 
 `PageSortFileInput` / `PageSortFileFactoryInput` are the input-side variants a consumer passes to the
 `pageSorts` PKC option. The reference package is `@pkcprotocol/active-page-sort`.
 
-Registering a factory under the `pageSorts` PKC option (or on `PKC.pageSorts`) makes it available by
-`name`; a `path` entry loads a file directly. Installing packages to `${dataPath}/page-sorts/` through
+Registering a factory on the instance, under the `pageSorts` PKC option or with
+`pkc.registerPageSorts({ pageSorts })`, makes it available by `name`; a `path` entry loads a file directly. Installing packages to `${dataPath}/page-sorts/` through
 `bitsocial page-sort install` is bitsocial-cli work that builds on the same registry. An installer checks a
 package's default export with `validatePageSortFileFactory(factory, { name, log })` from
 `@pkcprotocol/pkc-js/page-sorts` before registering it (`validateChallengeFileFactory` from
@@ -350,8 +350,9 @@ and throws `ERR_FAILED_TO_IMPORT_PAGE_SORT_FILE_FACTORY` for an export that is n
 
 ### Reloading packages
 
-A host may replace a factory in the registry of a running node, as bitsocial-cli does after installing a new
-version of a package. Each community notices it at the start of its next publish cycle, before any
+A host may replace a factory in the registry of a running node (`pkc.registerPageSorts`), as bitsocial-cli does
+after installing a new version of a package. The instance emits `pagesortschange`, and each started community
+that names the entry runs the sync below when the event arrives; every publish cycle runs it too, before any
 CommentUpdate or page is generated (`syncPageSortsWithRegistry`):
 
 - **In a running process** the community remembers the factory every `name` entry resolved to and compares it
@@ -368,10 +369,18 @@ CommentUpdate or page is generated (`syncPageSortsWithRegistry`):
 - **`path` entries are not reloaded while running.** Node caches the imported module for the life of the
   process, so an edited file applies on the next start, where the fingerprint picks it up.
 
-The record's `community.challenges` follows the registry the same way: it is recomputed each cycle and the
-record is republished only when it changed. Challenges themselves already run the current factory on every
-request. A host that changed the registry calls `rpcServer.notifySettingsChange()` so connected RPC clients
-receive the new `settings.pageSorts` / `settings.challenges` without reconnecting.
+The record's `community.challenges` follows the registry the same way: it is recomputed and the record is
+republished only when it changed. Challenges themselves already run the current factory on every request.
+
+Nothing asks the registries on a timer (issue #775). `pkc.registerPageSorts`, `pkc.unregisterPageSorts`,
+`pkc.registerChallenges` and `pkc.unregisterChallenges` emit `pagesortschange` / `challengeschange` on the
+instance with the names that changed, and a started community that names one of them runs the checks above when
+the event arrives; every publish cycle runs them too. A page sort is resolved again only when its entry is
+replaced (the check compares the factory), so a package that wants to change what a sort does registers it
+again. Challenge factories are called in every publish cycle, so a challenge that starts to describe itself
+differently is picked up at the community's next cycle, whenever that is. An RPC server sends both events
+to its settings subscribers, after a `settingschange` with the registries as they are now, so connected clients
+see new names without reconnecting.
 
 ## Client side
 
@@ -403,7 +412,7 @@ integrates with configurable sorts. Nothing here needs a community database; eve
 
 pkc-js exports no sorter and nothing about re-sorting is part of the protocol: the package's `score` is
 the whole contract. A UI that wants to re-sort a page installs the package the community names in
-`community.pageSorts[scope][sortName].name` (or a built-in from `PKC.pageSorts`) and applies its `score`
+`community.pageSorts[scope][sortName].name` (or a built-in from `pkc.settings.pageSorts`) and applies its `score`
 itself. What that takes, in full:
 
 ```ts
@@ -412,12 +421,14 @@ import activePageSort from "@pkcprotocol/active-page-sort"; // installed by the 
 
 const sortName = Object.keys(community.posts.pages)[0]; // the community's default; a wire key, not a package name
 const published = community.pageSorts?.posts?.[sortName]; // undefined when settings.pages.posts is unset
-const registry = { "@pkcprotocol/active-page-sort": activePageSort, ...PKC.pageSorts };
+// The packages the UI installed, by the name a community publishes. Kept by the UI: an RPC client cannot register
+// on its PKC instance, and nothing needs it to. The built-ins are in every instance's pkc.settings.pageSorts.
+const installed: Record<string, PageSortFileFactory> = { "@pkcprotocol/active-page-sort": activePageSort };
 // Only an unconfigured scope (no pageSorts.posts: settings.pages may configure replies alone) guarantees its keys
 // are the built-ins of the same name. A configured one names the file in `name`; the key may be anything the owner
 // chose, `hot` included.
 const packageName = community.pageSorts?.posts ? published?.name : sortName;
-const factory = packageName ? registry[packageName] : undefined;
+const factory = packageName ? (installed[packageName] ?? pkc.settings.pageSorts[packageName]?.factory) : undefined;
 if (!factory) throw Error(`cannot re-sort ${sortName}: its package is not installed, or it was loaded by path`);
 const options = published?.publicOptions ?? {}; // the option set the sort ran with, reserved options included
 const file = factory({ pageSortSettings: { name: packageName, options }, log: pkc.logger.child({ namespace: `pkc-js:page-sort:${packageName}` }) });
@@ -447,8 +458,8 @@ const ordered =
   the `maxAge` window), so a client re-applies nothing but the pinned placement. Pass the `publicOptions`
   of the sort you want to reproduce; to apply a different sort, pass that sort's options (or the
   community's for a same-scope built-in) and its file.
-- To re-sort with a built-in, instantiate it from `PKC.pageSorts` (`hot`, `new`, `active`, `topDay`, ...), the
-  same registry on every runtime: the scorers are pure (`src/pages/pkc-js-page-sorts/`), so the browser build
+- To re-sort with a built-in, instantiate it from `pkc.settings.pageSorts[name].factory` (`hot`, `new`, `active`,
+  `topDay`, ...), the same built-ins on every runtime: the scorers are pure (`src/pages/pkc-js-page-sorts/`), so the browser build
   ships them too; only resolving a sort by `path` is Node-only.
   `top*` windows come from the file's `defaultOptions`, so passing `{}` as options applies them; a community
   that changed a window publishes the change in `publicOptions`. No built-in requires replies: `active`

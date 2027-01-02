@@ -296,7 +296,7 @@ describeSkipIfRpc("a challenge exchange ended while its challenges run, in this 
     beforeAll(async () => {
         pkc = await mockPKC();
         remotePublisher = await mockPKCNoDataPathWithOnlyKuboClient();
-        pkc.settings.challenges = { gated: gatedChallenge, counted: countedChallenge };
+        pkc.registerChallenges({ challenges: { gated: gatedChallenge, counted: countedChallenge } });
         community = (await startCommunityWithChallenges(pkc, GATED)) as LocalCommunity;
     });
 

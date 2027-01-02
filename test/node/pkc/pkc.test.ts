@@ -70,10 +70,19 @@ describe.concurrent(`pkc.communities`, async () => {
     });
 });
 
-describe(`PKC.challenges`, async () => {
-    it(`PKC.challenges contains default challenges`, async () => {
-        const challenges = Object.keys(PKC.challenges);
-        expect(challenges).to.deep.equal(["text-math", "fail", "blacklist", "whitelist", "question", "publication-match"]);
+describe(`pkc.settings.challenges`, async () => {
+    it(`contains the default challenges, as built-ins`, async () => {
+        const pkc = await PKC({ httpRoutersOptions: [], dataPath: undefined });
+        expect(Object.keys(pkc.settings.challenges)).to.deep.equal([
+            "text-math",
+            "fail",
+            "blacklist",
+            "whitelist",
+            "question",
+            "publication-match"
+        ]);
+        expect(Object.values(pkc.settings.challenges).every((entry) => entry.source === "built-in")).to.be.true;
+        await pkc.destroy();
     });
 });
 

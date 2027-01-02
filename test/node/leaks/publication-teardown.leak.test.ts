@@ -69,7 +69,7 @@ describeSkipIfRpc("leak: publications that never leave pkc._publishingPublicatio
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "never-answering": neverAnsweringChallenge, "never-verifying": neverVerifyingChallenge };
+        pkc.registerChallenges({ challenges: { "never-answering": neverAnsweringChallenge, "never-verifying": neverVerifyingChallenge } });
         silentCommunity = await startCommunity([{ name: "never-answering" }]);
         neverVerifyingCommunity = await startCommunity([{ name: "never-verifying" }]);
         openCommunity = await startCommunity([]);

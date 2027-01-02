@@ -1,6 +1,8 @@
 import { EventEmitter } from "events";
 import Logger from "@pkcprotocol/pkc-logger";
 import { pkcJsChallenges } from "../../../dist/node/runtime/node/community/challenges/index.js";
+import { createRegistry } from "../../../dist/node/pkc/registry.js";
+import type { ChallengeFileFactoryInput } from "../../../dist/node/community/types.js";
 import signers from "../../fixtures/signers.js";
 
 // Fixture communities log through the process-default root
@@ -146,16 +148,30 @@ const createPKC = (): MockPKC => {
     return {
         getComment: (cid) => new Comment(getCidFromArg(cid)),
         createComment: (cid) => new Comment(getCidFromArg(cid)),
-        settings: {},
+        settings: createMockSettings(),
         _timeouts: { "resolve-author-name": 1000 }
     };
 };
 
+// pkc.settings of the mock: a test assigns the challenges it registers as a plain name -> factory map, and reads them
+// back as the registry a real instance holds, built-ins included (issue #775)
+function createMockSettings(): NonNullable<MockPKC["settings"]> {
+    let registry: Record<string, unknown> = createRegistry({ builtIns: pkcJsChallenges });
+    return {
+        get challenges() {
+            return registry;
+        },
+        set challenges(factories: Record<string, unknown> | undefined) {
+            registry = createRegistry({
+                builtIns: pkcJsChallenges,
+                registered: factories as Record<string, ChallengeFileFactoryInput> | undefined
+            });
+        }
+    };
+}
+
 // mock PKC async
 const PKC = (): MockPKC => createPKC();
-
-// define mock challenges included with pkc-js
-(PKC as unknown as { challenges: typeof pkcJsChallenges }).challenges = pkcJsChallenges;
 
 // define mock Community instances
 const textMathChallengeCommunity: MockCommunity = {

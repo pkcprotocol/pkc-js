@@ -8,7 +8,7 @@ import { challengeExchangeLog } from "../local-community/exchange-log.js";
 import { NO_OP_AUTHOR_IDENTITY_MATCHER, authorIdentityMatcherForRequest } from "../local-community/author-identity.js";
 import type { AuthorIdentityMatcher, NameIdentityFailure } from "../local-community/author-identity.js";
 
-// all challenges included with pkc-js, in PKC.challenges
+// all challenges included with pkc-js: the built-ins of every instance's pkc.settings.challenges
 import textMath from "./pkc-js-challenges/text-math.js";
 import fail from "./pkc-js-challenges/fail.js";
 import blacklist from "./pkc-js-challenges/blacklist.js";
@@ -36,6 +36,7 @@ import { ChallengeFileFactorySchema, ChallengeFileSchema, CommunityChallengeSett
 import { PKCError } from "../../../../pkc-error.js";
 import { pathToFileURL } from "node:url";
 import { validateChallengeResultExtras } from "./validate-challenge-result.js";
+import { hasOwnName, type Registry } from "../../../../pkc/registry.js";
 
 type PendingChallenge = Challenge & { index: number };
 
@@ -104,7 +105,7 @@ type ChallengeVerificationFailure = {
 
 // Use structural typing for the pkc param to avoid circular import issues
 export type PKCWithSettingsChallenges = {
-    settings?: { challenges?: Record<string, ChallengeFileFactoryInput> };
+    settings?: { challenges?: Registry<ChallengeFileFactoryInput> };
 };
 
 const resolveChallengeFactoryByName = ({
@@ -114,13 +115,16 @@ const resolveChallengeFactoryByName = ({
     name: string;
     pkc?: PKCWithSettingsChallenges;
 }): { factory: ChallengeFileFactoryInput | undefined } => {
-    // User-defined shadows built-ins
-    return { factory: pkc?.settings?.challenges?.[name] ?? pkcJsChallenges[name] };
+    // The registry of the instance holds the built-ins too, with what was registered in their place (issue #775).
+    // Without an instance (a unit test, a caller with no PKC) the built-ins are all there is.
+    const registry = pkc?.settings?.challenges;
+    if (registry) return { factory: hasOwnName(registry, name) ? registry[name].factory : undefined };
+    return { factory: hasOwnName(pkcJsChallenges, name) ? pkcJsChallenges[name] : undefined };
 };
 
 // Every name a settings.challenges entry can use on this node: the built-ins and the registered ones
 const listAvailableChallengeNames = ({ pkc }: { pkc?: PKCWithSettingsChallenges }): string[] =>
-    [...new Set([...Object.keys(pkcJsChallenges), ...Object.keys(pkc?.settings?.challenges ?? {})])].sort();
+    Object.keys(pkc?.settings?.challenges ?? pkcJsChallenges).sort();
 
 // A name whose package was never installed, or was uninstalled while settings.challenges still names it (issue #428)
 const resolveRegisteredChallengeFactory = ({
@@ -142,14 +146,15 @@ const resolveRegisteredChallengeFactory = ({
     return factory;
 };
 
-const pkcJsChallenges: Record<string, ChallengeFileFactoryInput> = {
+// What pkc-js ships. Never changed: an instance registers its own challenges in its registry (pkc.registerChallenges)
+const pkcJsChallenges: Readonly<Record<string, ChallengeFileFactoryInput>> = Object.freeze({
     "text-math": textMath,
     fail: fail,
     blacklist: blacklist,
     whitelist: whitelist,
     question: question,
     "publication-match": publicationMatch
-};
+});
 
 const validateChallengeFileFactory = ({
     challengeFileFactory,

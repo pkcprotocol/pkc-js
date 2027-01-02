@@ -521,7 +521,7 @@ async function _startPageSortsCommunity(signer: SignerType, pkc: PKC): Promise<L
     // No node:path / node:url here: this file is built for the browser too (the function only ever runs on the test server)
     const fixtureUrl = `file://${globalThis["process"].cwd()}/${PAGE_SORTS_TEST_COMMUNITY.fixturePathFromRepoRoot}`;
     const factory = (await import(/* @vite-ignore */ fixtureUrl)).default as PageSortFileFactoryInput;
-    pkc.settings.pageSorts = { ...pkc.settings.pageSorts, [PAGE_SORTS_TEST_COMMUNITY.registryName]: factory };
+    pkc.registerPageSorts({ pageSorts: { [PAGE_SORTS_TEST_COMMUNITY.registryName]: factory } });
 
     const community = (await createSubWithNoChallenge({ signer }, pkc)) as LocalCommunity;
     await community.edit({

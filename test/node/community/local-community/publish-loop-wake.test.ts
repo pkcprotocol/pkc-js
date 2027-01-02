@@ -249,6 +249,48 @@ describe("publish loop: sleeping between cycles", () => {
         await endLoop(community, loop);
     });
 
+    // A challenge or a page sort the community names was replaced on its PKC instance (issue #775, registry-events.ts):
+    // the instance flags the community and wakes its loop, which runs the checks, where the registry sync is
+    it("a request for a registry sync wakes the loop for the checks alone, without waiting out the interval", async () => {
+        const { community } = createIdleStartedCommunity();
+        checksBetweenCyclesMock.mockImplementation(async (checked) => {
+            (checked as LocalCommunity)._registrySyncRequested = false; // what the sync does first
+        });
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        community._requestRegistrySync();
+        await settle();
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(1);
+        expect(syncIpnsWithDbMock, "a registry change alone is no reason for a cycle").toHaveBeenCalledTimes(1);
+
+        await endLoop(community, loop);
+    });
+
+    it("a registry sync requested while a cycle runs is done 100ms after that cycle, not an interval later", async () => {
+        const { community } = createIdleStartedCommunity();
+        checksBetweenCyclesMock.mockImplementation(async (checked) => {
+            (checked as LocalCommunity)._registrySyncRequested = false;
+        });
+        // the entry is replaced after the cycle has looked at the registries: nothing is asleep for the request to wake
+        syncIpnsWithDbMock.mockImplementationOnce(async (cycled) => {
+            cycled._communityUpdateTrigger = false;
+            (cycled as LocalCommunity)._requestRegistrySync();
+        });
+        const loop = publishLoop(community, SYNC_INTERVAL_MS);
+        await settle();
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(0);
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(checksBetweenCyclesMock).toHaveBeenCalledTimes(1);
+        expect(syncIpnsWithDbMock).toHaveBeenCalledTimes(1);
+
+        await endLoop(community, loop);
+    });
+
     // One publication writes several times in a row (the comment, then what it changes), and each write asks for a
     // record. The 100ms tick of the old loop took them in one cycle. Waking at once for each gave one cycle, and one
     // published record, per write.

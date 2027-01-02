@@ -62,16 +62,27 @@ export const SetNewSettingsPKCWsServerSchema = z.object({
     }).loose()
 });
 
+// Where an entry of `challenges` / `pageSorts` comes from (issue #775): shipped with the server's pkc-js, or registered
+// on the server. Optional: an older server does not send it.
+const RegistrySourceSchema = z.enum(["built-in", "registered"]);
+
 export const PKCWsServerSettingsSerializedSchema = z.object({
     pkcOptions: PKCParsedOptionsSchema.loose(),
     challenges: z.record(
         z.string(),
         // getChallenge is omitted to avoid throwing because of a recursive dependency; validateChallengeSettings
         // is omitted because it is a function that cannot cross the wire and only ever runs community-side.
-        ChallengeFileSchema.omit({ getChallenge: true, validateChallengeSettings: true })
+        ChallengeFileSchema.omit({ getChallenge: true, validateChallengeSettings: true }).extend({
+            source: RegistrySourceSchema.optional()
+        })
     ),
     // The page sorts the server can resolve settings.pages[].name against (issue #73), minus their functions, so
     // a client can render a picker and reject an unknown name before the round trip. Optional: an older server
     // does not send it.
-    pageSorts: z.record(z.string(), PageSortFileSchema.omit({ score: true, validatePageSortSettings: true })).optional()
+    pageSorts: z
+        .record(
+            z.string(),
+            PageSortFileSchema.omit({ score: true, validatePageSortSettings: true }).extend({ source: RegistrySourceSchema.optional() })
+        )
+        .optional()
 });

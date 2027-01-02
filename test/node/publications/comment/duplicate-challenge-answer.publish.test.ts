@@ -75,7 +75,7 @@ describeSkipIfRpc("a second publishChallengeAnswers call for the same challenge 
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "gated-verify": gatedVerifyChallenge };
+        pkc.registerChallenges({ challenges: { "gated-verify": gatedVerifyChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({ settings: { challenges: [{ name: "gated-verify" }] } });

@@ -754,7 +754,7 @@ describeSkipIfRpc("edit() calls that overlap on one community (issue #654)", () 
     for (const startFirst of [true, false])
         it(`validates the second edit against what the first one leaves (${startFirst ? "started" : "stopped"} community)`, async () => {
             const { pkc, community } = await createOfflineCommunity();
-            pkc.settings.challenges = { [NO_PSEUDONYMITY]: noPseudonymityChallenge };
+            pkc.registerChallenges({ challenges: { [NO_PSEUDONYMITY]: noPseudonymityChallenge } });
             if (startFirst) await community.start();
 
             // Each edit is valid on the community as it is, and they are not valid together: the challenge refuses a

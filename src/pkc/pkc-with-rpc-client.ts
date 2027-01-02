@@ -66,6 +66,9 @@ export class PKCWithRpcClient extends PKC {
         this._pkcRpcClient.on("settingschange", (newSettings) => {
             this.emit("settingschange", newSettings.pkcOptions);
         });
+        // The registries of the server (issue #775): the same events a PKC that runs its own communities emits
+        this._pkcRpcClient.on("challengeschange", (event) => this.emit("challengeschange", event));
+        this._pkcRpcClient.on("pagesortschange", (event) => this.emit("pagesortschange", event));
     }
 
     // The schema error of the last communities list this client couldn't parse, until a valid list arrives

@@ -370,7 +370,7 @@ describeSkipIfRpc.sequential("Pending approval: challenge attaches commentUpdate
 
     beforeAll(async () => {
         pkc = await mockPKC();
-        pkc.settings.challenges = { "pending-with-reason": pendingWithReasonChallenge };
+        pkc.registerChallenges({ challenges: { "pending-with-reason": pendingWithReasonChallenge } });
         community = (await pkc.createCommunity()) as LocalCommunity;
         community.setMaxListeners(100);
         await community.edit({
