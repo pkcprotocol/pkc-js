@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import PKC from "../../../../dist/node/index.js";
+import { ScalableRecords } from "../../../../dist/node/runtime/node/community/local-community/scalable-records.js";
 import { createSigner } from "../../../../dist/node/signer/index.js";
 import {
     signCommentEdit,
@@ -371,6 +372,19 @@ db.queryHasCommentsToBeUpdated = () => {
         cycles++;
     }
 };
+// with PKC_SCALABLE_RECORDS=1 the loop asks the queue of the scalable format instead (issue #778)
+const queued = ScalableRecords.prototype.hasQueuedComments;
+ScalableRecords.prototype.hasQueuedComments = function () {
+    try {
+        return queued.call(this);
+    } finally {
+        cycles++;
+    }
+};
+const sentSince = (bytesBefore) => ({
+    sentMB: Math.round(((sentBytes - bytesBefore) / 1048576) * 10) / 10,
+    sentKB: Math.round((sentBytes - bytesBefore) / 1024)
+});
 
 endPhase = startPhase("start and first record", kuboPids());
 await community.start();
@@ -396,9 +410,28 @@ for (let i = 0; i < 2; i++) {
     const before = { cycles, sentBytes };
     endPhase = startPhase("cycle after one new reply", kuboPids());
     db.insertComments([{ ...built.row, insertedAt: Math.floor(Date.now() / 1000) }]);
+    // a comment stored through the challenge flow gets its number in the community: the seeder's row has none
+    db._db.prepare("update comments set number = (select coalesce(max(number), 0) + 1 from comments) where cid = ?").run(built.cid);
     community._communityUpdateTrigger = true;
     await until(() => cycles > before.cycles, "the cycle after a new reply");
-    log({ event: "host-new-reply", sentMB: Math.round(((sentBytes - before.sentBytes) / 1048576) * 10) / 10, usage: endPhase() });
+    log({ event: "host-new-reply", ...sentSince(before.sentBytes), usage: endPhase() });
+}
+
+// ---- one publish cycle after one vote on a reply ----
+const votedReplies = db._db.prepare("select cid from comments where postCid = ? and depth = 1 order by rowid limit 2").all(target);
+for (const reply of votedReplies) {
+    const voter = await createSigner();
+    const now = Math.floor(Date.now() / 1000);
+    const before = { cycles, sentBytes };
+    endPhase = startPhase("cycle after one vote on a reply", kuboPids());
+    db.createTransaction();
+    db.insertVotes([
+        { commentCid: reply.cid, authorSignerAddress: voter.address, vote: 1, protocolVersion: "1.0.0", timestamp: now, insertedAt: now }
+    ]);
+    db.commitTransaction();
+    community._communityUpdateTrigger = true;
+    await until(() => cycles > before.cycles, "the cycle after a vote");
+    log({ event: "host-vote", ...sentSince(before.sentBytes), usage: endPhase() });
 }
 
 // ---- hand over to the reader ----

@@ -299,25 +299,36 @@ export class PagedListStore {
         return { from: endBefore ? justAfter(endBefore.orderKey) : undefined, to: endAfter ? justAfter(endAfter.orderKey) : undefined };
     }
 
-    // The rows of a level that hold an entry placed in [from, to)
+    // The rows of a level that hold an entry placed in [from, to). The rows of a level follow each other without
+    // overlap, so these are the rows that start inside the range and the one row before them when it reaches into it:
+    // two lookups by key, never a scan of the level.
     private _rowsOverlapping(listId: number, level: number, range: KeyRange): NodeRow[] {
+        const columns = "firstKey, lastKey, cid, firstEntryCid, pageCount, startsNode";
+        const rows: NodeRow[] = [];
+        if (range.from) {
+            const before = <NodeRow | undefined>(
+                this._prepare(
+                    `SELECT ${columns} FROM ${TABLE_NODES} WHERE listId = ? AND level = ? AND firstKey < ? ORDER BY firstKey DESC LIMIT 1`
+                ).get(listId, level, range.from)
+            );
+            if (before && before.lastKey.compare(range.from) >= 0) rows.push(before);
+        }
         const conditions = ["listId = ?", "level = ?"];
         const params: (number | Buffer)[] = [listId, level];
+        if (range.from) {
+            conditions.push("firstKey >= ?");
+            params.push(range.from);
+        }
         if (range.to) {
             conditions.push("firstKey < ?");
             params.push(range.to);
         }
-        if (range.from) {
-            conditions.push("lastKey >= ?");
-            params.push(range.from);
-        }
-        return <NodeRow[]>(
-            this._db
-                .prepare(
-                    `SELECT firstKey, lastKey, cid, firstEntryCid, pageCount, startsNode FROM ${TABLE_NODES} WHERE ${conditions.join(" AND ")} ORDER BY firstKey`
-                )
-                .all(...params)
+        rows.push(
+            ...(<NodeRow[]>(
+                this._prepare(`SELECT ${columns} FROM ${TABLE_NODES} WHERE ${conditions.join(" AND ")} ORDER BY firstKey`).all(...params)
+            ))
         );
+        return rows;
     }
 
     private _deleteRows(listId: number, level: number, rows: readonly NodeRow[], replaced: Set<string>): void {
