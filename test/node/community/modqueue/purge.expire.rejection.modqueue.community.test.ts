@@ -42,7 +42,10 @@ async function createTestContext({ retentionSeconds }: { retentionSeconds?: numb
 
     const editedSettings: Record<string, unknown> = {
         ...initialSettings,
-        challenges: mergedChallenges
+        challenges: mergedChallenges,
+        // These tests read the public mod queue. A new community keeps its queue private (issue #717), and the spread
+        // above carries that default, so opt out of it
+        modQueue: { visibility: "public" }
     };
 
     if (typeof retentionSeconds === "number") editedSettings.purgeDisapprovedCommentsOlderThan = retentionSeconds;

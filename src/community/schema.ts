@@ -161,7 +161,8 @@ export const ChallengeExcludePublicationTypeSchema = z
         vote: excludePublicationFieldSchema,
         commentEdit: excludePublicationFieldSchema,
         commentModeration: excludePublicationFieldSchema,
-        communityEdit: excludePublicationFieldSchema
+        communityEdit: excludePublicationFieldSchema,
+        communityQuery: excludePublicationFieldSchema
     })
     .refine(
         (args) => !isEmpty(JSON.parse(JSON.stringify(args))), // is it empty object {} or {field: undefined}? throw if so
@@ -417,6 +418,43 @@ export const CommunityAnchorSchema = z
     .object({ publicKey: z.string().refine((arg) => isIpnsName(arg) && isKeyAddress(arg), messages.ERR_ANCHOR_PUBLIC_KEY_IS_INVALID) })
     .strict();
 
+// settings.modQueue: whether the comments waiting for approval are published (issue #717). "public" publishes them in
+// the record's `modQueue`, as every community did before. "private" keeps them out of the record and answers them to the
+// `modQueue` communityQuery. Stored explicitly on every community: creation and every edit that carries settings write
+// it, "private" when they leave it out, so no settings object makes a queue public without saying so
+export const CommunityModQueueVisibilitySchema = z.enum(["private", "public"]);
+export const CommunityModQueueSettingsSchema = z.object({ visibility: CommunityModQueueVisibilitySchema }).strict();
+
+// settings.queries: per query name, how the community answers a communityQuery (issue #717). For `modQueue`, `roles`
+// are the roles that may ask, every role of the community when omitted. It configures the query only: whether the mod
+// queue is private, and so whether the query is answered at all, is settings.modQueue.visibility
+export const CommunityQueriesSettingsSchema = z
+    .object({
+        modQueue: z
+            .object({
+                roles: CommunityRoleSchema.shape.role.array().nonempty().optional()
+            })
+            .strict()
+            .optional()
+    })
+    .strict();
+
+// The roles that may read a private mod queue when settings.queries.modQueue names none
+export const defaultModQueueQueryRoles = CommunityRoleNames.options;
+
+// community.queries: what the record publishes about them. `stateId` is a random value the community replaces whenever
+// its private mod queue changes, present also when the queue is empty: a moderator's client watches it in the record
+// and sends a query only when it changed. It is not derived from the queue, so it says nothing about what is in it.
+// Loose on both levels, for the queries and fields a later version adds
+export const CommunityRecordQueriesSchema = z.looseObject({
+    modQueue: z
+        .looseObject({
+            roles: z.string().min(1).array(),
+            stateId: z.string().min(1)
+        })
+        .optional()
+});
+
 export const CommunityIpfsSchema = z
     .object({
         posts: PostsPagesIpfsSchema.optional(),
@@ -447,7 +485,10 @@ export const CommunityIpfsSchema = z
         suggested: CommunitySuggestedSchema.optional(),
         flairs: z.record(z.string(), FlairSchema.array()).optional(),
         // Present exactly when settings.pages is set (issue #73). Older clients parse records loosely and ignore it.
-        pageSorts: CommunityPageSortsSchema.optional()
+        pageSorts: CommunityPageSortsSchema.optional(),
+        // The queries this community answers to a communityQuery, derived from settings.queries (issue #717). Absent
+        // when it answers none. Older clients parse records loosely and ignore it.
+        queries: CommunityRecordQueriesSchema.optional()
     })
     .strict();
 
@@ -494,7 +535,11 @@ export const CommunitySettingsSchema = z
         disablePubsubChallengeExchange: z.boolean().optional(),
         // Which page sorts to generate and which to embed (issue #73). Unset generates exactly what an
         // unconfigured community generates today. See docs/protocol/page-sorts.md.
-        pages: CommunityPagesSettingsSchema.optional()
+        pages: CommunityPagesSettingsSchema.optional(),
+        // Whether the mod queue is published or private (issue #717)
+        modQueue: CommunityModQueueSettingsSchema.optional(),
+        // Who may ask each communityQuery (issue #717). The `modQueue` query is answered while the mod queue is private
+        queries: CommunityQueriesSettingsSchema.optional()
     })
     .strict();
 

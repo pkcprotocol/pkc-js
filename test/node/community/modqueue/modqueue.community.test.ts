@@ -46,7 +46,8 @@ describe(`Pending approval modqueue functionality`, async () => {
                         pendingApproval: true,
                         exclude: [{ roles: ["moderator"] }]
                     }
-                ]
+                ],
+                modQueue: { visibility: "public" }
             }
         });
 
@@ -63,7 +64,12 @@ describe(`Pending approval modqueue functionality`, async () => {
     describe("Challenge with pendingApproval", () => {
         it("Should support pendingApproval field in challenge settings", async () => {
             const newUpdatePromise = new Promise((resolve) => community.once("update", resolve));
-            await community.edit({ settings: { challenges: [{ ...community.settings!.challenges![0], pendingApproval: true }] } });
+            await community.edit({
+                settings: {
+                    challenges: [{ ...community.settings!.challenges![0], pendingApproval: true }],
+                    modQueue: { visibility: "public" }
+                }
+            });
             expect(community.settings!.challenges![0].pendingApproval).to.be.true;
             await newUpdatePromise;
         });

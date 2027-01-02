@@ -1,4 +1,8 @@
 import { parseModQueuePageIpfs, parsePageIpfs } from "./util.js";
+import { parseJsonWithPKCErrorIfFails, parseModQueuePageIpfsSchemaWithPKCErrorIfItFails } from "../schema/schema-util.js";
+import { EncryptedEncodedSchema } from "../pubsub-messages/schema.js";
+import { AES_256_GCM_KEY_LENGTH, decodeEncrypted, decryptStringAes256Gcm } from "../signer/encryption.js";
+import { fromString as uint8ArrayFromString } from "uint8arrays/from-string";
 import type { Logger } from "@pkcprotocol/pkc-logger";
 import type { GetPageParam, ModQueuePageIpfs, ModQueuePageTypeJson, PageIpfs, PageTypeJson, PostSortName, ReplySortName } from "./types.js";
 import { verifyModQueuePage, verifyPage } from "../signer/signatures.js";
@@ -42,6 +46,10 @@ type RepliesProps = Pick<RepliesPages, "pages" | "pageCids"> &
 
 type ModQueueProps = Pick<ModQueuePages, "pageCids" | "pages"> & BaseProps & { community: RemoteCommunity };
 
+// A private mod queue has no RemoteCommunity behind it: it is the answer to a communityQuery, which knows the community
+// only by the key and name it was signed for. `key` is the base64 AES-256-GCM key of the answer, absent for an empty queue
+type PrivateModQueueProps = Pick<ModQueuePages, "pageCids" | "pages"> & BaseProps & { key?: string };
+
 export class BasePages {
     pages!: PostsPages["pages"] | RepliesPages["pages"] | ModQueuePages["pages"];
     pageCids!: PostsPages["pageCids"] | RepliesPages["pageCids"] | ModQueuePages["pageCids"];
@@ -50,13 +58,13 @@ export class BasePages {
     _parentComment: Comment | undefined = undefined; // would be undefined if the comment is not initialized yet and we don't have comment.cid
     _community!: BaseProps["community"];
 
-    constructor(props: PostsProps | RepliesProps | ModQueueProps) {
+    constructor(props: PostsProps | RepliesProps | ModQueueProps | PrivateModQueueProps) {
         this._initClientsManager(props.pkc, props.log);
         this.updateProps(props);
         hideClassPrivateProps(this);
     }
 
-    updateProps(props: Omit<PostsProps | RepliesProps | ModQueueProps, "pkc" | "log">) {
+    updateProps(props: Omit<PostsProps | RepliesProps | ModQueueProps | PrivateModQueueProps, "pkc" | "log">) {
         this.pages = props.pages;
         this.pageCids = props.pageCids;
         this._community = props.community;
@@ -339,7 +347,7 @@ export class ModQueuePages extends BasePages {
     override pageCids!: ModQueuePageCids;
     override _parentComment = undefined;
 
-    constructor(props: ModQueueProps) {
+    constructor(props: ModQueueProps | PrivateModQueueProps) {
         super(props);
     }
 
@@ -393,5 +401,49 @@ export class ModQueuePages extends BasePages {
                 signatureValidity,
                 verificationOpts
             });
+    }
+}
+
+// The mod queue of a community that keeps it private (issue #717), as answered to a communityQuery. Same pages as a
+// public mod queue, but each one is stored on IPFS inside an `encrypted` envelope of type aes-256-gcm, and the key came
+// with the answer. The page is fetched by its cid as an opaque file and decrypted and verified here, also when this
+// client is connected to an RPC server: the server never learns the key, so it could not hand over a readable page
+export class PrivateModQueuePages extends ModQueuePages {
+    _key?: Uint8Array = undefined; // initialised so hideClassPrivateProps hides it
+
+    constructor(props: PrivateModQueueProps) {
+        super(props);
+        if (props.key) {
+            const key = uint8ArrayFromString(props.key, "base64");
+            if (key.length !== AES_256_GCM_KEY_LENGTH)
+                throw new PKCError("ERR_PRIVATE_MOD_QUEUE_KEY_IS_INVALID", { keyLength: key.length, expected: AES_256_GCM_KEY_LENGTH });
+            this._key = key;
+        }
+        hideClassPrivateProps(this);
+    }
+
+    override async _fetchAndVerifyPage(opts: {
+        pageCid: string;
+        pageMaxSize?: number;
+        abortSignal?: AbortSignal;
+    }): Promise<{ page: ModQueuePageIpfs; runtimeFields?: PageRuntimeFields }> {
+        const pkc = this._clientsManager._pkc;
+        if (!this._key) throw new PKCError("ERR_PRIVATE_MOD_QUEUE_HAS_NO_KEY", { pageCid: opts.pageCid });
+        throwIfAbortSignalAborted(opts.abortSignal);
+        const { content } = await pkc.fetchCid({ cid: opts.pageCid });
+        throwIfAbortSignalAborted(opts.abortSignal);
+
+        let decrypted: string;
+        try {
+            const envelope = EncryptedEncodedSchema.parse(parseJsonWithPKCErrorIfFails(content));
+            decrypted = await decryptStringAes256Gcm(decodeEncrypted(envelope), this._key);
+        } catch (e) {
+            throw new PKCError("ERR_FAILED_TO_DECRYPT_PRIVATE_MOD_QUEUE_PAGE", { pageCid: opts.pageCid, cause: e });
+        }
+        const page = <ModQueuePageIpfs>parseModQueuePageIpfsSchemaWithPKCErrorIfItFails(parseJsonWithPKCErrorIfFails(decrypted));
+        // Verified here whether or not an RPC server is connected, unlike a public page: the server never saw this one
+        if (pkc.validatePages) await this._validatePage(page, opts.pageCid);
+        if (page.nextCid) this._clientsManager.updatePagesMaxSizeCache([page.nextCid], 1024 * 1024);
+        return { page };
     }
 }

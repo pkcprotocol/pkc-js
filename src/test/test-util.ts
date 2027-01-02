@@ -2436,7 +2436,8 @@ export function mockRpcServerForTests(pkcWs: any) {
         "_createCommentEditInstanceFromPublishCommentEditParams",
         "_createVoteInstanceFromPublishVoteParams",
         "_createCommentInstanceFromPublishCommentParams",
-        "_createCommunityEditInstanceFromPublishCommunityEditParams"
+        "_createCommunityEditInstanceFromPublishCommunityEditParams",
+        "_createCommunityQueryInstanceFromPublishCommunityQueryParams"
     ];
 
     // disable validation of signature before publishing

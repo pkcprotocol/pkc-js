@@ -1,5 +1,14 @@
 import QuickLRU from "quick-lru";
-import { isVote, isReply, isPost, isCommentEdit, isCommentModeration, isCommunityEdit, testPublicationType } from "./utils.js";
+import {
+    isVote,
+    isReply,
+    isPost,
+    isCommentEdit,
+    isCommentModeration,
+    isCommunityEdit,
+    isCommunityQuery,
+    testPublicationType
+} from "./utils.js";
 import type {
     DecryptedChallengeRequestMessageTypeWithCommunityAuthor,
     PublicationWithCommunityAuthorFromDecryptedChallengeRequest
@@ -16,7 +25,7 @@ import {
 const { RateLimiter } = limiterCompat as any;
 type RateLimiterInstance = InstanceType<typeof RateLimiter>;
 
-type PublicationType = "post" | "reply" | "vote" | "commentEdit" | "commentModeration" | "communityEdit";
+type PublicationType = "post" | "reply" | "vote" | "commentEdit" | "commentModeration" | "communityEdit" | "communityQuery";
 // each author could have 20+ rate limiters each if the community has
 // several rate limit rules so keep a large cache. One cache serves every community this process runs,
 // so each limiter name includes the community address: an author's publications in one community
@@ -36,7 +45,9 @@ const getPublicationType = (request: DecryptedChallengeRequestMessageTypeWithCom
                 ? "commentModeration"
                 : isCommunityEdit(request)
                   ? "communityEdit"
-                  : undefined;
+                  : isCommunityQuery(request)
+                    ? "communityQuery"
+                    : undefined;
 
 // A JSON tuple, not a "-" join: domain addresses can contain "-", so a joined name could match another community and author pair
 const getRateLimiterName = (

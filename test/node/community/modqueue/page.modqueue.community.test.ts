@@ -31,7 +31,8 @@ const setupCommunityWithModerator = async (): Promise<SetupResult> => {
             [modSigner.address]: { role: "moderator" }
         },
         settings: {
-            challenges: [createPendingApprovalChallenge()]
+            challenges: [createPendingApprovalChallenge()],
+            modQueue: { visibility: "public" }
         }
     });
 

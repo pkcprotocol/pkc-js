@@ -48,7 +48,7 @@ for (const batch of depthBatches) {
                         roles: {
                             [modSigner.address]: { role: "moderator" }
                         },
-                        settings: { challenges: [createPendingApprovalChallenge()] }
+                        settings: { challenges: [createPendingApprovalChallenge()], modQueue: { visibility: "public" } }
                     });
                     await community.start();
 
