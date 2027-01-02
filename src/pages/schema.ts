@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { CidStringSchema } from "../schema/schema.js";
+import { CidStringSchema, CommunityAuthorSchema } from "../schema/schema.js";
+import { INDEX_NODE_MAX_CHILDREN, PAGE_MAX_ENTRIES } from "./paged-list.js";
 import { CommentIpfsSchema, CommentUpdateForChallengeVerificationSchema, CommentUpdateSchema } from "../publications/comment/schema.js";
 import { isForbiddenWireName } from "../object-key-util.js";
 
@@ -49,6 +50,41 @@ export const ModQueuePageIpfsSchema = z.object({
     ),
     nextCid: CidStringSchema.optional()
 });
+
+// ---- The records of the scalable format (issue #778). None of them is signed: each is reached through a cid that
+// the signed community record, or a record reached from it, names. ----
+
+// A comment in a list: the comment and the update that was current when the page was written
+export const LinkPageEntrySchema = z.object({ cid: CidStringSchema, updateCid: CidStringSchema });
+
+// A page of a post sort or of a thread's reply sort. Where a page ends is decided by its entries (paged-list.ts), so
+// a page longer than the maximum was not cut by the rule and is refused.
+export const LinkPageIpfsSchema = z.object({ comments: LinkPageEntrySchema.array().max(PAGE_MAX_ENTRIES) });
+
+// A node of the index over a list's pages. A leaf names pages in order. A branch names nodes of the level below, with
+// the number of pages under each, so a reader reaches the n-th page without reading the ones before it.
+export const PageIndexLeafNodeSchema = z.object({
+    leaf: z.literal(true),
+    pages: CidStringSchema.array().max(INDEX_NODE_MAX_CHILDREN)
+});
+export const PageIndexBranchNodeSchema = z.object({
+    leaf: z.literal(false),
+    pages: CidStringSchema.array().min(1).max(INDEX_NODE_MAX_CHILDREN),
+    counts: z.number().int().positive().array()
+});
+export const PageIndexNodeIpfsSchema = z
+    .discriminatedUnion("leaf", [PageIndexLeafNodeSchema, PageIndexBranchNodeSchema])
+    .refine((node) => node.leaf || node.counts.length === node.pages.length, {
+        message: "A branch node of a page index needs one count for each node it names"
+    });
+
+// How a record names its lists: the index of each sort
+export const PostsPageIndexCidsSchema = z.record(PostSortNameSchema, CidStringSchema);
+export const RepliesPageIndexCidsSchema = z.record(ReplySortNameSchema, CidStringSchema);
+
+// An author's totals in the community, at authors/<the public key on the author's comments>. The fields are the ones
+// a comment update carried as author.community before.
+export const AuthorRecordIpfsSchema = CommunityAuthorSchema;
 
 // getPage params
 export const GetPageParamSchema = z.object({ cid: CidStringSchema });
