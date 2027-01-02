@@ -245,6 +245,19 @@ describe("PKCRpcClient while its connection is down (#479)", () => {
             expect(states).not.toContain("failed");
         });
 
+        it("preserves the subscription call arguments when waiting to reconnect times out", async () => {
+            const server = await startServer();
+            const { client } = await connectedClient(server, { fastBackoff: true, openTimeoutSeconds: 1 });
+            await server.goDown(closeCode);
+            await pollUntil(() => client.state === "connecting", { timeoutMs: 5_000 });
+
+            const request = { publicKey: "12D3KooWFakePublicKeyForTimeout" };
+            await expect(client.communityUpdateSubscribe(request)).rejects.toMatchObject({
+                code: "ERR_FAILED_TO_OPEN_CONNECTION_TO_RPC",
+                details: { rpcArgs: ["communityUpdateSubscribe", [request]] }
+            });
+        });
+
         it("a call waiting for its response rejects with ERR_RPC_CONNECTION_LOST as soon as the socket closes", async () => {
             const server = await startServer();
             const { client, errors } = await connectedClient(server, { fastBackoff: true });
